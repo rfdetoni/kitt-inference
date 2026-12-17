@@ -1,0 +1,14 @@
+# Preset otimizado para AMD Ryzen 5 3500U (4C/8T) + Radeon Vega 8 iGPU (RADV RAVEN) + 9.6 GiB RAM
+# Modo servidor headless (sem WebUI) focado em economia de RAM para harness kitt
+model = "/home/toni/.local/share/rusting_strata/models/Qwen3.5-4B-Q4_K_M.gguf"
+gpu = true
+backend = "vulkan"
+device = [0]
+ctx = 4096
+kv = "q4"
+chunk = 512
+cache_ram = 0
+mmproj = "none"
+no_webui = true
+preserve_thinking = true
+thinking_budget = 512
