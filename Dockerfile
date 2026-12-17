@@ -19,7 +19,7 @@ COPY --from=build /src/target/release/kitt-inference /usr/local/bin/
 COPY LICENSE.md NOTICE.md /usr/share/doc/kitt-inference/
 # The runtime package has no unversioned libnvrtc.so, so the engine is given the name. /cache holds the calibration,
 # the compiled kernels and the expert placement: mount it, or every new container starts without them.
-ENV STRATA_NVRTC=libnvrtc.so.12 XDG_CACHE_HOME=/cache NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics
+ENV KITT_INFERENCE_NVRTC=libnvrtc.so.12 XDG_CACHE_HOME=/cache NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics
 VOLUME ["/cache", "/models"]
 EXPOSE 8080
 ENTRYPOINT ["kitt-inference"]

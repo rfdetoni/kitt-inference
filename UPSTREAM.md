@@ -45,6 +45,13 @@ Windows ACL enforcement has not yet been validated and remains an open item.
 
 `/v1/models` lists only the current configured model. It no longer enumerates
 other files for administrative keys, and `/props` does not expose model paths.
+Inference requests naming a different model now return `model_not_found` and do
+not cause an implicit load. A request whose named model changes while queued is
+rejected with `model_changed`. Router users must explicitly select a model
+before issuing inference; omitted model names continue to use the current one.
+The transport scans the JSON body once for the requested model before queuing;
+the model owner checks the retained name again after queueing. The latency cost
+of this additional scan has not been measured.
 
 Until TLS is implemented, the inference listener rejects non-loopback bind
 addresses, even when a key is configured. This intentionally breaks upstream

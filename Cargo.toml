@@ -47,5 +47,10 @@ debug = 1
 codegen-units = 1
 lto = "thin"
 
+[profile.dev]
+debug = 0
+incremental = false
+
 [profile.test]
-opt-level = 3
+debug = 0
+incremental = false

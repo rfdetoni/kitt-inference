@@ -21,6 +21,8 @@ pub struct Request {
     pub origin: String,
     pub cors_headers: String,
     pub body: Vec<u8>,
+    /// Validated model name retained for a second check by the model owner.
+    pub requested_model: Option<String>,
     /// Set by the accept loop for a streamed chat that waits in the queue (`Queued`).
     pub queued: Option<std::sync::Arc<Queued>>,
     /// Monotonic time when header parsing started, and milliseconds spent reading/parsing the request.
@@ -30,6 +32,26 @@ pub struct Request {
 
 /// Default limit on an HTTP request body (8 MiB); raised with `serve --max-body`.
 pub const MAX_BODY: usize = 8 << 20;
+
+/// Extract only a requested model name, without materializing the rest of the request.
+pub fn requested_model(body: &[u8]) -> Result<Option<String>, serde_json::Error> {
+    #[derive(serde::Deserialize)]
+    struct Named { model: Option<String> }
+    serde_json::from_slice::<Named>(body).map(|request| request.model)
+}
+
+pub fn model_name_matches(want: &str, alias: Option<&str>) -> bool {
+    !want.is_empty() && alias == Some(want)
+}
+
+/// Routes exposed by the inference listener; administrative and browser routes are excluded.
+pub fn inference_route(method: &str, path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or_default();
+    let get = matches!(path, "/health" | "/props" | "/v1/status" | "/v1/models" | "/metrics")
+        || path.strip_prefix("/v1/models/").is_some_and(|id| !id.is_empty() && !id.contains('/'));
+    let post = matches!(path, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses" | "/v1/completions" | "/tokenize" | "/detokenize");
+    match method { "GET" => get, "POST" => post, "OPTIONS" => get || post, _ => false }
+}
 
 /// Resolve only loopback addresses while the inference listener has no TLS.
 pub fn local_bind_addresses(addr: &str) -> anyhow::Result<Vec<std::net::SocketAddr>> {
@@ -77,8 +99,8 @@ impl std::fmt::Display for BodyTooLarge {
 
 impl std::error::Error for BodyTooLarge {}
 
-/// Reads one request, with a `Content-Length` or a chunked body (`Transfer-Encoding: chunked`, which wins when both
-/// are present). Headers are capped at 64 KiB and the body at [`MAX_BODY`] (8 MiB).
+/// Reads one request, with a `Content-Length` or a chunked body (`Transfer-Encoding: chunked`).
+/// Headers are capped at 64 KiB and the body at [`MAX_BODY`] (8 MiB).
 pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> { read_request_with(r, &|_| false) }
 
 /// [`read_request`], but a saved chat may be 256 MiB and a sandbox file 48 MiB when `big` passes the request's head
@@ -94,24 +116,53 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
     let mut h = r.take(64 << 10);
     let mut line = String::new();
     h.read_line(&mut line)?;
-    let mut it = line.split_whitespace();
+    anyhow::ensure!(!line.is_empty(), "empty request");
+    anyhow::ensure!(line.ends_with("\r\n"), "request line cut off or malformed");
+    let mut it = line.strip_suffix("\r\n").unwrap().split(' ');
     let (method, path) = (it.next().context("empty request")?.to_string(), it.next().context("no path")?.to_string());
+    anyhow::ensure!(!method.is_empty() && method.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        && !path.is_empty() && !path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        && matches!(it.next(), Some("HTTP/1.0" | "HTTP/1.1")) && it.next().is_none(), "bad request line");
     let (mut len, mut host, mut auth, mut json, mut form, mut proxied, mut chunked) = (0, String::new(), String::new(), false, false, false, false);
+    let mut has_length = false;
+    let (mut has_host, mut has_auth) = (false, false);
     let (mut origin, mut cors_headers) = (String::new(), String::new());
     loop {
         line.clear();
-        if h.read_line(&mut line)? == 0 { bail!("headers cut off or too long"); }
-        let l = line.trim_end();
+        if h.read_line(&mut line)? == 0 || !line.ends_with("\r\n") { bail!("headers cut off or too long"); }
+        let l = line.strip_suffix("\r\n").unwrap();
         if l.is_empty() { break; }
-        let Some((k, v)) = l.split_once(':') else { continue };
+        let (k, v) = l.split_once(':').context("malformed header")?;
+        anyhow::ensure!(!k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)), "bad header name");
+        anyhow::ensure!(!v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f), "bad header value");
         let (k, v) = (k.to_ascii_lowercase(), v.trim());
         match k.as_str() {
-            "content-length" => len = v.parse().context("bad Content-Length")?,
-            "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
-            "host" => host = v.to_string(),
-            "authorization" => auth = v.to_string(),
+            "content-length" => {
+                anyhow::ensure!(!has_length && !chunked, "ambiguous request framing");
+                anyhow::ensure!(!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()), "bad Content-Length");
+                len = v.parse().context("bad Content-Length")?;
+                has_length = true;
+            }
+            "transfer-encoding" => {
+                anyhow::ensure!(!has_length && !chunked && v.eq_ignore_ascii_case("chunked"), "unsupported or ambiguous Transfer-Encoding");
+                chunked = true;
+            }
+            "host" => {
+                anyhow::ensure!(!has_host && !v.is_empty(), "ambiguous or empty Host");
+                has_host = true;
+                host = v.to_string();
+            }
+            "authorization" => {
+                anyhow::ensure!(!has_auth, "ambiguous authorization");
+                has_auth = true;
+                auth = v.to_string();
+            }
             // The Anthropic API's key header (Claude Code with ANTHROPIC_API_KEY).
-            "x-api-key" if auth.is_empty() => auth = format!("Bearer {v}"),
+            "x-api-key" => {
+                anyhow::ensure!(!has_auth, "ambiguous authorization");
+                has_auth = true;
+                auth = format!("Bearer {v}");
+            }
             "content-type" => {
                 let ty = v.split(';').next().unwrap_or_default().trim();
                 json = ty.eq_ignore_ascii_case("application/json");
@@ -126,7 +177,7 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
     }
     // A saved chat holds its images, and a file for the sandbox may be 32 MB as base64: those two routes take more,
     // but only from someone the guard lets in.
-    let mut q = Request { method, path, host, auth, json, form, proxied, origin, cors_headers, body: Vec::new(), queued: None, received_at, parse_ms: 0.0 };
+    let mut q = Request { method, path, host, auth, json, form, proxied, origin, cors_headers, body: Vec::new(), requested_model: None, queued: None, received_at, parse_ms: 0.0 };
     let max: usize = match q.path.split('?').next().unwrap_or_default() {
         "/api/chat" if q.method == "POST" && big(&q) => max_body.max(256 << 20),
         "/api/sandbox/file" if q.method == "POST" && big(&q) => max_body.max(48 << 20),
@@ -140,7 +191,7 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
         // trailer lines after it are read and dropped.
         loop {
             line.clear();
-            if r.by_ref().take(1 << 10).read_line(&mut line)? == 0 { bail!("chunked body cut off"); }
+            if r.by_ref().take(1 << 10).read_line(&mut line)? == 0 || !line.ends_with("\r\n") { bail!("chunked body cut off"); }
             let n = usize::from_str_radix(line.split(';').next().unwrap_or_default().trim(), 16).context("bad chunk size")?;
             if n == 0 { break; }
             if n > max - body.len() {
@@ -151,12 +202,13 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
             if body.len() != at + n { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "chunked body cut off").into()); }
             line.clear();
             r.by_ref().take(1 << 10).read_line(&mut line)?;
-            if !line.trim_end().is_empty() { bail!("bad chunk end"); }
+            if line != "\r\n" { bail!("bad chunk end"); }
         }
         let mut t = r.by_ref().take(64 << 10);
         loop {
             line.clear();
-            if t.read_line(&mut line)? == 0 || line.trim_end().is_empty() { break; }
+            if t.read_line(&mut line)? == 0 || !line.ends_with("\r\n") { bail!("chunked trailer cut off or too long"); }
+            if line == "\r\n" { break; }
         }
     } else {
         if len > max {

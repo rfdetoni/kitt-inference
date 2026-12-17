@@ -24,6 +24,7 @@ rustc-ice-*.txt
 #.idea/
 
 # Local operator and upstream development files are not part of the import.
+/.kitt-work/
 /.omp
 /.nvim
 /.claude/

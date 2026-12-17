@@ -1,6 +1,8 @@
 # HIP (ROCm) backend
 
-`--backend hip` runs RustingStrata on an AMD card through ROCm. Status: experimental. It was brought up on one card,
+> This guide is inherited from upstream. HIP has not yet been validated for this KITT Inference fork.
+
+`--backend hip` runs KITT Inference on an AMD card through ROCm. Status: experimental. It was brought up on one card,
 an RX 9070 XT (gfx1201) with ROCm 7.2.3. Every number in this file was measured on that card.
 
 The Vulkan backend on AMD cards is in [AMD.md](AMD.md). The tested cards are in [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md).
@@ -14,7 +16,7 @@ The Vulkan backend on AMD cards is in [AMD.md](AMD.md). The tested cards are in 
 You do not need `hipcc`, ROCm headers or a C++ build step. `cargo build --release` is the whole build. hiprtc compiles
 the kernels at run time. The result is cached in `$XDG_CACHE_HOME/rusting_strata/<hash>.amdgcn`.
 
-RustingStrata looks for the two libraries on the loader path, then in `/opt/rocm/lib`, `/usr/lib/x86_64-linux-gnu`
+KITT Inference looks for the two libraries on the loader path, then in `/opt/rocm/lib`, `/usr/lib/x86_64-linux-gnu`
 and `/usr/local/lib`. It also tries the names that end in `.so.7` and `.so.6`.
 On Windows it looks for the HIP SDK's `amdhip64_7.dll` (or `_6`) and `hiprtc0702.dll` (down to `0601`) on
 `PATH`, then in the `bin` and `lib` folders of `%ROCM_PATH%`, `%HIP_PATH%`, `%ROCM_HOME%` and `%HIP_ROOT%`. A
@@ -32,7 +34,7 @@ those folders for the `hiprtc*`/`amdhip64*` name. Tested on TheRock 10.2 on Wind
 ```bash
 rustingstrata serve --model model.gguf --gpu --backend hip
 rustingstrata bench --model model.gguf --gpu --backend hip --pp 4096 --tg 48
-# measure chunk, MTP drafts and the short-prompt threshold once; later runs read strata-<model>-hip.json
+# measure chunk, MTP drafts and the short-prompt threshold once; later runs read kitt-<model>-hip.json
 rustingstrata calibrate --model model.gguf --backend hip
 ```
 

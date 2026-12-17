@@ -1,6 +1,8 @@
 # Models
 
-Which GGUF files RustingStrata runs, with which command, and what is limited per model. Flags are in
+> This guide is inherited from upstream. Model and GPU support has not yet been validated for this KITT Inference fork.
+
+Which GGUF files the upstream project runs, with which command, and what is limited per model. Flags are in
 [USAGE.md](USAGE.md). Speed tables are in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Architectures
@@ -28,7 +30,7 @@ The rows from Gemma 4 down have their own forward:
 - They open the GPU by themselves. `--gpu` is not needed.
 - The experts that do not fit in VRAM run on the CPU.
 - The chat page of one server loads them like the other models.
-- `rustingstrata calibrate` measures their prefill chunk too, except for DeepSeek. See [CALIBRATION.md](CALIBRATION.md).
+- `kitt-inference calibrate` measures their prefill chunk too, except for DeepSeek. See [CALIBRATION.md](CALIBRATION.md).
 
 Every model runs with `chat`, `generate`, `serve` and `bench`. `score` runs the Qwen-family rows, MiniCPM5, Kolibri 1.1,
 GigaChat 4 and Inkling 2. `check` is in [USAGE.md](USAGE.md). Image input is in [VISION.md](VISION.md).
@@ -69,7 +71,7 @@ types.
 Download a GGUF from [OpenBMB](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF) and start, for example:
 
 ```bash
-rustingstrata serve --gpu --backend cuda --model MiniCPM5-15B-A2.5B-Q4_K_M.gguf --ctx 8192 --mtp 0
+kitt-inference serve --gpu --backend cuda --model MiniCPM5-15B-A2.5B-Q4_K_M.gguf --ctx 8192 --mtp 0
 ```
 
 The current MiniCPM5 GPU implementation requires CUDA; Vulkan and HIP are not implemented for this architecture.
@@ -80,7 +82,7 @@ first shard.
 ## Qwen models
 
 ```bash
-rustingstrata chat --gpu --model <file>.gguf
+kitt-inference chat --gpu --model <file>.gguf
 ```
 
 Decode is greedy "The capital of France is" with `--gpu` (CUDA / Vulkan, second run) on an RTX 3060 12 GB with a
@@ -100,8 +102,8 @@ Ryzen 5 7600X and 32 GB RAM.
 ## Qwen4-35B-A3B (UD-Q5_K_M, 39.5 GB)
 
 ```bash
-rustingstrata chat --gpu --model Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf
-rustingstrata serve --gpu --model Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf --parallel 4 --ctx 16384
+kitt-inference chat --gpu --model Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf
+kitt-inference serve --gpu --model Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf --parallel 4 --ctx 16384
 ```
 
 - Pass the `-00001-of-00002` file. The second shard holds the 14.3 GiB n-gram table, which stays in RAM.
@@ -129,7 +131,7 @@ agrees with itself at 613 of 640. Speed is in [BENCHMARKS.md](BENCHMARKS.md).
 ## Ternary Bonsai 2 (2B and 9B, PTQ1_0)
 
 ```bash
-rustingstrata chat --model Ternary-Bonsai-2-9B-PTQ1_0.gguf --gpu
+kitt-inference chat --model Ternary-Bonsai-2-9B-PTQ1_0.gguf --gpu
 ```
 
 - PrismML's files: `Ternary-Bonsai-2-2B-PTQ1_0.gguf` (429 MB) and `Ternary-Bonsai-2-9B-PTQ1_0.gguf` (2.0 GB).
@@ -142,7 +144,7 @@ file. The PTQ1_0 file gives the same top token at 637 of 640 steps (99.5%), 2B a
 ## Gemma 4 (26B-A4B UD-Q4_K_XL, 17 GB)
 
 ```bash
-rustingstrata chat --model <file>.gguf
+kitt-inference chat --model <file>.gguf
 ```
 
 - `--kv`, `--chunk`, `--parallel` and `--cache-ram` have no effect.
@@ -158,8 +160,8 @@ Speed on the reference machine (RTX 3060 12 GB), a 595-token prompt and 64 reply
 The file is [Aleph-Alpha/Kolibri-1.1-GGUF](https://huggingface.co/Aleph-Alpha/Kolibri-1.1-GGUF).
 
 ```bash
-rustingstrata chat --model Kolibri-1.1-Q4_K_M.gguf
-rustingstrata serve --model Kolibri-1.1-Q4_K_M.gguf --addr 127.0.0.1:8080
+kitt-inference chat --model Kolibri-1.1-Q4_K_M.gguf
+kitt-inference serve --model Kolibri-1.1-Q4_K_M.gguf --addr 127.0.0.1:8080
 ```
 
 - The GPU is CUDA when an NVIDIA card and driver are present, Vulkan otherwise. `--backend vulkan` or `--backend cuda`
@@ -180,8 +182,8 @@ Two llama.cpp runs of the same file agree with each other at 40-45 of 48. Speed 
 The file is [ai-sage/GigaChat4-37B-A4B](https://huggingface.co/ai-sage/GigaChat4-37B-A4B).
 
 ```bash
-rustingstrata chat --model GigaChat4-37B-A4B-Q4_K_M.gguf
-rustingstrata serve --model GigaChat4-37B-A4B-Q4_K_M.gguf --addr 127.0.0.1:8080
+kitt-inference chat --model GigaChat4-37B-A4B-Q4_K_M.gguf
+kitt-inference serve --model GigaChat4-37B-A4B-Q4_K_M.gguf --addr 127.0.0.1:8080
 ```
 
 - `--mtp 1` drafts one token a step with the MTP layer of the file. It is off by default.
@@ -206,9 +208,9 @@ Quality: same top token as llama.cpp at 625 of 640 steps (97.7%). Speed is in [B
 
 ```bash
 M=DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf
-rustingstrata chat     --model $M [--think]
-rustingstrata generate --model $M --prompt "The capital of France is" -n 64
-rustingstrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
+kitt-inference chat     --model $M [--think]
+kitt-inference generate --model $M --prompt "The capital of France is" -n 64
+kitt-inference serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
 ```
 
 - Pass the first shard. The others are found next to it.
@@ -228,9 +230,9 @@ rustingstrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
 
 ```bash
 M=GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00004.gguf
-rustingstrata chat     --model $M
-rustingstrata generate --model $M --prompt "The capital of France is" -n 64
-rustingstrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
+kitt-inference chat     --model $M
+kitt-inference generate --model $M --prompt "The capital of France is" -n 64
+kitt-inference serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
 ```
 
 - Pass the first shard.
@@ -250,9 +252,9 @@ Speed is in [BENCHMARKS.md](BENCHMARKS.md).
 
 ```bash
 M=Hy4-flash-AD-IQ2_S-IQ2_XXS-00001-of-00002.gguf
-rustingstrata chat     --model $M
-rustingstrata generate --model $M --prompt "The capital of France is" -n 64
-rustingstrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
+kitt-inference chat     --model $M
+kitt-inference generate --model $M --prompt "The capital of France is" -n 64
+kitt-inference serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
 ```
 
 Pass the first shard.
@@ -294,9 +296,9 @@ cache:
 
 ```bash
 M=Inkling-2-Mini-IQ4_NL.gguf
-rustingstrata chat     --model $M
-rustingstrata generate --model $M --prompt "The capital of France is" -n 64
-rustingstrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
+kitt-inference chat     --model $M
+kitt-inference generate --model $M --prompt "The capital of France is" -n 64
+kitt-inference serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
 ```
 
 Unsloth's quants from `unsloth/Inkling-2-Mini-GGUF` load too:

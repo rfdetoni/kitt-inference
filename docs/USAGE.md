@@ -1,32 +1,34 @@
 # Usage
 
-Every command, flag and environment variable of `rustingstrata`. Install and quick start: [README](../README.md).
+> Migration in progress: this inherited guide is not fully updated for KITT Inference. The inference listener is loopback-only and has no TLS or session protocol. UI, MCP, administrative, slot-file and VRAM routes are unavailable. Flags and examples below may still describe upstream behavior.
+
+Commands, flags and environment variables for KITT Inference. Install and quick start: [README](../README.md).
 A server for other people: [HOSTING.md](HOSTING.md). Measured speeds: [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| (none) | Starts the server on http://127.0.0.1:8080 and opens the chat page. |
+| (none) | Starts the local inference server on http://127.0.0.1:8080. |
 | `interface` | Asks for the model, the mode and the main settings, then runs the command they make. |
 | `chat --model M` | Chat in the terminal. `-n` limits a reply (default 2048 tokens). |
 | `generate --model M --prompt TEXT` | Generates `-n` tokens (default 32). `--prompt -` reads stdin. |
-| `serve` | Chat page and API server. See [Server API](#server-api). |
+| `serve` | Local inference API server. See [Server API](#server-api). |
 | `bench --model M` | Speed test. Defaults: `--pp 512,4096`, `--tg 128`, `--reps 3`. |
 | `calibrate --model M` | Measures the best settings for this machine. See [Calibration](#calibration). |
 | `stats` | Prints what `serve` answered over all runs, by model and by API key name. |
-| `update` | Replaces the binary with the newest release. `update --check` only checks. |
+| `update` | Reports that verified updates are not configured. |
 | `info`, `check`, `perplexity`, `score` | Developer tools. Run them with `--help`. |
 
 A failed command prints one `error: ...` line and exits with status 1. Colours go only to a terminal. `NO_COLOR=1`
 turns them off.
 
 `serve` adds each answered chat to `usage.json` next to the default models folder
-(`~/.local/share/rusting_strata/usage.json` on Linux). Delete the file to start `stats` again.
+(`~/.local/share/kitt-inference/usage.json` on Linux). Delete the file to start `stats` again.
 
 ## Terminal
 
-`rustingstrata interface` asks for the model, the mode (terminal chat, chat page, API server or speed test), GPU or CPU,
+`kitt-inference interface` asks for the model, the mode, GPU or CPU,
 the context length and, for a server, the address. Enter takes the default in brackets. It prints the command it runs,
 so you can copy it.
 
@@ -40,103 +42,7 @@ so you can copy it.
 | `--graph` | off | Adds Braille graphs of prefill and decode speed. Requires `--pretty`. |
 | `--status-interval T` | `500ms` with `--pretty`, else `2s` | `100ms` through `5s`. Or `STRATA_STATUS_INTERVAL`; the flag wins. |
 
-`update` works on Linux and Windows x86_64. The old binary stays as `rustingstrata.old` until the next update. A
-source build is replaced by the release build. A binary under `/usr/` or `/opt/` (the AUR package
-`rustingstrata-bin`) or in winget's or Scoop's folders is left alone: use the package manager.
-
-At start, `serve` and a double-clicked binary ask GitHub once, with a 5 s limit, and print one line if a newer release
-is out. `STRATA_NO_UPDATE_CHECK=1` turns that off.
-
-## Chat page
-
-`rustingstrata` with no arguments opens the chat page. The page offers these models:
-
-- The models folder: `%LOCALAPPDATA%\rusting_strata\models` on Windows, `~/.local/share/rusting_strata/models`
-  elsewhere, or `serve --models-dir`.
-- GGUF files in the Hugging Face cache (`~/.cache/huggingface/hub`, `HF_HUB_CACHE`, `HF_HOME`) and in llama.cpp's
-  cache (`~/.cache/llama.cpp`, `LLAMA_CACHE`).
-- Downloads from Hugging Face. Set `HF_TOKEN` for gated repos.
-- A `.gguf` file by the full path the server sees. In a container that is a path inside the container.
-
-Chats are kept on disk, one file per chat in `chats/` in the folder that holds `mcp.json` (see below). That works
-when the page is opened on the same computer, or with the admin key. Otherwise the page keeps them in the browser.
-The routes are `GET /api/chats` (`?q=` searches), `GET /api/chat?id=`, `POST /api/chat` and `POST /api/chat/delete`.
-
-Empty sampler fields in the settings leave the server's flags in effect. `#selftest` after the address runs the page's
-checks.
-
-The models tab sets `--ctx`, `--kv`, `--cache-ram`, `--vram-margin`, `--mtp`, `--chunk`, `--parallel`, `--device` and
-`--auto-unload`. "Apply and reload" loads the model again with them. They stay until the server restarts. CPU threads
-(`--threads`) set there give that load a thread pool of its own; 0 takes the server's back. For a GPU model with
-no calibration file the page offers "calibrate".
-
-The image projector (`--mmproj`) and the n-gram table (`--ple`) are set there too, by full path, and they belong to
-the model that loads with them: another model keeps its own. Empty takes the default back (the flag, else a file next
-to the model); `none` loads no projector.
-
-`POST /api/load` does the same for a script, with the admin key only. It takes `"path"`, `"calibrate": true` and
-`"options"`: `ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`, `chunk` (`"dynamic"` or a token count), `parallel`, `device` as a string such as
-`"0,1"`, `auto_unload` in seconds (0 for never), `threads` (0 for the server's), `mmproj`, `ple`, `status_interval`,
-`pretty` and `graph`.
-
-### Tools (MCP)
-
-The chat page can call the tools of Model Context Protocol servers. List them in a JSON file, in the format other MCP
-clients use. Pass it with `serve --mcp FILE` or `KITT_INFERENCE_MCP`. The default is `mcp.json` in the `rusting_strata` folder
-that holds the default models folder.
-
-```json
-{"mcpServers": {
-  "files": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/notes"]},
-  "docs":  {"url": "https://example.com/mcp", "headers": {"Authorization": "Bearer ..."}}
-}}
-```
-
-- The `tools` switch beside `think` turns tools on. The tools tab in settings lists the servers and their tools, and
-  says why a server did not start. Untick a server or a tool to keep it from the model.
-- Each call waits for your answer unless "run tools without asking" is on. The tab also limits the tool rounds per
-  reply and the length of a tool result.
-- Tool definitions cost context and prefill time. The model needs a chat template with tool calls. The Qwen families
-  have one.
-- Only text results work. Resources, prompts, sampling and OAuth sign-in are not supported.
-- `STRATA_MCP_TIMEOUT` (seconds, default 120) limits one answer from a server.
-- On Windows a command starts through `cmd /c`. This path is not tested yet.
-- API clients send their own `tools` and are not affected.
-
-The routes are `GET /api/mcp`, `POST /api/mcp/reload` and `POST /api/mcp/call`. With keys set they need the admin
-key. Without keys they answer only requests from the same computer that name it `localhost`, `127.0.0.1` or `[::1]`
-and carry no proxy header (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`). Behind a reverse proxy or a tunnel always set
-`--api-key`: a proxy that adds no such header looks like a local browser.
-
-### Run commands
-
-The model can run shell commands and keep files for each chat. Each command runs in a new Docker container, so Docker
-must be installed and running. The settings show a "set up" button that builds the image (a few hundred MB, once).
-
-- The container has no network, a read-only system, no extra rights, and limits on CPU (1), memory (512 MB),
-  processes and time (20 s by default, at most 60 s). Output past 64 KB is cut.
-- It runs as your user. Its only writable folder is `/workspace`, which is `workspaces/<chat id>` in the folder that
-  holds `mcp.json`. Files there stay until the chat is deleted. One file may be up to 32 MB.
-- `STRATA_SANDBOX_NET=1` turns the network on. `STRATA_SANDBOX_IMAGE` names another image; "set up" then pulls it.
-- Do not give a command anything secret: the model sees its output.
-
-Projects group chats. A project's chats share its instructions, which go before each chat's own system prompt, and
-one folder: `workspaces/<project id>`, kept until the project is deleted. A project can use a folder on this computer
-instead. Commands then change the real files there, so pick a folder you can lose or have a copy of. Every `.git`
-in it (submodules too) is read-only for commands, and a `.git` a command makes anywhere in it is removed after it. A command can still change
-or add any file, including scripts you run later, so use a folder you can check with `git diff` before you run
-anything in it. A command can also lay out files that git reads as a bare repository; `git config --global
-safe.bareRepository explicit` makes git ignore those. The folder must exist. It cannot be the
-disk root, your home folder or a folder that holds it, a hidden folder in home such as `~/.ssh`, a system folder such
-as `/etc` or `/usr`, the folder that holds `mcp.json`, or a folder another project uses. It is never deleted by the
-page: deleting the project leaves it as it is. The file list skips `.git`, `node_modules` and `target` and
-shows at most 1000 files. Deleting a project keeps its chats, outside any project. Projects are kept in `projects/`
-beside `chats/`. The routes are `GET /api/projects`, `POST /api/project` and `POST /api/project/delete`.
-
-The routes are `GET /api/sandbox`, `POST /api/sandbox/setup`, `POST /api/sandbox/run`, `GET /api/sandbox/files`,
-`GET /api/sandbox/file`, `POST /api/sandbox/file` and `POST /api/sandbox/delete`. They are guarded like the MCP routes:
-with keys set they need the admin key, without keys they answer only this computer. Behind a reverse proxy or a tunnel
-always set `--api-key`: a proxy that adds no such header looks like a local browser.
+`update` and `update --check` report that this fork has no configured verified release. Startup does not check upstream releases.
 
 ## Flags
 
@@ -178,7 +84,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | Flag | Default | What it does |
 |---|---|---|
 | `--ctx N` | 4096 | KV cache size in tokens. |
-| `--vram-margin MB` | not set (512 for the expert slots) | VRAM left free. `512,256` is per device in `--device` order, `0:512,1:256` per GPU index. `/api/load`'s `vram_margin` takes the same three forms. |
+| `--vram-margin MB` | not set (512 for the expert slots) | VRAM left free. `512,256` is per device in `--device` order, `0:512,1:256` per GPU index. |
 | `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
 | `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
 | `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. |
@@ -385,21 +291,19 @@ flags work with the Qwen-family models only.
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--model PATH` | none | The model to load. Without it the client or the chat page picks one. |
-| `--router FILE` | none | Serves the models of FILE, one loaded at a time. See [Router file](#router-file). |
+| `--model PATH` | none | Local model to load at startup. |
+| `--router FILE` | none | Reads local model aliases and defaults. See [Router file](#router-file). |
 | `--default-model NAME` | none | With `--router`: the section loaded at startup. |
-| `--addr ADDR` | `127.0.0.1:8080` | Address to listen on. |
-| `--models-dir DIR` | the models folder | Folder of `.gguf` models the chat page offers. |
-| `--api-key KEY` | none | The admin key: `Authorization: Bearer KEY` on every request. |
+| `--addr ADDR` | `127.0.0.1:8080` | Loopback address to listen on. |
+| `--models-dir DIR` | the models folder | Local models directory used when resolving router files. |
+| `--api-key KEY` | none | Requires `Authorization: Bearer KEY` on requests. |
 | `--parallel N` | 1 | Requests answered at once (GPU). See [Parallel requests](#parallel-requests). |
 | `--max-tokens N` | what the context leaves | Most reply tokens a request may ask for, and the default. |
-| `--max-body MIB` | 8 | Largest HTTP request body in MiB (saved chats and sandbox files keep at least 256 / 48 MiB). |
+| `--max-body MIB` | 8 | Largest HTTP request body in MiB. |
 | `--auto-unload SECONDS` | never | Frees the model after this time without a chat request. |
 | `--alias NAME` | the file name | Model name in `/v1/models` and in the replies. |
-| `--no-webui` | off | Serves only the API. `/` answers `404`. |
 | `--cors-origin LIST` | none | Origins whose pages may call the server from a browser, or `*`. |
-| `--allowed-hosts LIST` | `KITT_INFERENCE_ALLOWED_HOSTS` | Allows a LAN name such as `ai-server.lan` when bound to `0.0.0.0`. |
-| `--mcp FILE` | `KITT_INFERENCE_MCP` | See [Tools (MCP)](#tools-mcp). |
+| `--allowed-hosts LIST` | `KITT_INFERENCE_ALLOWED_HOSTS` | Additional accepted Host names for the loopback listener when no API key is configured. |
 | `--slot-save-path DIR`, `--prompt-cache PATH` | none | See [Prompt caching](#prompt-caching). |
 | `--api-keys FILE`, `--usage-log FILE` | none | Customer keys and the request log. See [HOSTING.md](HOSTING.md). |
 
@@ -423,8 +327,8 @@ device = [0, 1]
 ```
 
 ```bash
-rustingstrata serve --preset qwen-32k.toml --ctx 8192   # a flag on the command line wins
-rustingstrata calibrate --preset qwen-32k.toml          # writes the tuned chunk, mtp, short and threads into the file
+kitt-inference serve --preset qwen-32k.toml --ctx 8192   # a flag on the command line wins
+kitt-inference calibrate --preset qwen-32k.toml          # writes the tuned chunk, mtp, short and threads into the file
 ```
 
 - A key that only another command takes is skipped, so one file serves `serve`, `chat` and `calibrate`.
@@ -433,56 +337,27 @@ rustingstrata calibrate --preset qwen-32k.toml          # writes the tuned chunk
 
 ### Router file
 
-`serve --router FILE` serves several models from one file, one loaded at a time. The file uses the preset syntax: the
-`name = value` lines above the first section are flags for the server and every model, and each `[name]` section is one
-model, named by its section header.
-
-```toml
-# router.toml
-addr = "0.0.0.0:8080"
-kv = "q8"
-
-[small]
-model = "Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf"   # a path, relative to the router file's folder
-ctx = 32768
-
-[big]
-model = "nokeepai/Qwen4-35B-A3B-Unbound-GGUF:Q6_K"   # a Hugging Face model
-ctx = 262144
-temp = 0.85
-```
-
-- A chat request whose `model` is a section name loads that model with its flags; the models folder is offered too. The
-  router's models come first in `/v1/models`, under their aliases.
-- `model` is a path relative to the router file's folder, or a Hugging Face `owner/repo/file.gguf` or `owner/repo:TAG`.
-  A file that is not on disk is downloaded into the models folder at startup, before the server listens. Two sections
-  cannot load the same file.
-- A section's flags replace the shared ones for that model; flags on the command line win over both. A sampling flag
-  (`temp`, `top_k`, ...) set in the file or on the command line also wins over the same field of a chat request, for
-  the file's models.
-- `--default-model NAME` loads a section at startup instead of loading none until a request names one; above the first
-  section it is `default-model = NAME`. It also takes a model file, as `model` in a section.
-- `--router` conflicts with `--model` and `--alias`, and goes without `--preset`: the file holds the flags itself.
+A router file can name local models and select one at startup with `--default-model`. A request cannot switch the model; names other than the loaded alias are rejected. Remote model identifiers must already resolve in the local cache, and the server does not download them. The listener accepts only loopback addresses.
 
 ### Calibration
 
 ```bash
-rustingstrata calibrate --model model.gguf
-rustingstrata calibrate --model ~/models     # every model in the folder and its subfolders
+kitt-inference calibrate --model model.gguf
+kitt-inference calibrate --model ~/models     # every model in the folder and its subfolders
 ```
 
 `calibrate` measures the best chunk, draft count, short-prompt threshold and CPU thread count. Later runs read them unless flags override.
 The options and the file names are in [CALIBRATION.md](CALIBRATION.md).
 
-The result goes to `~/.cache/rusting_strata`, to `$XDG_CACHE_HOME/rusting_strata` when that is set, or to
-`%LOCALAPPDATA%\rusting_strata` on Windows. In a container, set `XDG_CACHE_HOME` to a mounted path: `docker run --rm`
+The result goes to `~/.cache/kitt-inference`, to `$XDG_CACHE_HOME/kitt-inference` when that is set, or to
+`%LOCALAPPDATA%\kitt-inference` on Windows. In a container, set `XDG_CACHE_HOME` to a mounted path: `docker run --rm`
 otherwise discards the file on exit.
 
-CUDA NVRTC cubins use that same directory by default. `STRATA_CUBIN_CACHE_DIR` moves **only** the cubins, when
+CUDA NVRTC cubins use that same directory by default. `KITT_INFERENCE_CUBIN_CACHE_DIR` moves **only** the cubins, when
 several runs or a service need to share a writable cubin directory. It is not an alias for `XDG_CACHE_HOME`:
 routing profiles, calibration results and the HIP paths stay where `XDG_CACHE_HOME` (or `%LOCALAPPDATA%`, or
 `~/.cache`) puts them. An empty value is treated as unset. The cache key is unchanged: it hashes the generated
-source, the target architecture and the NVRTC tag (toolkit version plus `STRATA_NVRTC_OPTS`); a cubin is reused
+source, the target architecture and the NVRTC tag (toolkit version plus `KITT_INFERENCE_NVRTC_OPTS`); a cubin is reused
 only for the same triple, and the NVRTC version/architecture guards still apply. Writes are published by
 rename, so parallel processes cannot read a partial cubin.
 
@@ -500,28 +375,18 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=secret ANTHROPIC_MODE
 | Route | What it does |
 |---|---|
 | `POST /v1/chat/completions` | OpenAI chat completions, streamed or not. |
-| `GET /v1/models` | The loaded model first, then every other model the chat page offers. |
+| `GET /v1/models` | The loaded model, if one is available. |
 | `POST /v1/messages` | Anthropic Messages API: text, `tool_use` and `tool_result` blocks, the key in `x-api-key`. |
 | `POST /v1/messages/count_tokens` | Token count of a Messages request. |
 | `GET /props` | As llama-server: `default_generation_settings.n_ctx`, `n_ctx_train`, `model_alias`, `total_slots`. |
 | `POST /tokenize`, `POST /detokenize` | As llama-server. |
-| `POST /slots/0?action=save` | Also `restore` and `erase`. See [Slot save and restore](#slot-save-and-restore). |
-| `POST /v1/vram` | See [Lend VRAM](#lend-vram). |
-| `POST /api/load` | See [Chat page](#chat-page). |
-| `POST /api/unload` | Frees the model, as `--auto-unload` does. Also `/models/unload` as llama-server. See below. |
 | `GET /health` | See [HOSTING.md](HOSTING.md). |
-
-`POST /api/unload` needs the admin key. The body is empty, `{}`, or llama-server's `{"model": "name"}` (the name
-is not checked: one model is loaded at a time). A server with a key also takes a form post. A server without keys
-takes only JSON, so another web page cannot send it from the browser. Requests already running finish first. The
-reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":true,"model":"<name>"}`, with
-`"model":null` when no model was loaded. The next chat request loads the model again, also without `--auto-unload`.
 
 ### Request fields
 
 | Field | What it does |
 |---|---|
-| `model` | A name from `/v1/models`: the file name without `.gguf`. Another name than the loaded one switches the model. |
+| `model` | The loaded model alias from `/v1/models`. Other names are rejected; requests do not switch models. |
 | `temperature`, `top_k`, `top_p`, `min_p`, `seed` | Sampling; overrides the flags and the GGUF's `general.sampling.*`. Left out, the flag's value applies, else the GGUF's. |
 | `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `penalty_last_n` | As the flags in [Sampling](#sampling). |
 | `dry_multiplier`, `dry_base`, `dry_allowed_length` | The DRY sampler. |
@@ -536,9 +401,7 @@ reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":
 | `thinking_budget`, `chat_template_kwargs.thinking_budget` | Overrides `--thinking-budget`. Anthropic: `thinking.budget_tokens`. |
 | `chat_template_kwargs.preserve_thinking` | Overrides `--preserve-thinking`. |
 
-- `model`: replies in progress end first, and the request is answered after the load. An unknown name is answered by
-  the loaded model. A failed load gets `503` with the reason, and the next chat request loads the model that was there
-  before. With API keys only the admin key sees the other models and switches.
+- `model`: use the loaded model alias; unknown names are rejected without loading another model.
 - `logit_bias` takes the OpenAI object `{"15339": -100}` and llama.cpp's list
   `[[15339, -100], ["hello", 5], ["hello", false]]`. A text applies to each of its tokens. An unknown token id is a
   `400`.
@@ -606,7 +469,7 @@ When a request repeats the previous request's messages and adds new ones, only t
 reports it as `usage.prompt_tokens_details.cached_tokens`.
 
 - Qwen3.6's template drops the think block of earlier replies, which forces a full prefill on each new user message.
-  RustingStrata keeps those blocks by default. `--preserve-thinking false` follows the template.
+  KITT Inference keeps those blocks by default. `--preserve-thinking false` follows the template.
 - A request with another history, such as an agent's side request for a title, parks the conversation in host memory
   (`--cache-ram`). The next request that continues it takes it back.
 - `--prompt-cache PATH` keeps the last conversation and the newest 4 parked ones over a restart or model switch.
@@ -616,40 +479,10 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   With `--cache-ram 0` it parks up to 2048 MB per model.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
 
-### Slot save and restore
-
-`serve --slot-save-path DIR` turns on llama-server's slot endpoints. They need the admin key and the main engine on
-the GPU. Without the flag they answer 501.
-
-| Request | Result |
-|---|---|
-| `POST /slots/0?action=save` with `{"filename": "a.bin"}` | Writes slot 0's cached prompt to `DIR/a.bin`. Answers `n_saved`, `n_written`, `timings.save_ms`. |
-| `?action=restore` with the same body | Reads it back. Answers `n_restored`, `n_read`, `timings.restore_ms`. |
-| `?action=erase` | Drops it. Answers `n_erased`. |
-
-The next request whose prompt starts with the restored tokens prefills only the rest, even after a restart. A file is
-only read by the same model, `--kv` and device split. A file name is letters, digits, `-`, `_` and `.`, with no
-folder. Under `--parallel` the slot ids are 0 to N-1, and a slot that is answering a request is refused.
-
-### Lend VRAM
-
-`POST /v1/vram` with `{"reserve_mib": N}` shrinks or grows the expert cache until N MiB of the card are free, counting
-what every program holds. It needs the admin key and the main engine. `null` or `{}` goes back to the `--vram-margin`
-the model loaded with.
-
-- Experts that lose their slot run on the CPU, so answers go on, slower.
-- The answer has `status`, `reserve_mib`, `mapped`, `expert_slots`, `expert_slots_full`, `expert_cache_mib`,
-  `expert_cache_full_mib`, `vram_free_mib` and a `devices` list, or 400 with the reason.
-- `mapped: true` (`STRATA_MAP_EXPERTS`, see [HIP.md](HIP.md#integrated-gpus)) means the experts are read in place
-  and there are no slots to resize: the call is a no-op and only reports the memory still free.
-- The cache never goes below its floor, so check `vram_free_mib` against the reserve.
-- An error after the old slots are freed leaves the cache unusable. Load the model again.
-- The request follows PolyStrata's `POST /v1/vram`.
-
 ## Several GPUs
 
 ```bash
-rustingstrata serve --model model.gguf --gpu --device 0,1 --split 30,70
+kitt-inference serve --model model.gguf --gpu --device 0,1 --split 30,70
 ```
 
 `--device 0,1` splits the layers over the cards in proportion to their free VRAM, so more experts stay in VRAM. The
@@ -663,7 +496,7 @@ cards run one after the other: one request gets more memory, not twice the speed
 - The MTP head runs on the last device. EAGLE3 heads decode without drafts on a split.
 - `--backend hip` runs one device and refuses `--device 0,1`.
 - `--rpc HOST:PORT` runs the first layers on a GPU in another machine. See [RPC.md](RPC.md).
-- `calibrate` ignores `--split` with a note. Each device order has its own file (`strata-<model>-dev0-1.json`,
+- `calibrate` ignores `--split` with a note. Each device order has its own file (`kitt-<model>-dev0-1.json`,
   `-dev1-0.json`), so calibrate `--device 1,0` too to compare orders.
 - AMD cards clock down while the other card works. The fix is in [AMD.md](AMD.md). It took a two-card split from 44 to
   57 tok/s in one report.
@@ -722,7 +555,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_HA_MAILBOX=1` | The CPU attention waits on a spinning thread instead of a stream host function (measured the same). |
 | `STRATA_HA_PROF=1` | Prints the CPU attention's time per call every 320 calls. |
 | `STRATA_COLD_KEEP=1` | Marks bytes copied to VRAM reclaimable instead of dropping them from the page cache. |
-| `STRATA_CUBIN_CACHE_DIR` | unset: `XDG_CACHE_HOME`/`LOCALAPPDATA`/`~/.cache` + `rusting_strata` | Directory for CUDA NVRTC cubins only; an empty value is unset. It does not move calibration, routing profiles or HIP paths. The key and the NVRTC version/architecture guards are unchanged. See [Calibration](#calibration). |
+| `KITT_INFERENCE_CUBIN_CACHE_DIR` | unset: `XDG_CACHE_HOME`/`LOCALAPPDATA`/`~/.cache` + `kitt-inference` | Directory for CUDA NVRTC cubins only; an empty value is unset. It does not move calibration, routing profiles or HIP paths. The key and the NVRTC version/architecture guards are unchanged. See [Calibration](#calibration). |
 | `STRATA_ADAPT_EVERY`, `STRATA_ADAPT_SWAPS` | How `serve` learns the expert placement from the reply. Default: 16 swaps every 16 tokens. |
 | `STRATA_PREFILL_PROTECT=0` | Lets a prompt place experts freely. By default a prompt in `serve` moves at most 10% of the expert slots. |
 | `STRATA_RESET_COUNTS=1` | Turns that `serve` behaviour on for other commands. |

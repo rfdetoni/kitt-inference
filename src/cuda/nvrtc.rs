@@ -123,9 +123,9 @@ pub fn missing() -> anyhow::Error {
         tried.join(", "))
 }
 
-/// `STRATA_NVRTC_OPTS`: extra NVRTC options, space-separated (diagnostics: `--generate-line-info` makes
+/// `KITT_INFERENCE_NVRTC_OPTS`: extra NVRTC options, space-separated (diagnostics: `--generate-line-info` makes
 /// compute-sanitizer name the source line, `-G` turns the optimizer off). Part of the cubin cache key.
-pub fn extra_opts() -> String { std::env::var("STRATA_NVRTC_OPTS").unwrap_or_default() }
+pub fn extra_opts() -> String { std::env::var("KITT_INFERENCE_NVRTC_OPTS").unwrap_or_default() }
 
 /// Compile `src` to a cubin for `arch`.
 pub fn cubin(src: &str, arch: &str) -> anyhow::Result<Vec<u8>> {

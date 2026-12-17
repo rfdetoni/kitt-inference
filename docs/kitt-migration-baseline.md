@@ -21,3 +21,21 @@ Rust crate `kitt_inference`, and `KITT_INFERENCE_MODEL` in model tests. The
 default model and expert-cache directories use `kitt-inference`; existing
 upstream directories are left untouched. Remaining identity changes are not
 yet complete.
+
+CUDA cubin configuration now uses `KITT_INFERENCE_CUBIN_CACHE_DIR` and
+`KITT_INFERENCE_NVRTC_OPTS`; set these explicitly in place of their old
+`STRATA_` names. Calibration files now use `kitt-` names: regenerate them,
+leaving existing `strata-` files untouched. No old cache is silently imported.
+The incremental verifier uses `KITT_INFERENCE_VERIFY_INCREMENTAL` in place of
+`STRATA_VERIFY_INCREMENTAL`; the V100 knob script uses
+`KITT_INFERENCE_MODEL_27B` in place of `STRATA_MODEL_27B`.
+
+The local inference listener rejects browser, administration, file, MCP and
+slot routes with 404, including with `--parallel 2`. TLS, LAN access and
+sessions remain unimplemented; the listener remains loopback-only.
+
+The inherited `strata.bench.v1` JSON identifier is retained for compatibility
+with the existing benchmark reader; it identifies the record format, not the
+fork or a claim that measurements are equivalent.
+Completion responses return a null `system_fingerprint` until a genuine
+fingerprint of the active inference configuration is available.

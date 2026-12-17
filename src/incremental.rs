@@ -365,7 +365,7 @@ pub fn prepare_canonical(
                         };
                         encode_ms += t_e.elapsed().as_secs_f64() * 1e3;
 
-                        if std::env::var_os("STRATA_VERIFY_INCREMENTAL").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                        if std::env::var_os("KITT_INFERENCE_VERIFY_INCREMENTAL").as_deref() == Some(std::ffi::OsStr::new("1")) {
                             let full_prompt = tpl.prompt(jinja, msgs, tools, think, preserve, true)?;
                             let full_ids = tok.encode(&full_prompt)?;
                             anyhow::ensure!(ids == full_ids, "incremental prompt divergence: got {} tokens, oracle {}", ids.len(), full_ids.len());

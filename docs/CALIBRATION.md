@@ -1,7 +1,9 @@
 # Calibration
 
+KITT Inference uses `kitt-` calibration filenames in its own cache directory. Older `strata-` files are left untouched and are not loaded; rerun calibration to create a new file.
+
 `rustingstrata calibrate` measures which prefill chunk, MTP draft count, short-prompt threshold and CPU thread count are fastest for one
-model on this machine. It writes them to `strata-<model>.json` in the cache folder, and later runs read that file.
+model on this machine. It writes them to `kitt-<model>.json` in the cache folder, and later runs read that file.
 
 ```bash
 rustingstrata calibrate --model model.gguf
@@ -34,7 +36,7 @@ One run per model, backend and device combination is enough. Every supported arc
 | `--chunk-values A,B` | `256,512,1024,2048,4096` | Prefill chunks to search. |
 | `--seed N` | 1 | The same seed gives the same search. |
 | `--dry-run` | off | Print the workloads and the values to search. Load nothing. |
-| `--out DIR` | none | Also write every sample to `DIR/strata-<model>-calib-report.json`. |
+| `--out DIR` | none | Also write every sample to `DIR/kitt-<model>-calib-report.json`. |
 | `--pretty`, `--status-interval T` | off | Live panel, and how often it updates. |
 | `--mtp-model`, `--draft-model` | none | Measure with that draft file. Needs a single model file. |
 | `--ctx`, `--kv` | 4096, f16 | Conditions of the measurement, not searched. |
@@ -93,7 +95,7 @@ task's winner goes under `spec` in the same calibration file. Nothing else in th
 
 ## The calibration file
 
-The file is `~/.cache/rusting_strata/strata-<model>[-backend][-dev…].json`. `XDG_CACHE_HOME` moves the folder. The
+The file is `~/.cache/kitt-inference/kitt-<model>[-backend][-dev…].json`. `XDG_CACHE_HOME` moves the folder. The
 name holds the backend that opened and the device order (`-vulkan`, `-dev0-1`).
 
 | Field | Meaning |

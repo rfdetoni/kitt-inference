@@ -691,14 +691,14 @@ fn cache_key(src: &str, arch: &str, nvrtc: &str) -> u64 {
     h.finish()
 }
 
-/// The NVRTC part of the cubin key: toolkit version plus `STRATA_NVRTC_OPTS`. Kept separate from `ptx` so the tests
+/// The NVRTC part of the cubin key: toolkit version plus `KITT_INFERENCE_NVRTC_OPTS`. Kept separate from `ptx` so the tests
 /// can derive the same key without compiling (and without a device).
 fn nvrtc_tag(version: Option<(i32, i32)>, extra: &str) -> String {
     let v = version.map(|(maj, min)| format!("{maj}.{min}")).unwrap_or_else(|| "unverified".to_string());
     format!("{v} {extra}").trim_end().to_string()
 }
 
-/// Cubin directory: `STRATA_CUBIN_CACHE_DIR` when non-empty, else exactly the `expert_cache::cache_dir()` that
+/// Cubin directory: `KITT_INFERENCE_CUBIN_CACHE_DIR` when non-empty, else exactly the `expert_cache::cache_dir()` that
 /// routing profiles and calibration use. This override is cubins-only: it never redirects `XDG_CACHE_HOME`,
 /// `LOCALAPPDATA`, the profile files or the HIP paths.
 fn cubin_cache_dir_from(override_dir: Option<&std::ffi::OsStr>) -> PathBuf {
@@ -706,7 +706,7 @@ fn cubin_cache_dir_from(override_dir: Option<&std::ffi::OsStr>) -> PathBuf {
 }
 
 fn cubin_cache_dir() -> PathBuf {
-    cubin_cache_dir_from(std::env::var_os("STRATA_CUBIN_CACHE_DIR").as_deref())
+    cubin_cache_dir_from(std::env::var_os("KITT_INFERENCE_CUBIN_CACHE_DIR").as_deref())
 }
 
 fn cubin_path(dir: &Path, src: &str, arch: &str, tag: &str) -> PathBuf {
@@ -3089,7 +3089,7 @@ mod tests {
         assert_eq!(crate::expert_cache::cache_dir(), base, "the override must not move profiles or XDG paths");
     }
 
-    /// The key still includes the toolkit tag, and different `STRATA_NVRTC_OPTS` tags must stay distinct: a warm
+    /// The key still includes the toolkit tag, and different `KITT_INFERENCE_NVRTC_OPTS` tags must stay distinct: a warm
     /// run with diagnostics enabled cannot silently reuse a cubin compiled without them.
     #[test]
     fn nvrtc_tag_includes_extra_opts() {

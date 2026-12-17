@@ -429,8 +429,7 @@ struct Hosting {
     /// [default: no limit besides `--max-waiting`].
     #[arg(long)]
     max_per_key: Option<usize>,
-    /// Extra `Host` header names accepted by the chat page, model list and stats, comma-separated. Needed when the
-    /// server is reached through a LAN name while bound to `0.0.0.0`. [default: $KITT_INFERENCE_ALLOWED_HOSTS]
+    /// Extra accepted Host header names, comma-separated. [default: $KITT_INFERENCE_ALLOWED_HOSTS]
     #[arg(long, value_delimiter = ',')]
     allowed_hosts: Vec<String>,
     /// Origins whose web pages may call the server from a browser (CORS), comma-separated, or `*` for any. The
@@ -445,8 +444,7 @@ struct Hosting {
     /// leaves].
     #[arg(long)]
     max_tokens: Option<usize>,
-    /// Largest HTTP request body in MiB. Saved chats (`/api/chat`, 256 MiB) and sandbox files
-    /// (`/api/sandbox/file`, 48 MiB) keep at least their own limits.
+    /// Largest HTTP request body in MiB.
     #[arg(long, value_name = "MIB", default_value_t = serve::MAX_BODY >> 20)]
     max_body: usize,
     /// Requests answered at once (GPU): each gets its own slot of `--ctx` tokens of KV cache, and the
@@ -1838,7 +1836,7 @@ fn calibration_path(model: &Path, backend: &str, devices: &[usize]) -> PathBuf {
     let stem = model.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
     let mut sfx = if backend == "cuda" { String::new() } else { format!("-{backend}") };
     if devices.len() > 1 { sfx += &format!("-dev{}", devices.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("-")); }
-    kitt_inference::expert_cache::cache_dir().join(format!("strata-{stem}{sfx}.json"))
+    kitt_inference::expert_cache::cache_dir().join(format!("kitt-{stem}{sfx}.json"))
 }
 
 fn sanitize_cache_stem(raw: &str) -> String {
@@ -2132,8 +2130,7 @@ enum Cmd {
     /// usage.json next to the default models folder; delete that file to start again.
     #[command(alias = "statistics")]
     Stats,
-    /// Replace this binary with the newest GitHub release (Linux and Windows x86_64). The old one is kept as
-    /// `<name>.old`.
+    /// Report that automatic updates are unavailable for this fork.
     Update {
         /// Only say whether a newer release is out.
         #[arg(long)]
@@ -2145,22 +2142,15 @@ enum Cmd {
     /// A request that
     /// extends the previous one's messages prefills only the new part (usage.prompt_tokens_details.cached_tokens);
     /// one that keeps only the system prompt and tools (a compacted conversation) starts after them.
-    /// GET / is a chat page that can also switch between the models in `--models-dir` (POST /api/load), so the
-    /// server can start without `--model`.
+    /// The listener is loopback-only and has no browser UI or administrative routes.
     Serve {
         #[arg(long)]
         model: Option<PathBuf>,
-        /// Folder of .gguf models the chat page offers [default: $XDG_DATA_HOME/kitt-inference/models,
+        /// Local models folder [default: $XDG_DATA_HOME/kitt-inference/models,
         /// %LOCALAPPDATA%\kitt-inference\models on Windows, else ~/.local/share/kitt-inference/models].
         #[arg(long)]
         models_dir: Option<PathBuf>,
-        /// Serve the models of FILE, one loaded at a time: the `name = value` lines above the first section are flags for
-        /// the server and every model (as `--preset`), each `[name]` section is a model, `model = PATH` (relative to FILE's
-        /// folder) or a Hugging Face `owner/repo/file.gguf` or `owner/repo:Q4_K_M` (downloaded into the models folder at
-        /// startup), and the model flags that replace the shared ones for it. A chat request whose `model` is a section
-        /// name loads that model; the models folder is offered too. Flags given here win over the file. A sampling flag
-        /// (`temp`, `top_k`, ...) set in the file or here also wins over the same field of a chat request, for the models
-        /// of the file.
+        /// Read local model aliases and defaults from FILE; requests cannot switch models.
         #[arg(long, value_name = "FILE", conflicts_with_all = ["model", "alias"])]
         router: Option<PathBuf>,
         /// With `--router`: the section NAME of FILE (or a model file, as `model` in a section) that the server loads at
@@ -2170,17 +2160,15 @@ enum Cmd {
         /// HTTP listener address; only loopback is available until HTTPS is implemented.
         #[arg(long, default_value = "127.0.0.1:8080")]
         addr: String,
-        /// Open the chat page in the browser (if the address is taken, open it and exit).
-        #[arg(long)]
+        /// Browser UI is unavailable.
+        #[arg(long, hide = true)]
         open: bool,
         /// Require `Authorization: Bearer <key>` on every request [default: $KITT_INFERENCE_API_KEY, which keeps the key out
         /// of the process list].
         #[arg(long)]
         api_key: Option<String>,
-        /// MCP servers whose tools the chat page may call: a JSON file `{"mcpServers": {"name": {"command": ..,
-        /// "args": [..], "env": {..}} | {"url": .., "headers": {..}}}}` [default: $KITT_INFERENCE_MCP, else mcp.json beside the
-        /// default models folder]. The servers start when the page first asks for them.
-        #[arg(long)]
+        /// MCP is unavailable on the inference listener.
+        #[arg(long, hide = true)]
         mcp: Option<PathBuf>,
         #[command(flatten)]
         host: Hosting,
@@ -3476,6 +3464,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             r.finish()?;
         }
         Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, mut engine } => {
+            anyhow::ensure!(!open, "--open is unavailable: the inference server has no browser UI");
+            anyhow::ensure!(mcp.is_none(), "--mcp is unavailable on the inference server");
             let bind_addresses = serve::local_bind_addresses(&addr)?;
             let state_dir = match &host.state_dir { Some(path) => path.clone(), None => kitt_inference::identity::state_dir()? };
             let identity = std::sync::Arc::new(kitt_inference::identity::Identity::load(&state_dir)?);
@@ -3490,7 +3480,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // Before the model is loaded: a slot count outside 1..=255 is an invalid request, not a downgrade.
             anyhow::ensure!((1..=255).contains(&engine.parallel), "--parallel {}: 1 to 255 slots", engine.parallel);
             let dir = models_dir.unwrap_or_else(models_dir_default);
-            // `--router`: find each model's file, downloading what is not on disk, before the server listens.
+            // Resolve router models without network access before the server listens.
             let mut routed = Vec::new();
             let mut load = None;
             if router.is_some() && let Some(RouterFile { path: file, entries }) = ROUTER.get() {
@@ -3546,7 +3536,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let max_body = host.max_body.checked_mul(1 << 20).context("--max-body is too large")?;
             let url = format!("http://{addr}/");
             let listener = match TcpListener::bind(bind_addresses.as_slice()) {
-                Err(e) if open && e.kind() == std::io::ErrorKind::AddrInUse => { open_browser(&url); return Ok(()); }
                 l => l?,
             };
             anyhow::ensure!(listener.local_addr()?.ip().is_loopback(), "listener must be bound to loopback");
@@ -3617,8 +3606,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         let k = k.read().unwrap();
                         (k.any() || serve::host_ok(&r.host, &a, &allowed)) && k.who(&r.auth).is_some_and(|w| w.admin)
                     };
-                    let q = c.set_write_timeout(Some(Duration::from_secs(30))).map_err(Into::into)
-                        .and_then(|_| serve::read_request_limited(&mut BufReader::new(serve::Deadline::new(&c, Instant::now() + serve::REQUEST_TIME)), max_body, &tools_ok));
+                    let mut q = c.set_write_timeout(Some(Duration::from_secs(30))).map_err(Into::into)
+                        .and_then(|_| serve::read_request_limited(&mut BufReader::new(serve::Deadline::new(&c, Instant::now() + serve::REQUEST_TIME)), max_body, &|_| false));
+                    if let Ok(r) = &q && !serve::inference_route(&r.method, &r.path) {
+                        let b = json!({"error": {"message": "route not found", "type": "not_found"}}).to_string();
+                        let _ = write!(&c, "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                        oc.fetch_sub(1, Relaxed);
+                        return;
+                    }
                     let reply = |v: serde_json::Value, status: &str| {
                         let b = v.to_string();
                         let _ = write!(&c, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
@@ -3812,6 +3807,33 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         }
                         _ => {}
                     }
+                    // A client may name only the currently bound model, including one parked by auto-unload.
+                    if let Ok(r) = &mut q && r.method == "POST" && r.json
+                        && matches!(r.path.split('?').next(), Some("/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses" | "/v1/completions")) {
+                        let allowed_host = match k.read() {
+                            Ok(keys) => keys.any() || serve::host_ok(&r.host, &a, &allowed),
+                            Err(_) => return reply(json!({"error": {"code": "unavailable", "message": "authorization unavailable"}}), "503 Service Unavailable"),
+                        };
+                        if !allowed_host {
+                            return reply(json!({"error": {"code": "forbidden", "message": "host is not allowed"}}), "403 Forbidden");
+                        }
+                        let want = match serve::requested_model(&r.body) {
+                            Ok(want) => want,
+                            Err(_) => return reply(json!({"error": {"code": "invalid_request", "message": "invalid request body or model"}}), "400 Bad Request"),
+                        };
+                        if let Some(want) = &want {
+                            let matches = {
+                                let Ok(g) = st.lock() else {
+                                    return reply(json!({"error": {"code": "unavailable", "message": "model state unavailable"}}), "503 Service Unavailable");
+                                };
+                                serve::model_name_matches(want, g.model.as_deref())
+                            };
+                            if !matches {
+                                return reply(json!({"error": {"code": "model_not_found", "message": "requested model is not active"}}), "404 Not Found");
+                            }
+                        }
+                        r.requested_model = want;
+                    }
                     // A customer key over `--max-per-key` is refused here, before it takes a place in the queue.
                     let hold = match (who.as_ref(), per_key) {
                         (Some(w), Some(cap)) if !w.admin => match serve::Hold::take(&held, w.id, cap) {
@@ -3827,7 +3849,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         _ => None,
                     };
                     // A streamed chat for a model that answers one request at a time gets its head while it waits.
-                    let mut q = q;
                     if let Ok(r) = &mut q && st.lock().unwrap().own && matches!(r.path.split('?').next(), Some("/v1/chat/completions" | "/v1/responses" | "/v1/completions")) && r.method == "POST" && who.is_some()
                         && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed))
                         && serde_json::from_slice::<serde_json::Value>(&r.body).is_ok_and(|v| v["stream"] == true) {
@@ -3848,8 +3869,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // `--router`: `--ctx` as given on the command line or above the first section.
             let ctx0 = kitt_inference::CTX.load(Relaxed);
             say!("listening on {} (models folder: {})", term::hl(&url), s.dir.display());
-            // Chats wait while a model loads; the page shows at once.
-            if open { open_browser(&url); }
             loop {
                 let (p, mut w) = match next.take() {
                     Some(x) => x,
@@ -4873,7 +4892,7 @@ fn write_report(s: &CalibSettings, result: &calibrate::SearchResult) -> anyhow::
     if let Some(out) = &s.out {
         std::fs::create_dir_all(out)?;
         let stem = s.model.file_stem().and_then(|x| x.to_str()).unwrap_or("model");
-        let report = out.join(format!("strata-{stem}-calib-report.json"));
+        let report = out.join(format!("kitt-{stem}-calib-report.json"));
         std::fs::write(&report, serde_json::to_string_pretty(result)?)?;
         say!("full benchmark report: {}", report.display());
     }
@@ -5596,8 +5615,8 @@ impl Serving {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Next::Stop,
             };
             let chat = self.wants_model(&q);
-            // The model the request names, else the one `--auto-unload` freed.
-            if chat && let Some(p) = self.other(&q, l.as_deref().map(|l| l.path.as_path())).or_else(|| self.asleep.lock().unwrap().clone().filter(|_| l.is_none())) {
+            // Only an explicitly configured model parked by auto-unload can wake here.
+            if chat && let Some(p) = self.asleep.lock().unwrap().clone().filter(|_| l.is_none()) {
                 *self.parked.lock().unwrap() = Some((c, q, i, hold));
                 return Next::Wake(p);
             }
@@ -5639,35 +5658,6 @@ impl Serving {
         self.routed_for(p).map(|r| r.alias.clone()).or_else(|| self.alias.clone()).unwrap_or_else(|| stem(p))
     }
     fn models(&self) -> Vec<(String, PathBuf, u64)> { offered(&self.dir, self.model.as_ref(), &self.extra.lock().unwrap(), &self.routed) }
-    /// The model a chat request names when it is not `loaded` and the server offers it (by file name, as
-    /// `/v1/models` lists it, or by its name in the page's list): the server loads it for the request, as the page's
-    /// model switch does. Only an admin key may (customer keys may not load models), and a name that no offered
-    /// model has is answered by the loaded model.
-    fn other(&self, q: &anyhow::Result<serve::Request>, loaded: Option<&Path>) -> Option<PathBuf> {
-        #[derive(serde::Deserialize)]
-        struct Named { model: Option<String> }
-        let Ok(r) = q else { return None };
-        if !self.wants_model(q) || !self.keys.read().unwrap().who(&r.auth).is_some_and(|w| w.admin) { return None; }
-        let want = serde_json::from_slice::<Named>(&r.body).ok()?.model?;
-        Self::other_model(&want, loaded.map(|p| (p, self.name(p))), &self.routed, || self.models())
-    }
-    /// The model named `want` that is not `loaded` (the loaded model's file and name), else None. A `--router`
-    /// section's name comes first, even before the loaded model's file name; `models`, the offered models, are only
-    /// read when no section has the name and the loaded model does not either.
-    fn other_model(want: &str, loaded: Option<(&Path, String)>, routed: &[Routed],
-                   models: impl FnOnce() -> Vec<(String, PathBuf, u64)>) -> Option<PathBuf> {
-        let not_loaded = |p: &Path| loaded.as_ref().is_none_or(|(l, _)| !same_file(p, l));
-        if let Some(r) = routed.iter().find(|r| r.alias == want) {
-            return not_loaded(&r.path).then(|| r.path.clone());
-        }
-        // Before the folders are read: most requests name the loaded model.
-        // The file name with a split model's shard number still names it, as `/v1/models` listed it up to v1.5.1.
-        let named = |p: &Path| want == stem(p) || p.file_stem().and_then(|n| n.to_str()) == Some(want);
-        if loaded.as_ref().is_some_and(|(p, name)| want == name || named(p)) { return None; }
-        // ponytail: two files with one name in different folders: the first of the list is meant.
-        models().into_iter().find(|(id, p, _)| named(p) || want == id).map(|m| m.1).filter(|p| not_loaded(p))
-    }
-
     /// Adds a GGUF file from anywhere on this computer to the list (`/api/load` with `path`). Only the file's
     /// first four bytes are read, so the route tells a caller no more than whether a path is a GGUF file.
     fn add(&self, p: &Path) -> anyhow::Result<()> {
@@ -5879,7 +5869,7 @@ impl Serving {
         let (tx, jobs) = channel::<Job>();
         let (next, live) = (std::sync::Mutex::new(None), std::sync::atomic::AtomicUsize::new(0));
         // `--auto-unload`: when the last chat request ended, and whether the loop ended for it.
-        let (last, mut idle, mut wake) = (std::sync::Mutex::new(Instant::now()), false, None);
+        let (last, mut idle) = (std::sync::Mutex::new(Instant::now()), false);
         let rx = self.rx.lock().unwrap();
         let n = g.slots();
         std::thread::scope(|sc| {
@@ -5888,11 +5878,9 @@ impl Serving {
             let (jobs, mut s) = (jobs, Sched { held: vec![false; n], freed: vec![0; n], who: vec![0; n], ..Default::default() });
             let mut open = true;
             loop {
-                while open && wake.is_none() && next.lock().unwrap().is_none() {
+                while open && next.lock().unwrap().is_none() {
                     let parked = self.parked.lock().unwrap().take();
                     match parked.map_or_else(|| rx.try_recv(), Ok) {
-                        // A chat request names another model: it waits while the replies in progress end.
-                        Ok(x) if let Some(p) = self.other(&x.1, Some(path)) => { *self.parked.lock().unwrap() = Some(x); wake = Some(p); }
                         Ok((c, q, i, hold)) => {
                             live.fetch_add(1, Relaxed);
                             let (tx, tok, tpl, jinja, name, path, next, live, last) = (tx.clone(), &**tok, *tpl, *jinja, name.clone(), path.clone(), &next, &live, &last);
@@ -5918,7 +5906,7 @@ impl Serving {
                 if open && self.stopped() { say!("stopped"); open = false; }
                 // Once a load or unload is requested, stop dispatching queued requests and drain every worker before
                 // returning the action to the model loop. This keeps the runner alive through active generations.
-                if (!open || wake.is_some() || next.lock().unwrap().is_some()) && live.load(Relaxed) == 0 { break; }
+                if (!open || next.lock().unwrap().is_some()) && live.load(Relaxed) == 0 { break; }
                 // A request that comes now stays in the queue and loads the model again.
                 if live.load(Relaxed) == 0 && self.idle.lock().unwrap().is_some_and(|d| last.lock().unwrap().elapsed() >= d) { idle = true; break; }
                 s.take(&jobs, s.wait());
@@ -6033,7 +6021,7 @@ impl Serving {
                 if s.ready() { s.run(g); }
             }
         });
-        match (next.into_inner().unwrap(), wake) { (Some(Action::Load(p, w)), _) => Next::Load(p, w), (Some(Action::Unload(w)), _) => Next::Unload(w), (None, Some(p)) => Next::Wake(p), (None, None) if idle => Next::Idle, _ => Next::Stop }
+        match next.into_inner().unwrap() { Some(Action::Load(p, w)) => Next::Load(p, w), Some(Action::Unload(w)) => Next::Unload(w), None if idle => Next::Idle, _ => Next::Stop }
     }
 }
 
@@ -6134,9 +6122,7 @@ fn offered(dir: &Path, model: Option<&PathBuf>, extra: &[PathBuf], routed: &[Rou
     v
 }
 
-/// The file of a `--router` model: `model` as a path (relative to `base`, the router file's folder), else a Hugging
-/// Face model, `owner/repo/file.gguf` or `owner/repo:TAG` (the one model file whose name holds TAG, in any case), from
-/// the hub cache or the models folder `dir`, else downloaded into `dir` as the page's downloads are.
+/// Resolve a local router model or a previously cached Hugging Face file, without network access.
 fn resolve_model(model: &str, base: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     let p = base.join(model);
     if p.is_file() { return Ok(p); }
@@ -6154,41 +6140,19 @@ fn resolve_model(model: &str, base: &Path, dir: &Path) -> anyhow::Result<PathBuf
         Some(f) => f.to_string(),
         None => {
             let t = tag.to_ascii_lowercase();
-            let has = |f: &str| f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase().contains(&t);
-            // Offline first: the repo's one file with the tag in the hub cache.
-            let cached: Vec<&str> = hub.iter().filter_map(|m| m.0.strip_prefix(&prefix)).filter(|f| has(f)).collect();
-            if let [f] = cached[..] { f.to_string() } else {
-                let all = hf::list(repo)?;
-                let hits: Vec<&str> = all.iter().map(|x| x.0.as_str()).filter(|f| has(f)).collect();
-                match hits[..] {
-                    [f] => f.to_string(),
-                    [] => anyhow::bail!("{repo} has no model file with {tag:?} in its name: {}", all.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(", ")),
-                    _ => anyhow::bail!("{tag:?} is in several file names of {repo} ({}): give owner/repo/file.gguf", hits.join(", ")),
-                }
+            let cached: Vec<&str> = hub.iter().filter_map(|m| m.0.strip_prefix(&prefix))
+                .filter(|f| f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase().contains(&t)).collect();
+            match cached[..] {
+                [f] => f.to_string(),
+                [] => anyhow::bail!("{repo}: no cached model matches {tag:?}; provide a local model file"),
+                _ => anyhow::bail!("{repo}: multiple cached models match {tag:?}; provide a local model file"),
             }
         }
     };
-    if let Some(p) = local(&file) { return Ok(p); }
-    say!("downloading {file} of {repo} into {}", dir.display());
-    let progress = std::sync::Mutex::new(hf::Progress::default());
-    std::thread::scope(|sc| {
-        let h = sc.spawn(|| hf::download(repo, &file, dir, &progress));
-        let mut last = Instant::now();
-        while !h.is_finished() {
-            std::thread::sleep(Duration::from_millis(200));
-            if last.elapsed() >= Duration::from_secs(10) {
-                last = Instant::now();
-                let g = progress.lock().unwrap();
-                say!("downloading {file}: {} of {} MiB", g.done >> 20, g.total >> 20);
-            }
-        }
-        h.join().expect("download thread")
-    })?;
-    local(&file).with_context(|| format!("{repo} {file}: downloaded, but not in {}", dir.display()))
+    local(&file).with_context(|| format!("{repo} {file}: not cached; provide a local model file"))
 }
 
-/// `default-model` of a `--router` file: the model of the section named `m`, else `m` as `resolve_model` finds it (a path
-/// relative to `base`, the router file's folder, or a Hugging Face model, downloaded into `dir` if missing).
+/// The section named `m`, or a local model resolved relative to the router file.
 fn default_model_path(m: &str, routed: &[Routed], base: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     match routed.iter().find(|r| r.alias == m) {
         Some(r) => Ok(r.path.clone()),
@@ -6348,16 +6312,6 @@ fn models_dir_default() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME").or_else(|| std::env::var_os("LOCALAPPDATA")).map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"))
         .join("kitt-inference").join("models")
-}
-
-fn open_browser(url: &str) {
-    #[cfg(windows)]
-    let r = std::process::Command::new("cmd").args(["/c", "start", "", url]).spawn();
-    #[cfg(target_os = "macos")]
-    let r = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let r = std::process::Command::new("xdg-open").arg(url).spawn();
-    if let Err(e) = r { say!("could not open a browser ({e}); open {url}"); }
 }
 
 /// One Messages API stream event.
@@ -6653,7 +6607,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         Ok(write!(w, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(w))?)
     };
     // A malformed request gets a 400 (best effort: the client may be gone) and is still logged.
-    let serve::Request { method, path, host, auth, json, form, body, received_at, parse_ms, .. } = match q {
+    let serve::Request { method, path, host, auth, json, form, body, requested_model, received_at, parse_ms, .. } = match q {
         Ok(q) => q,
         Err(err) => {
             let _ = send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
@@ -6680,6 +6634,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
     // state (busy, cached tokens, owner), so it is allowed here too.
     if !who.admin && !matches!(route, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses" | "/v1/completions" | "/v1/models" | "/tokenize" | "/detokenize" | "/slots") && !route.starts_with("/v1/models/") {
         return send(&mut w, "403 Forbidden", json!({"error": {"message": "this key may use only /v1/chat/completions, /v1/responses, /v1/completions, /v1/messages (and count_tokens), /v1/models, /slots, /tokenize and /detokenize", "type": "permission_error"}}));
+    }
+    if let (Some(want), Some(model)) = (requested_model.as_deref(), l.as_ref())
+        && !serve::model_name_matches(want, Some(&model.name)) {
+        return send(&mut w, "409 Conflict", json!({"error": {"code": "model_changed", "message": "model changed while the request was queued"}}));
     }
     match (method.as_str(), route) {
         ("GET", "/api/models") => {
@@ -7073,7 +7031,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let n = room(e, ids.len(), req.max_tokens.unwrap_or(usize::MAX).min(s.max_tokens));
             if n == 0 { return send(&mut w, "400 Bad Request", json!({"error": {"message": serve::too_long(ids.len(), e.ctx), "type": "invalid_request_error"}})); }
             let id = format!("chatcmpl-{i}");
-            let fp = concat!("fp_strata_", env!("CARGO_PKG_VERSION"));
+            let fp: Option<&str> = None;
             let chunk = |delta: serde_json::Value, finish: Option<&str>| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": name, "system_fingerprint": fp,
                 "choices": [{"index": 0, "delta": delta, "logprobs": null, "finish_reason": finish}]});
             // With tools, a stream holds back the text from a `<tool_call>` tag on until the reply is parsed.
@@ -7428,7 +7386,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let n = room(e, ids.len(), req.max_tokens.unwrap_or(usize::MAX).min(s.max_tokens));
             if n == 0 { return send(&mut w, "400 Bad Request", json!({"error": {"message": serve::too_long(ids.len(), e.ctx), "type": "invalid_request_error"}})); }
             let id = format!("cmpl-{i}");
-            let fp = concat!("fp_strata_", env!("CARGO_PKG_VERSION"));
+            let fp: Option<&str> = None;
             let chunk = |text: &str, finish: Option<&str>| json!({"id": id, "object": "text_completion", "created": created, "model": name,
                 "system_fingerprint": fp, "choices": [{"text": text, "index": 0, "logprobs": null, "finish_reason": finish}]});
             let mut cached = 0;
@@ -7765,6 +7723,8 @@ mod preset_tests {
         assert_eq!(super::resolve_model("owner/repo/x-Q4_K_M.gguf", std::path::Path::new(""), &d).unwrap(), d.join("owner/x-Q4_K_M.gguf"));
         let err = super::resolve_model("missing.gguf", &d, &d).unwrap_err();
         assert!(format!("{err:#}").contains("not a Hugging Face model"), "{err:#}");
+        let err = super::resolve_model("nonexistent-kitt-owner/nonexistent-kitt-repo/missing.gguf", &d, &d).unwrap_err();
+        assert!(format!("{err:#}").contains("not cached"), "{err:#}");
         let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["kitt-inference", "serve"]).unwrap().cmd else { panic!() };
         let routed = [super::Routed { alias: "fast".into(), path: d.join("a.gguf"), engine, ctx_given: false, device_given: false, forced: vec![] }];
         assert_eq!(super::default_model_path("fast", &routed, &d, &d).unwrap(), d.join("a.gguf"));
@@ -7781,42 +7741,6 @@ mod preset_tests {
         let ids_dot: Vec<_> = super::offered(&d, None, &[], &routed_dot).into_iter().filter(|m| m.1.starts_with(&d)).map(|m| m.0).collect();
         assert_eq!(ids_dot, ["fast", "b.gguf", "owner/x-Q4_K_M.gguf"]);
         assert!(super::same_file(&d.join("a.gguf"), &sub.join("../a.gguf")));
-        let _ = std::fs::remove_dir_all(&d);
-    }
-    #[test]
-    fn router_section_name_beats_even_the_loaded_filename() {
-        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["kitt-inference", "serve"]).unwrap().cmd else { panic!() };
-        let route = |alias: &str, file: &str| super::Routed {
-            alias: alias.into(), path: file.into(), engine: engine.clone(), ctx_given: false, device_given: false, forced: vec![],
-        };
-        for (alias, file) in [("fast", "fast.gguf"), ("big-00001-of-00002", "big-00001-of-00002.gguf")] {
-            let mut routed = [route("legacy", file), route(alias, "new.gguf")];
-            for _ in 0..2 {
-                let pick = |want, loaded: Option<&str>| {
-                    let current = loaded.map(|name| routed.iter().find(|r| r.alias == name).unwrap());
-                    super::Serving::other_model(want, current.map(|r| (r.path.as_path(), r.alias.clone())), &routed,
-                        || routed.iter().map(|r| (r.alias.clone(), r.path.clone(), 0)).collect())
-                };
-                assert_eq!(pick(alias, None), Some("new.gguf".into()));
-                assert_eq!(pick(alias, Some("legacy")), Some("new.gguf".into()));
-                assert_eq!(pick("legacy", Some(alias)), Some(file.into()));
-                assert_eq!(pick(alias, Some(alias)), None);
-                assert_eq!(pick("legacy", Some("legacy")), None);
-                assert_eq!(pick("new", None), Some("new.gguf".into()));
-                assert_eq!(pick("unknown", None), None);
-                routed.reverse();
-            }
-        }
-    }
-    #[test]
-    fn router_section_name_finds_the_loaded_file_by_another_path() {
-        let d = std::env::temp_dir().join(format!("strata-router-other-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(d.join("cfg")).unwrap();
-        std::fs::write(d.join("a.gguf"), b"GGUF").unwrap();
-        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["kitt-inference", "serve"]).unwrap().cmd else { panic!() };
-        let routed = [super::Routed { alias: "fast".into(), path: d.join("cfg/../a.gguf"), engine, ctx_given: false, device_given: false, forced: vec![] }];
-        assert_eq!(super::Serving::other_model("fast", Some((&d.join("a.gguf"), "fast".into())), &routed, Vec::new), None);
         let _ = std::fs::remove_dir_all(&d);
     }
     #[test]
@@ -7950,11 +7874,11 @@ mod flag_tests {
     #[test]
     fn calibration_file_per_backend_and_device_set() {
         let name = |b, d: &[usize]| super::calibration_path(std::path::Path::new("/m/Q-8B.gguf"), b, d).file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(name("cuda", &[0]), "strata-Q-8B.json");
-        assert_eq!(name("cuda", &[1]), "strata-Q-8B.json");
-        assert_eq!(name("vulkan", &[0]), "strata-Q-8B-vulkan.json");
-        assert_eq!(name("vulkan", &[0, 1]), "strata-Q-8B-vulkan-dev0-1.json");
-        assert_eq!(name("cuda", &[1, 0]), "strata-Q-8B-dev1-0.json");
+        assert_eq!(name("cuda", &[0]), "kitt-Q-8B.json");
+        assert_eq!(name("cuda", &[1]), "kitt-Q-8B.json");
+        assert_eq!(name("vulkan", &[0]), "kitt-Q-8B-vulkan.json");
+        assert_eq!(name("vulkan", &[0, 1]), "kitt-Q-8B-vulkan-dev0-1.json");
+        assert_eq!(name("cuda", &[1, 0]), "kitt-Q-8B-dev1-0.json");
     }
     #[cfg(target_os = "linux")]
     use super::cpu_topology_groups;

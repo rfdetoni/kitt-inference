@@ -36,7 +36,7 @@ ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"
 
 MODEL=${KITT_INFERENCE_MODEL:-/mnt/models/unsloth/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf}
-MODEL_27B=${STRATA_MODEL_27B:-/mnt/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_XL.gguf}
+MODEL_27B=${KITT_INFERENCE_MODEL_27B:-/mnt/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_XL.gguf}
 BIN=${STRATA_BIN:-target/release/rustingstrata}
 JSON_DIR=${STRATA_JSON_DIR:-target/m0t6}
 LOG_DIR=$JSON_DIR/logs
