@@ -6238,7 +6238,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     engine.own_reserve(&g);
     // Declared before the model, so it is dropped after it.
     let _own = kitt_inference::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
-    let (mut aux_g, m);
+    let (aux_g, m);
     let mut r = if _own.is_some() {
         aux_g = None;
         let mmproj = engine.mmproj_for(model);
