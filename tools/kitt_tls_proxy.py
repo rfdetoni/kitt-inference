@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded LAN transport for a local KITT listener protected by an API key."""
+"""Bounded LAN transport for a local KITT listener with optional API key."""
 import argparse
 import hmac
 import ipaddress
@@ -65,9 +65,18 @@ class Handler(socketserver.BaseRequestHandler):
                         credentials.append(value[7:] if value.startswith(b'Bearer ') else b'')
                     elif name.lower() == b'x-api-key':
                         credentials.append(value.strip(b' \t'))
-                if len(credentials) != 1 or not hmac.compare_digest(credentials[0], self.server.api_key):
+                if self.server.api_key and (len(credentials) != 1 or not hmac.compare_digest(credentials[0], self.server.api_key)):
                     client.sendall(b'HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
                     return
+                if not self.server.api_key:
+                    lines = head.split(b'\r\n')
+                    hosts = [i for i, line in enumerate(lines[1:], 1) if line.partition(b':')[0].lower() == b'host']
+                    expected_host = f'{self.server.server_address[0]}:{self.server.server_address[1]}'.encode('ascii')
+                    if (len(hosts) != 1 or lines[hosts[0]].partition(b':')[2].strip().lower() != expected_host
+                            or any(line.partition(b':')[0].lower() == b'origin' for line in lines[1:])):
+                        return
+                    lines[hosts[0]] = f'Host: 127.0.0.1:{self.server.target[1]}'.encode('ascii')
+                    header = bytearray(b'\r\n'.join(lines) + b'\r\n\r\n' + bytes(header).split(b'\r\n\r\n', 1)[1])
                 with socket.create_connection(self.server.target, timeout=10) as upstream:
                     client.settimeout(30)
                     upstream.settimeout(30)
@@ -106,7 +115,7 @@ def main():
     if not 1 <= args.port <= 65535 or not 1 <= args.target_port <= 65535:
         parser.error('ports must be between 1 and 65535')
     api_key = os.environ.get('KITT_INFERENCE_API_KEY', '')
-    if len(api_key) < 32 or any(not 33 <= ord(c) <= 126 for c in api_key):
+    if api_key and (len(api_key) < 32 or any(not 33 <= ord(c) <= 126 for c in api_key)):
         parser.error('KITT_INFERENCE_API_KEY must contain at least 32 printable ASCII characters without spaces')
     if not args.http and os.name == 'posix':
         key_stat = os.lstat(args.key)

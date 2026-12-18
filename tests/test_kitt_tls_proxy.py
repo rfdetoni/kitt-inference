@@ -15,6 +15,55 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class TlsBridgeTest(unittest.TestCase):
+    def test_http_without_key_forwards_request(self):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'OK')
+
+            def log_message(self, *args):
+                pass
+
+        upstream = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        worker = threading.Thread(target=upstream.serve_forever, daemon=True)
+        worker.start()
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
+        env = dict(os.environ)
+        env.pop('KITT_INFERENCE_API_KEY', None)
+        proc = subprocess.Popen(['python3', str(ROOT / 'tools/kitt_tls_proxy.py'), '--http',
+                                 '--bind', '127.0.0.1', '--port', str(port),
+                                 '--target-port', str(upstream.server_port)], env=env)
+        try:
+            for _ in range(100):
+                try:
+                    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=1)
+                    conn.request('GET', '/v1/models')
+                    response = conn.getresponse()
+                    self.assertEqual((response.status, response.read()), (200, b'OK'))
+                    conn.close()
+                    break
+                except OSError:
+                    if proc.poll() is not None:
+                        self.fail('HTTP bridge exited during startup')
+                    time.sleep(.05)
+            else:
+                self.fail('HTTP bridge did not start')
+            for headers in ({'Origin': 'https://example.invalid'}, {'Host': 'attacker.invalid'}):
+                conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+                conn.request('GET', '/v1/models', headers=headers)
+                with self.assertRaises(http.client.RemoteDisconnected):
+                    conn.getresponse()
+                conn.close()
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+            upstream.shutdown()
+            upstream.server_close()
+            worker.join(10)
+
     def test_http_requires_key_and_forwards_request(self):
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
