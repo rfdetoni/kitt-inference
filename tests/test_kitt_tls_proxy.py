@@ -1,5 +1,6 @@
 """Exercise the LAN TLS bridge without loading a model or using a GPU."""
 import http.client
+import http.server
 import os
 from pathlib import Path
 import socket
@@ -14,6 +15,51 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class TlsBridgeTest(unittest.TestCase):
+    def test_http_requires_key_and_forwards_request(self):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'OK')
+
+            def log_message(self, *args):
+                pass
+
+        upstream = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        worker = threading.Thread(target=upstream.serve_forever, daemon=True)
+        worker.start()
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
+        key = 'test-key-test-key-test-key-test-key'
+        proc = subprocess.Popen(['python3', str(ROOT / 'tools/kitt_tls_proxy.py'), '--http',
+                                 '--bind', '127.0.0.1', '--port', str(port),
+                                 '--target-port', str(upstream.server_port)],
+                                env=dict(os.environ, KITT_INFERENCE_API_KEY=key))
+        try:
+            for _ in range(100):
+                try:
+                    with socket.create_connection(('127.0.0.1', port), timeout=.1):
+                        break
+                except OSError:
+                    if proc.poll() is not None:
+                        self.fail('HTTP bridge exited during startup')
+                    time.sleep(.05)
+            for headers, expected in [({}, 401), ({'Authorization': 'Bearer ' + key}, 200)]:
+                conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+                conn.request('GET', '/v1/models', headers=headers)
+                response = conn.getresponse()
+                self.assertEqual(response.status, expected)
+                if expected == 200:
+                    self.assertEqual(response.read(), b'OK')
+                conn.close()
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+            upstream.shutdown()
+            upstream.server_close()
+            worker.join(10)
+
     def test_tls_and_authorization_reach_local_server(self):
         with tempfile.TemporaryDirectory() as tmp:
             cert, key = Path(tmp) / 'cert.pem', Path(tmp) / 'key.pem'

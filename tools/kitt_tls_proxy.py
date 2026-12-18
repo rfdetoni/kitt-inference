@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded TLS transport for a local KITT listener protected by an API key."""
+"""Bounded LAN transport for a local KITT listener protected by an API key."""
 import argparse
 import hmac
 import ipaddress
@@ -44,7 +44,7 @@ class Handler(socketserver.BaseRequestHandler):
     def handle(self):
         try:
             self.request.settimeout(10)
-            with self.server.context.wrap_socket(self.request, server_side=True) as client:
+            with (self.server.context.wrap_socket(self.request, server_side=True) if self.server.context else self.request) as client:
                 header = bytearray()
                 deadline = time.monotonic() + 30
                 while b'\r\n\r\n' not in header:
@@ -75,7 +75,7 @@ class Handler(socketserver.BaseRequestHandler):
                     last_activity = time.monotonic()
                     while True:
                         ready, _, _ = select.select([client, upstream], [], [], 1)
-                        if client.pending() and client not in ready:
+                        if self.server.context and client.pending() and client not in ready:
                             ready.append(client)
                         if not ready and time.monotonic() - last_activity >= 900:
                             break
@@ -94,9 +94,12 @@ def main():
     parser.add_argument('--bind', required=True)
     parser.add_argument('--port', type=int, required=True)
     parser.add_argument('--target-port', type=int, required=True)
-    parser.add_argument('--cert', required=True)
-    parser.add_argument('--key', required=True)
+    parser.add_argument('--http', action='store_true', help='serve plaintext HTTP on a trusted LAN')
+    parser.add_argument('--cert')
+    parser.add_argument('--key')
     args = parser.parse_args()
+    if args.http and (args.cert or args.key) or not args.http and not (args.cert and args.key):
+        parser.error('use --http or provide both --cert and --key')
     address = ipaddress.ip_address(args.bind)
     if address.version != 4 or not address.is_private or address.is_unspecified or address.is_multicast:
         parser.error('--bind must be a specific private IPv4 address')
@@ -105,13 +108,15 @@ def main():
     api_key = os.environ.get('KITT_INFERENCE_API_KEY', '')
     if len(api_key) < 32 or any(not 33 <= ord(c) <= 126 for c in api_key):
         parser.error('KITT_INFERENCE_API_KEY must contain at least 32 printable ASCII characters without spaces')
-    if os.name == 'posix':
+    if not args.http and os.name == 'posix':
         key_stat = os.lstat(args.key)
         if not stat.S_ISREG(key_stat.st_mode) or key_stat.st_uid != os.getuid() or key_stat.st_mode & 0o077:
             parser.error('TLS private key must be owned by the current user and private')
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.load_cert_chain(args.cert, args.key)
+    context = None
+    if not args.http:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(args.cert, args.key)
     with Server((args.bind, args.port), context, ('127.0.0.1', args.target_port), api_key.encode('ascii')) as server:
         server.serve_forever()
 

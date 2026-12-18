@@ -2,7 +2,7 @@
 
 KITT Inference is an in-progress fork of RustingStrata, a Rust GGUF inference engine. Uses RustingStrata by Vasyl Trefilov. See [UPSTREAM.md](UPSTREAM.md), [NOTICE.md](NOTICE.md), and [LICENSE.md](LICENSE.md) for provenance, third-party notices, and licensing restrictions. The original author does not endorse this fork.
 
-**Status:** the inference listener is loopback-only. An authenticated HTTPS bridge and optional Avahi discovery are available for LAN use; `kitt-session/1` is not implemented. Do not expose the HTTP port remotely. The listener rejects browser UI, administrative, file, MCP, and slot routes. Requests do not switch models; only a model selected at startup can be used. Comparative fork performance has not been measured.
+**Status:** the inference listener is loopback-only. An authenticated HTTP or HTTPS bridge is available for LAN use; optional Avahi discovery requires HTTPS. `kitt-session/1` is not implemented. The listener rejects browser UI, administrative, file, MCP, and slot routes. Requests do not switch models; only a model selected at startup can be used. Comparative fork performance has not been measured.
 
 ## Build and run
 
@@ -24,23 +24,29 @@ Add `--gpu` and a compatible installed backend when appropriate. Only load files
 
 The local API supports `/health`, `/props`, `/v1/status`, `/v1/models`, and inference endpoints including `/v1/chat/completions`. `/props` reports only the capabilities currently available. Configure a local key using `KITT_INFERENCE_API_KEY` rather than passing a secret in process arguments. See `serve --help` for the current flags. The inherited [usage guide](docs/USAGE.md) is still being migrated and is not remote deployment guidance.
 
-For LAN use, `tools/kitt_tls_proxy.py` provides a bounded HTTPS bridge to a loopback listener. Both the bridge and the listener require the same `KITT_INFERENCE_API_KEY` of at least 32 printable ASCII characters. Supply the bridge with a certificate and private key for the specific private IPv4 address; clients must trust that certificate and send the API key. The bridge accepts one request per connection and is not a discovery or session service. The machine-specific desktop launcher creates a self-signed certificate and a random private API key on first use and prints their paths; transfer the certificate and API key to clients through a trusted channel. Keep the certificate's private key on the server. LAN connectivity has not been tested from another machine.
+For LAN use, `tools/kitt_tls_proxy.py` provides a bounded bridge to a loopback listener. The desktop launcher defaults to HTTP; set `KITT_LAN_PROTOCOL=https` to use HTTPS. Both the bridge and listener require the same `KITT_INFERENCE_API_KEY` of at least 32 printable ASCII characters. HTTP exposes the key and conversation contents to the local network; use it only on a trusted network. HTTPS uses a certificate for the selected private IPv4 address; clients must trust it. The bridge accepts one request per connection and is not a session service. The launcher creates a random private API key and, for HTTPS, a self-signed certificate, and prints their paths; transfer the key and certificate to clients through a trusted channel. Keep the certificate's private key on the server. LAN connectivity has not been tested from another physical machine.
 
-When Avahi and the Python D-Bus and GLib bindings are available, the desktop launcher also runs `tools/kitt_mdns.py`. It advertises `_kitt-inference._tcp` on the selected interface after the authenticated HTTPS endpoint reports a loaded model, and withdraws the service on shutdown. Announcements contain only the protocol version, server UUID and TLS flag. Treat discovery as untrusted and verify the certificate before sending credentials; direct HTTPS works without Avahi.
+In HTTPS mode, when Avahi and the Python D-Bus and GLib bindings are available, the desktop launcher also runs `tools/kitt_mdns.py`. It advertises `_kitt-inference._tcp` on the selected interface after the authenticated HTTPS endpoint reports a loaded model, and withdraws the service on shutdown. Announcements contain only the protocol version, server UUID and TLS flag. Treat discovery as untrusted and verify the certificate before sending credentials; direct HTTPS works without Avahi. HTTP mode uses the direct LAN address and does not advertise via mDNS.
 
-To check LAN access from a client without a GPU, copy the launcher's certificate and API key to the client through a trusted channel, keep the key file private, and replace the address and paths below. The address must match the certificate's IP or DNS name; use a new connection when selecting a different server. This example uses Python's standard library and validates the certificate and hostname:
+To check LAN access from a client without a GPU, copy the API key to the client through a trusted channel, keep the key file private, and replace the address and path below. For HTTPS also copy the certificate, set `KITT_PROTOCOL=https` and `KITT_CERT` to its path; the address must match the certificate's IP or DNS name. This example uses Python's standard library and validates the certificate and hostname when using HTTPS:
 
 ```sh
 export KITT_SERVER=192.168.1.10 KITT_PORT=8443
-export KITT_CERT="$HOME/kitt-cert.pem" KITT_KEY_FILE="$HOME/kitt-api-key"
+export KITT_PROTOCOL=http KITT_KEY_FILE="$HOME/kitt-api-key"
 python3 - <<'PY'
 import http.client, json, os, ssl
 
-context = ssl.create_default_context(cafile=os.environ['KITT_CERT'])
 with open(os.environ['KITT_KEY_FILE'], encoding='ascii') as f:
     key = f.read().strip()
-conn = http.client.HTTPSConnection(os.environ['KITT_SERVER'], int(os.environ['KITT_PORT']), context=context, timeout=120)
-body = json.dumps({'messages': [{'role': 'user', 'content': 'Reply with OK only.'}], 'max_tokens': 32})
+if os.environ['KITT_PROTOCOL'] == 'https':
+    context = ssl.create_default_context(cafile=os.environ['KITT_CERT'])
+    conn = http.client.HTTPSConnection(os.environ['KITT_SERVER'], int(os.environ['KITT_PORT']), context=context, timeout=120)
+elif os.environ['KITT_PROTOCOL'] == 'http':
+    conn = http.client.HTTPConnection(os.environ['KITT_SERVER'], int(os.environ['KITT_PORT']), timeout=120)
+else:
+    raise ValueError('KITT_PROTOCOL must be http or https')
+body = json.dumps({'messages': [{'role': 'user', 'content': 'Reply with OK only.'}], 'max_tokens': 32,
+                   'chat_template_kwargs': {'enable_thinking': False}})
 conn.request('POST', '/v1/chat/completions', body, {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
 response = conn.getresponse()
 print(response.status, response.read().decode('utf-8'))
