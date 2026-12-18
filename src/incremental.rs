@@ -254,7 +254,7 @@ pub struct IncrementalCommit {
     pub history_tail: String,
 }
 
-/// Result of canonical prompt preparation. This helper is not yet connected to the server.
+/// Result of canonical text prompt preparation.
 pub struct PreparedPrompt {
     pub ids: Vec<u32>,
     pub hist_ids: Vec<u32>,
@@ -306,7 +306,8 @@ pub fn prepare_canonical(
     let mut encode_ms = t_sys_enc.elapsed().as_secs_f64() * 1e3;
     let mut retokenized_tokens = if sys_hit { 0 } else { sys_ids.len() };
 
-    let open = msgs.last().is_some_and(|m| m.role == "assistant" && m.calls.is_empty());
+    let opened = tpl.prompt_open(jinja, msgs, tools, think, preserve)?;
+    let open = opened.is_some();
     let n_hist = msgs.len().saturating_sub(open as usize);
     let msg_hashes: Vec<u64> = msgs[..n_hist].iter().map(hash_msg).collect();
 
@@ -419,7 +420,7 @@ pub fn prepare_canonical(
     // Full render path (also used for initial turn and non-append-only fallbacks).
     // Still eliminates double full-history tokenization when `prompt` extends `history` at a safe boundary!
     let t_fr = Instant::now();
-    let prompt = match tpl.prompt_open(jinja, msgs, tools, think, preserve)? {
+    let prompt = match opened {
         Some(p) => p,
         None => tpl.prompt(jinja, msgs, tools, think, preserve, true)?,
     };
@@ -427,7 +428,11 @@ pub fn prepare_canonical(
     render_ms += t_fr.elapsed().as_secs_f64() * 1e3;
 
     let t_fe = Instant::now();
-    let (ids, hist_ids) = if !history.is_empty()
+    let (ids, hist_ids) = if prompt == history {
+        let ids = tok.encode(&prompt)?;
+        retokenized_tokens += ids.len();
+        (ids.clone(), ids)
+    } else if prev.is_some() && jinja.is_none() && !open && !history.is_empty()
         && prompt.starts_with(&history)
         && BoundaryProof::is_safe_split(tok, &history, &prompt[history.len()..])
     {

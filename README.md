@@ -2,7 +2,7 @@
 
 KITT Inference is an in-progress fork of RustingStrata, a Rust GGUF inference engine. Uses RustingStrata by Vasyl Trefilov. See [UPSTREAM.md](UPSTREAM.md), [NOTICE.md](NOTICE.md), and [LICENSE.md](LICENSE.md) for provenance, third-party notices, and licensing restrictions. The original author does not endorse this fork.
 
-**Status:** the inference listener is loopback-only. An authenticated HTTP or HTTPS bridge is available for LAN use; optional Avahi discovery requires HTTPS. `kitt-session/1` is not implemented. The listener rejects browser UI, administrative, file, MCP, and slot routes. Requests do not switch models; only a model selected at startup can be used. Comparative fork performance has not been measured.
+**Status:** the inference listener is loopback-only. An authenticated HTTP or HTTPS bridge is available for LAN use; optional Avahi discovery requires HTTPS. Session routes are experimental and `kitt-session/1` is not advertised or validated. The listener rejects browser UI, administrative, file, MCP, and slot routes. Requests do not switch models; only a model selected at startup can be used. Comparative fork performance has not been measured.
 
 ## Build and run
 

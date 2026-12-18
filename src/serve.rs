@@ -6,7 +6,10 @@ use serde_json::Value;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
+pub mod sessions;
+
 pub struct Request {
+    pub session: Option<sessions::Ticket>,
     pub method: String,
     pub path: String,
     pub host: String,
@@ -47,6 +50,7 @@ pub fn model_name_matches(want: &str, alias: Option<&str>) -> bool {
 /// Routes exposed by the inference listener; administrative and browser routes are excluded.
 pub fn inference_route(method: &str, path: &str) -> bool {
     let path = path.split('?').next().unwrap_or_default();
+    if sessions::route(method, path).is_some() || (method == "OPTIONS" && ["POST", "DELETE"].iter().any(|m| sessions::route(m, path).is_some())) { return true; }
     let get = matches!(path, "/health" | "/props" | "/v1/status" | "/v1/models" | "/metrics")
         || path.strip_prefix("/v1/models/").is_some_and(|id| !id.is_empty() && !id.contains('/'));
     let post = matches!(path, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses" | "/v1/completions" | "/tokenize" | "/detokenize");
@@ -177,7 +181,7 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
     }
     // A saved chat holds its images, and a file for the sandbox may be 32 MB as base64: those two routes take more,
     // but only from someone the guard lets in.
-    let mut q = Request { method, path, host, auth, json, form, proxied, origin, cors_headers, body: Vec::new(), requested_model: None, queued: None, received_at, parse_ms: 0.0 };
+    let mut q = Request { session: None, method, path, host, auth, json, form, proxied, origin, cors_headers, body: Vec::new(), requested_model: None, queued: None, received_at, parse_ms: 0.0 };
     let max: usize = match q.path.split('?').next().unwrap_or_default() {
         "/api/chat" if q.method == "POST" && big(&q) => max_body.max(256 << 20),
         "/api/sandbox/file" if q.method == "POST" && big(&q) => max_body.max(48 << 20),
@@ -393,7 +397,7 @@ pub fn cors_lines(origin: &str, requested: &str) -> String {
 fn cors_lines_for(allowed: &[String], origin: &str, requested: &str) -> String {
     let o = if allowed.iter().any(|a| a == "*") { "*" } else if !origin.is_empty() && allowed.iter().any(|a| a == origin) { origin } else { return String::new() };
     let extra = if requested.is_empty() { String::new() } else { format!(", {requested}") };
-    format!("Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+    format!("Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
         Access-Control-Allow-Headers: Authorization, Content-Type, x-api-key{extra}\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\n")
 }
 
@@ -1005,6 +1009,8 @@ pub struct SlotSnapshot {
 /// threads (`GET /api/stats`), so it is current while a reply is generated or a model loads.
 #[derive(Clone, serde::Serialize)]
 pub struct Stats {
+    #[serde(skip)]
+    pub session_epoch: Option<String>,
     /// The loaded model's name, or the one loading.
     pub model: Option<String>,
     /// The file name of `model` without `.gguf`, which `--alias` hides.
@@ -1303,7 +1309,7 @@ impl Default for Stats {
     fn default() -> Self {
         Stats {
             model: None, file: String::new(), loading: false, unloaded: false, backend: String::new(),
-            device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
+            session_epoch: None, device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
             vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
             slot_list: Vec::new(),
             state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
@@ -1431,6 +1437,7 @@ impl Stats {
 
     /// The stats with no model loaded (`model` while it loads), keeping the totals and recent requests since start.
     pub fn unload(&mut self, model: Option<String>) {
+        self.session_epoch = None;
         let recent = std::mem::take(&mut self.recent);
         let fallback_reason_counts = std::mem::take(&mut self.fallback_reason_counts);
         *self = Stats { loading: model.is_some(), state: if model.is_some() { "loading" } else { "idle" }, model,

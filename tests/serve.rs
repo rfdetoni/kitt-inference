@@ -2176,6 +2176,47 @@ fn tokenized_fixture_loads_and_sse_emits_timings_once_with_include_usage() {
     let encoded = stats_body.lines().find_map(|line| line.strip_prefix("kitt_inference_retokenized_tokens_total ").and_then(|v| v.parse::<u64>().ok())).unwrap();
     assert!(encoded > 0);
 
+    let create = serde_json::json!({"model": "tiny", "request_id": "create"}).to_string();
+    let (status, response) = req_http("POST", "/v1/sessions", Some(&create));
+    assert!(status.contains("201"), "{status} {response}");
+    let created: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert!(created["model_fingerprint"].is_null());
+    let id = created["id"].as_str().unwrap();
+    let path = format!("/v1/sessions/{id}/generate");
+    let body = serde_json::json!({"request_id": "turn-1", "base_revision": 0,
+        "append": [{"role": "user", "content": "OK"}],
+        "generation": {"max_tokens": 4, "temperature": 0}}).to_string();
+    let (status, first) = req_http("POST", &path, Some(&body));
+    assert!(status.contains("200"), "{status} {first}");
+    let terminal = |s: &str| s.lines().filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+        .find(|event| event["committed"] == true).expect("committed terminal event");
+    let committed = terminal(&first);
+    assert_eq!(committed["revision"], 1);
+    let requests = || {
+        let (_, metrics) = req_http("GET", "/metrics", None);
+        metrics.lines().find_map(|line| line.strip_prefix("kitt_inference_requests_total ")
+            .and_then(|value| value.parse::<u64>().ok())).unwrap()
+    };
+    let before_replay = requests();
+    let (status, replay) = req_http("POST", &path, Some(&body));
+    assert!(status.contains("200"), "{status} {replay}");
+    assert_eq!(terminal(&replay), committed);
+    assert_eq!(requests(), before_replay, "replay must not count another inference");
+    let stale = serde_json::json!({"request_id": "turn-2", "base_revision": 0,
+        "append": [{"role": "user", "content": "more"}], "generation": {"max_tokens": 1}}).to_string();
+    let (status, response) = req_http("POST", &path, Some(&stale));
+    assert!(status.contains("409"), "{status} {response}");
+    assert!(response.contains("revision_conflict"), "{response}");
+    let next = serde_json::json!({"request_id": "turn-2", "base_revision": 1,
+        "append": [{"role": "user", "content": "more"}], "generation": {"max_tokens": 1}}).to_string();
+    let (status, response) = req_http("POST", &path, Some(&next));
+    assert!(status.contains("200"), "{status} {response}");
+    assert_eq!(terminal(&response)["revision"], 2);
+    let delete_path = format!("/v1/sessions/{id}");
+    assert!(req_http("DELETE", &delete_path, None).0.contains("200"));
+    assert!(req_http("DELETE", &delete_path, None).0.contains("200"));
+
     let _ = p.kill();
     let _ = p.wait();
     let _ = std::fs::remove_dir_all(&dir);

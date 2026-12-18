@@ -3468,6 +3468,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             anyhow::ensure!(mcp.is_none(), "--mcp is unavailable on the inference server");
             let bind_addresses = serve::local_bind_addresses(&addr)?;
             let state_dir = match &host.state_dir { Some(path) => path.clone(), None => kitt_inference::identity::state_dir()? };
+            let sessions = std::sync::Arc::new(serve::sessions::Sessions::default());
             let identity = std::sync::Arc::new(kitt_inference::identity::Identity::load(&state_dir)?);
             let (interval, pretty, graph) = engine.status_options()?;
             let _server_status = term::server_status(interval, pretty, graph);
@@ -3554,6 +3555,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // this thread covers a server with no model or one loading. Two looks 0.2 s apart cover a connection counted
             // just before the signal, and the model thread gets 3 s to save first.
             let oc = open_conns.clone();
+            let listener_sessions = sessions.clone();
             std::thread::spawn(move || loop {
                 std::thread::sleep(Duration::from_millis(200));
                 if !stop.load(Relaxed) { continue; }
@@ -3595,6 +3597,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         Err(e) => say!("{}: {e:#}, keeping the old keys", f.display()),
                     }
                 }
+                let sessions = listener_sessions.clone();
                 let (tx, oc, st, a, k, allowed, held, hub, store, identity) = (tx.clone(), open_conns.clone(), st.clone(), a.clone(), k.clone(), allowed.clone(), held.clone(), hub.clone(), store.clone(), identity.clone());
                 std::thread::spawn(move || {
                     // The guard of the MCP, sandbox and chat routes (see below). `local`: without keys only this
@@ -3627,6 +3630,43 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         let _ = write!(&c, "HTTP/1.1 204 No Content\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n", serve::cors_lines(&r.origin, &r.cors_headers));
                         oc.fetch_sub(1, Relaxed);
                         return;
+                    }
+                    if let Ok(r) = &mut q
+                        && let Some(route) = serve::sessions::route(&r.method, r.path.split('?').next().unwrap_or_default())
+                    {
+                        let who = {
+                            let keys = k.read().unwrap();
+                            if !keys.any() && !serve::host_ok(&r.host, &a, &allowed) {
+                                return reply(session_error("forbidden"), "403 Forbidden");
+                            }
+                            keys.who(&r.auth)
+                        };
+                        let Some(who) = who else { return reply(session_error("invalid_api_key"), "401 Unauthorized"); };
+                        if r.method == "POST" && !r.json {
+                            return reply(session_error("invalid_request"), "415 Unsupported Media Type");
+                        }
+                        let st = st.lock().unwrap();
+                        let model = st.model.as_deref().zip(st.session_epoch.as_deref())
+                            .map(|(name, epoch)| (name, epoch, st.slot_list.iter().map(|slot| slot.n_ctx).min().unwrap_or(st.ctx)));
+                        let admitted = sessions.admit(route, who.id, &r.body, model);
+                        drop(st);
+                        match admitted {
+                            Ok(serve::sessions::Admission::Reply(status, value)) => return reply(value, status),
+                            Err((status, code)) => return reply(session_error(code), status),
+                            Ok(serve::sessions::Admission::Replay { message, terminal }) => {
+                                let _ = write!(&c, "{}", serve::sse_head(&c));
+                                let delta = json!({"id": terminal["id"], "object": "chat.completion.chunk",
+                                    "model": terminal["model"], "choices": [{"index": 0, "delta": message, "finish_reason": null}]});
+                                let _ = write!(&c, "data: {delta}\n\ndata: {terminal}\n\ndata: [DONE]\n\n");
+                                oc.fetch_sub(1, Relaxed);
+                                return;
+                            }
+                            Ok(serve::sessions::Admission::Generate { chat, ticket }) => {
+                                r.path = "/v1/chat/completions".into();
+                                r.body = chat;
+                                r.session = Some(ticket);
+                            }
+                        }
                     }
                     // For load balancers: no key, no Host check, and an answer while a reply is generated.
                     if let Ok(r) = &q && r.method == "GET" && r.path == "/health" {
@@ -3752,7 +3792,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             let (m, n_ctx, n_ctx_train, efforts, loaded, actual_ctx) = {
                                 let state = st.lock().unwrap();
                                 (state.model.clone(), state.ctx, state.ctx_train, state.efforts.clone(), !state.loading && !state.unloaded,
-                                 state.slot_list.iter().map(|slot| slot.n_ctx).min().filter(|&n| n > 0))
+                                 state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0))
                             };
                             let data: Vec<_> = m.iter().map(|id| json!({
                                 "id": id, "object": "model", "created": created, "owned_by": "kitt-inference",
@@ -3768,7 +3808,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             let (m, n_ctx, n_ctx_train, efforts, loaded, actual_ctx) = {
                                 let state = st.lock().unwrap();
                                 (state.model.clone(), state.ctx, state.ctx_train, state.efforts.clone(), !state.loading && !state.unloaded,
-                                 state.slot_list.iter().map(|slot| slot.n_ctx).min().filter(|&n| n > 0))
+                                 state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0))
                             };
                             if m.as_deref() == Some(model_id) {
                                 return reply(json!({
@@ -3786,8 +3826,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             let state = st.lock().unwrap();
                             let b = json!({"provider": "kitt-inference", "api_version": 1, "server_id": identity.server_id, "boot_id": identity.boot_id,
                                 "loaded_model": if state.unloaded || state.loading { None } else { state.model.clone() },
-                                "model_fingerprint": null, "context_window": if state.model.is_some() && !state.loading && !state.unloaded { state.slot_list.iter().map(|slot| slot.n_ctx).min().filter(|&n| n > 0) } else { None },
-                                "session_protocols": [], "capabilities": if state.model.is_some() && !state.loading && !state.unloaded { vec!["sse", "full_chat"] } else { Vec::new() },
+                                "model_fingerprint": null, "context_window": if state.model.is_some() && !state.loading && !state.unloaded { state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0) } else { None },
+                                "session_protocols": [], "session_limits": serve::sessions::limits(), "capabilities": if state.model.is_some() && !state.loading && !state.unloaded { vec!["sse", "full_chat"] } else { Vec::new() },
                                 "role": "model", "model_alias": state.model, "total_slots": state.slots.max(1),
                                 "default_generation_settings": {"n_ctx": state.ctx, "params": {}}, "n_ctx_train": state.ctx_train,
                                 "build_info": concat!("kitt-inference ", env!("CARGO_PKG_VERSION"))});
@@ -3849,7 +3889,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         _ => None,
                     };
                     // A streamed chat for a model that answers one request at a time gets its head while it waits.
-                    if let Ok(r) = &mut q && st.lock().unwrap().own && matches!(r.path.split('?').next(), Some("/v1/chat/completions" | "/v1/responses" | "/v1/completions")) && r.method == "POST" && who.is_some()
+                    if let Ok(r) = &mut q && r.session.is_none() && st.lock().unwrap().own && matches!(r.path.split('?').next(), Some("/v1/chat/completions" | "/v1/responses" | "/v1/completions")) && r.method == "POST" && who.is_some()
                         && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed))
                         && serde_json::from_slice::<serde_json::Value>(&r.body).is_ok_and(|v| v["stream"] == true) {
                         r.queued = serve::Queued::start(&c).ok();
@@ -3857,7 +3897,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let _ = tx.send((c, q, i, hold));
                 });
             });
-            let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
+            let s = Serving { sessions, rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
                 dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
                 slot_dir: host.slot_save_path, routed, base: engine.clone() };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
@@ -5529,6 +5569,7 @@ struct Routed { alias: String, path: PathBuf, engine: Engine, ctx_given: bool, d
 
 /// What `serve` keeps across model loads.
 struct Serving {
+    sessions: std::sync::Arc<serve::sessions::Sessions>,
     /// Complete requests, with their key's place when `--max-per-key` counts it (freed once answered).
     rx: std::sync::Mutex<std::sync::mpsc::Receiver<(TcpStream, anyhow::Result<serve::Request>, usize, Option<serve::Hold>)>>,
     waiting: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -6161,6 +6202,7 @@ fn default_model_path(m: &str, routed: &[Routed], base: &Path, dir: &Path) -> an
 }
 
 fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<TcpStream>) -> anyhow::Result<Next> {
+    s.sessions.invalidate();
     say!("loading {}", model.display());
     let name = s.name(model);
     {
@@ -6221,6 +6263,11 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
             _ => ("cpu".into(), String::new(), engine.ctx, 1),
         };
         st.own = matches!(r, Runner::Own(_));
+        if !st.own && st.ctx > 0 && engine.prompt_cache.is_none() && s.slot_dir.is_none() {
+            let mut epoch = [0; 24];
+            getrandom::getrandom(&mut epoch).map_err(|err| anyhow::anyhow!("cannot establish model epoch: {err}"))?;
+            st.session_epoch = Some(epoch.iter().map(|b| format!("{b:02x}")).collect());
+        }
         gpu_stats(&r, &mut st);
     }
     let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { tpl }, jinja: jinja.as_ref(), name: name.clone(), path: model.to_path_buf() };
@@ -6239,6 +6286,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
     }
     let next = s.serve(Some(&mut l), &engine);
+    s.sessions.invalidate();
     let own_drafts = {
         let mut st = s.stats.lock().unwrap();
         let d = matches!(l.r, Runner::Own(_)).then(|| st.draft_kind.zip(st.drafts)).flatten();
@@ -6596,6 +6644,10 @@ fn send_unload_reply(mut w: TcpStream, model: Option<&str>) {
     let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
 }
 
+fn session_error(code: &str) -> serde_json::Value {
+    json!({"error": {"code": code, "message": code}})
+}
+
 fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Loaded>, e: &Engine, s: &Serving, i: usize,
     next: &mut Option<Action>) -> anyhow::Result<()> {
     // The response head of a streamed chat that waited in the queue may be out already: then a refusal is one
@@ -6607,7 +6659,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         Ok(write!(w, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(w))?)
     };
     // A malformed request gets a 400 (best effort: the client may be gone) and is still logged.
-    let serve::Request { method, path, host, auth, json, form, body, requested_model, received_at, parse_ms, .. } = match q {
+    let serve::Request { method, path, host, auth, json, form, body, requested_model, received_at, parse_ms, mut session, .. } = match q {
         Ok(q) => q,
         Err(err) => {
             let _ = send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
@@ -6630,6 +6682,14 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         return send(&mut w, "415 Unsupported Media Type", json!({"error": {"message": "Content-Type must be application/json", "type": "invalid_request_error"}}));
     }
     let Some(who) = keys.who(&auth) else { return send(&mut w, "401 Unauthorized", json!({"error": {"message": "missing or wrong API key", "type": "invalid_api_key"}})) };
+    if let Some(ticket) = &session {
+        if ticket.owner != who.id {
+            return send(&mut w, "401 Unauthorized", session_error("invalid_api_key"));
+        }
+        let epoch_matches = s.stats.lock().unwrap().session_epoch.as_ref() == Some(&ticket.epoch);
+        if !epoch_matches { return send(&mut w, "410 Gone", session_error("session_expired")); }
+        if let Err((status, code)) = ticket.check() { return send(&mut w, status, session_error(code)); }
+    }
     // Customer keys may not load models, download files or read the server's stats. `/slots` is read-only slot
     // state (busy, cached tokens, owner), so it is allowed here too.
     if !who.admin && !matches!(route, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses" | "/v1/completions" | "/v1/models" | "/tokenize" | "/detokenize" | "/slots") && !route.starts_with("/v1/models/") {
@@ -6867,7 +6927,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             if resp && non_chat_refused(&mut w, &l.r, "the Responses API") { return Ok(()); }
             let mut _live = term::Live::start();
             let (r, tok, tpl, jinja, name) = (&mut l.r, &l.tok, l.tpl, l.jinja, l.name.as_str());
-            match r { Runner::Gpu(g) => g.owner = who.id, Runner::Slot(c) => (c.owner, c.conn) = (who.id, w.try_clone().ok()), _ => {} }
+            let cache_owner = session.as_ref().map_or(who.id, |ticket| ticket.cache_owner);
+            match r { Runner::Gpu(g) => g.owner = cache_owner, Runner::Slot(c) => (c.owner, c.conn) = (cache_owner, w.try_clone().ok()), _ => {} }
             let mut req = match if anth { serve::messages_body(&body) } else if resp { serve::responses_body(&body) } else { Ok(body.clone()) }.and_then(|b| serve::chat_request(&b)) {
                 Ok(q) => q,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
@@ -6931,43 +6992,46 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             // An assistant message at the end is continued, not answered: the prompt stops inside it.
             let think = req.think.unwrap_or(e.think_default);
             let t_render = Instant::now();
-            // A Jinja template can refuse a conversation (`raise_exception`): that is a bad request.
-            let (open, prompt) = match tpl.prompt_open(jinja, &req.messages, &req.tools, think, preserve)
-                .and_then(|o| Ok((o.is_some(), match o { Some(p) => p, None => tpl.prompt(jinja, &req.messages, &req.tools, think, preserve, true)? }))) {
-                Ok(x) => x,
-                Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
-            };
-            let n_hist = req.messages.len() - open as usize;
-            // The system and tools block, which compacted or rewritten conversations keep. These two only find cached
-            // tokens to reuse: a template that refuses the shorter conversation gives nothing to reuse.
+            let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
+            let canonical = if images.is_empty() {
+                let prepare = |prev| kitt_inference::incremental::prepare_canonical(
+                    tpl, jinja, tok, &req.messages, &req.tools, think, preserve, prev, None,
+                );
+                let prepared = if let Some(ticket) = &session {
+                    match ticket.prepare(|state| kitt_inference::incremental::prepare_canonical(
+                        tpl, jinja, tok, &req.messages, &req.tools, think, preserve, Some(state), None,
+                    )) {
+                        Ok(prepared) => prepared,
+                        Err((status, code)) => return send(&mut w, status, session_error(code)),
+                    }
+                } else { prepare(None) };
+                match prepared {
+                    Ok(p) => Some(p),
+                    Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
+                }
+            } else { None };
             let n_sys = req.messages.iter().take_while(|m| m.role == "system").count();
-            let system = tpl.prompt(jinja, &req.messages[..n_sys], &req.tools, think, preserve, false).unwrap_or_default();
-            let mut render_ms = t_render.elapsed().as_secs_f64() * 1e3;
+            let (open, prompt, system) = if canonical.is_none() {
+                match tpl.prompt_open(jinja, &req.messages, &req.tools, think, preserve)
+                    .and_then(|o| Ok((o.is_some(), match o { Some(p) => p, None => tpl.prompt(jinja, &req.messages, &req.tools, think, preserve, true)? }))) {
+                    Ok((open, prompt)) => (open, prompt, tpl.prompt(jinja, &req.messages[..n_sys], &req.tools, think, preserve, false).unwrap_or_default()),
+                    Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
+                }
+            } else { (false, String::new(), String::new()) };
+            let n_hist = req.messages.len() - open as usize;
+            let render_ms = canonical.as_ref().map_or_else(|| t_render.elapsed().as_secs_f64() * 1e3, |p| p.render_ms);
             let mut encode_ms = 0.0;
             let mut retokenized_tokens = 0usize;
-            let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
-            // An image the server cannot use (no projector, a URL that is not an image) gets a 400, not a dropped connection.
             let mut hist_ids = Vec::new();
-            let mut sys_matches_history = false;
+            let mut canonical_meta = None;
             let (image_input, vision_prompt, ids) = match (|| -> anyhow::Result<_> {
-                if images.is_empty() {
-                    // The history (for the tokens `chat` reuses) beside the prompt: each is ~30 ms at 64K tokens.
-                    let t_hr = Instant::now();
-                    let history = tpl.prompt(jinja, &req.messages[..n_hist], &req.tools, think, preserve, false).unwrap_or_default();
-                    sys_matches_history = system == history;
-                    render_ms += t_hr.elapsed().as_secs_f64() * 1e3;
-                    let t_enc = Instant::now();
-                    let (ids, h) = if prompt == history {
-                        let ids = tok.encode(&prompt)?;
-                        (ids.clone(), ids)
-                    } else {
-                        let (ids, h) = rayon::join(|| tok.encode(&prompt), || tok.encode(&history));
-                        (ids?, h?)
-                    };
-                    encode_ms += t_enc.elapsed().as_secs_f64() * 1e3;
-                    retokenized_tokens = ids.len() + if prompt == history { 0 } else { h.len() };
-                    hist_ids = h;
-                    return Ok((None, None, ids));
+                if let Some(p) = canonical {
+                    encode_ms = p.encode_ms;
+                    retokenized_tokens = p.retokenized_tokens;
+                    hist_ids = p.hist_ids;
+                    canonical_meta = Some((p.think_open, p.sys_ids));
+                    if let Some(ticket) = &mut session { ticket.prompt_commit = p.commit; }
+                    return Ok((None, None, p.ids));
                 }
                 let mmproj = e.mmproj_for(&l.path);
                 let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
@@ -7029,7 +7093,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
             let n = room(e, ids.len(), req.max_tokens.unwrap_or(usize::MAX).min(s.max_tokens));
-            if n == 0 { return send(&mut w, "400 Bad Request", json!({"error": {"message": serve::too_long(ids.len(), e.ctx), "type": "invalid_request_error"}})); }
+            if n == 0 {
+                if session.is_some() { return send(&mut w, "422 Unprocessable Content", session_error("context_overflow")); }
+                return send(&mut w, "400 Bad Request", json!({"error": {"message": serve::too_long(ids.len(), e.ctx), "type": "invalid_request_error"}}));
+            }
             let id = format!("chatcmpl-{i}");
             let fp: Option<&str> = None;
             let chunk = |delta: serde_json::Value, finish: Option<&str>| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": name, "system_fingerprint": fp,
@@ -7042,7 +7109,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             if tpl == Template::MiniCpm5 { hold = hold.tagged(tpl.call_tag()); }
             let mut streamed = Vec::new();  // the tool-call arguments a stream has sent
             // A prompt that ends in an open think block makes the reply start with reasoning, up to `</think>`.
-            let think_open = prompt.trim_end().ends_with("<think>");
+            let think_open = canonical_meta.as_ref().map_or_else(|| prompt.trim_end().ends_with("<think>"), |p| p.0);
             let call_start = |text: &str| {
                 if tpl == Template::MiniCpm5 && (think_open || text.trim_start().starts_with("<think>")) {
                     text.find("</think>").map(|end| end + "</think>".len())
@@ -7055,16 +7122,14 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let mut blocks = AnthStream::new(think_open);  // a Messages API stream's content blocks
             let mut rstream = RespStream::new(i, name, created, think_open);
             let t_sys_enc = Instant::now();
-            let sys_ids = if images.is_empty() && system == prompt {
-                ids.clone()
-            } else if images.is_empty() && sys_matches_history {
-                hist_ids.clone()
+            let sys_ids = if let Some((_, ids)) = canonical_meta {
+                ids
             } else {
                 let ids = tok.encode(&system)?;
                 retokenized_tokens += ids.len();
+                encode_ms += t_sys_enc.elapsed().as_secs_f64() * 1e3;
                 ids
             };
-            encode_ms += t_sys_enc.elapsed().as_secs_f64() * 1e3;
             let n_system = sys_ids.len();
             let (mut t0, mut t1) = (Instant::now(), Instant::now());
             let mut first_emit_at: Option<Instant> = None;
@@ -7097,7 +7162,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         (p.ids.clone(), logits, reused)
                     }
                     None => r.chat(ids.clone(), &hist_ids,
-                                   if system.is_empty() { &[] } else { &sys_ids }, &mut _live)?,
+                                   &sys_ids, &mut _live)?,
                 }))?;
                 (_, logits, cached) = (chat_ids, chat_logits, chat_cached);
                 _live.prefill_cached(cached);
@@ -7125,6 +7190,12 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     k += 1;
                     if first_emit_at.is_none() { first_emit_at = Some(Instant::now()); }
                     if k % 16 == 0 && serve::gone(&w) { anyhow::bail!("client closed the connection"); }
+                    if let Some(ticket) = &session && let Err((_, code)) = ticket.check() {
+                        anyhow::bail!("{code}");
+                    }
+                    if session.is_some() && hold.text.len().saturating_add(t.len()) > serve::sessions::REPLAY / 6 {
+                        anyhow::bail!("session_limit");
+                    }
                     let t = hold.push(t);
                     if req.stream {
                         let t_send = Instant::now();
@@ -7184,7 +7255,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     last.finish = if gone { "cut" } else { "error" }.into();
                     // A request that failed before its prefill ended measured no prefill speed (t1 is still t0).
                     if !prefilled { last.prefill_ms = 0.0; }
-                    if prefilled || !gone { log(&last, &experts, &drafts); }
+                    if session.is_none() && (prefilled || !gone) { log(&last, &experts, &drafts); }
                     if !req.stream && !gone {
                         say!("request {i}: {err:#}");
                         let sent = send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
@@ -7195,7 +7266,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     // instead of a stream that just stops (as llama-server does).
                     if req.stream && !gone {
                         let msg = format!("{err:#}");
-                        let _ = if anth { sse(&mut w, json!({"type": "error", "error": {"type": "api_error", "message": msg}})) }
+                        let _ = if session.is_some() {
+                            let code = match msg.as_str() { "cancelled" => "cancelled", "session_expired" => "session_expired", "session_limit" => "session_limit", _ => "server_error" };
+                            sse(&mut w, session_error(code))
+                        } else if anth { sse(&mut w, json!({"type": "error", "error": {"type": "api_error", "message": msg}})) }
                             else if resp { sse(&mut w, json!({"type": "error", "sequence_number": rstream.next_seq(), "code": "server_error", "message": msg, "param": null})) }
                             else { write!(w, "data: {}\n\n", json!({"error": {"message": msg, "type": "server_error"}})).map_err(Into::into) };
                     }
@@ -7314,6 +7388,23 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     }
                 }
                 let mut last = chunk(json!({}), Some(finish));
+                if let Some(ticket) = &mut session {
+                    let (reasoning, content) = split_think(think_open, &hold.text);
+                    last["usage"] = usage;
+                    last["timings"] = timings;
+                    let keys = s.keys.read().unwrap();
+                    if !keys.who(&auth).is_some_and(|w| w.id == ticket.owner) {
+                        return sse(&mut w, session_error("invalid_api_key"));
+                    }
+                    let mut message = json!({"role": "assistant", "content": content});
+                    if !reasoning.is_empty() { message["reasoning_content"] = json!(reasoning); }
+                    let terminal = ticket.commit(message, last);
+                    drop(keys);
+                    return match terminal {
+                        Ok(event) => Ok(write!(w, "data: {event}\n\ndata: [DONE]\n\n")?),
+                        Err((_, code)) => sse(&mut w, session_error(code)),
+                    };
+                }
                 if req.include_usage {
                     last["usage"] = json!(null);
                     write!(w, "data: {last}\n\n")?;

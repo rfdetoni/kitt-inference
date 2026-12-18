@@ -1,6 +1,8 @@
 # Pendências do KITT Inference
 
-Atualizado em 18/12/2026, a partir do estado local no commit `bebc777`. Este documento é um plano de trabalho, não uma afirmação de que os itens abaixo funcionem. O pedido original detalhado está em `PROMPT_CONTINUACAO.md` nesta máquina; esse arquivo ainda não está versionado. Os resultados já obtidos e suas limitações estão em `docs/kitt-validation.md`.
+Atualizado em 18/12/2026. Este documento é um plano de trabalho, não uma afirmação de que os itens abaixo funcionem. O pedido original detalhado está em `PROMPT_CONTINUACAO.md`; a solicitação posterior do usuário permite HTTP na LAN e prevalece sobre a exigência anterior de HTTPS. Os resultados já obtidos e suas limitações estão em `docs/kitt-validation.md`.
+
+**Implementação experimental:** há código de sessões e integração da preparação canônica. Os testes locais do estado de sessão, da preparação incremental e os 69 testes de servidor passaram; o teste de servidor exercita criação, duas revisões, replay, conflito de revisão e exclusão com um modelo sintético. O protocolo ainda não é anunciado em `/props`, não passou pelos vetores C01–C10 nem pelos testes de rede real e não deve ser considerado concluído. As rotas experimentais existem e podem receber chamadas: não devem ser consideradas estáveis. A identificação aleatória de carregamento é usada internamente para invalidação; o fingerprint semântico permanece desconhecido (`null`).
 
 ## Estado atual confirmado
 
@@ -8,7 +10,7 @@ Atualizado em 18/12/2026, a partir do estado local no commit `bebc777`. Este doc
 - O iniciador usa HTTP autenticado por padrão na LAN. `KITT_LAN_PROTOCOL=https` habilita HTTPS; a descoberta mDNS atual só anuncia o modo HTTPS. A API de inferência propriamente dita fica em loopback, atrás de `tools/kitt_tls_proxy.py`. Em HTTP, chave e conteúdo passam em texto claro: usar apenas rede confiável. Não expor a porta na internet.
 - MiniCPM5, Qwen4 e Fable responderam a pedidos curtos via HTTPS usando CUDA. MiniCPM5 também respondeu via HTTP de um contêiner em namespace de rede separado. Nenhum desses testes substitui um teste de outra máquina física, um teste longo de contexto ou uma avaliação de qualidade.
 - O anúncio e a retirada mDNS foram testados com Avahi; o teste automatizado é opt-in. A ponte possui testes locais de HTTP/HTTPS e autenticação. A chave atual é compartilhada, não um sistema completo de credenciais individuais.
-- `/props` não anuncia sessões (`session_protocols: []`). `src/incremental.rs` contém um auxiliar de preparação incremental, com teste diferencial e invalidação por instância de tokenizer, mas ele **não está ligado ao caminho de inferência do servidor**. Seu teste não comprova reuso de KV nem sessões funcionais.
+- `/props` não anuncia sessões (`session_protocols: []`). A integração experimental de `src/incremental.rs` ainda não comprova equivalência completa ou reuso seguro de KV.
 - Os perfis dev/test desativam incremental e debug info. `cargo clean --profile dev` removeu os artefatos antigos e os gerados no último teste; o próximo build precisará recompilá-los. `target/release` e os modelos não foram removidos.
 
 ## Prioridade 1 — sessões `kitt-session/1`
