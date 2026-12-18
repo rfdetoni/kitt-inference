@@ -16,7 +16,8 @@
 - **Build & Avaliação GPU (`target/release/kitt-inference`, RTX 2060 6 GiB)**:
   - `cargo build --release --locked`: 0 erros (`target/release/kitt-inference`, `--help` e `serve --help` OK).
   - `MiniCPM5-15B-A2.5B-Q4_K_M` (`--backend cuda --mtp 0 --kv q5 --ctx 4096 --chunk 4096`): load `0.51s`, `/props` anunciou `kitt-session/1` + `sha256:...`, 2 turnos (`38.69s` e `59.13s`) + replay sem incrementar `kitt_inference_requests_total`.
-  - `Qwen4-35B-A3B-abliterated-UD-IQ2_XS` (`STRATA_KV_HOST=all --kv q4 --ctx 4096 --chunk 256 --prefill-cpu --spec-type suffix --reasoning-effort low --thinking-budget 1024`): load `1.01s`, `/props` anunciou `kitt-session/1` + `sha256:...`, turno (`79.55s`) + replay sem incrementar `kitt_inference_requests_total`.
+  - `Qwen4-35B-A3B-abliterated-UD-IQ2_XS` (`STRATA_KV_HOST=all --kv q4 --ctx 4096 --chunk 256 --prefill-cpu --spec-type suffix --reasoning-effort low --thinking-budget 1024`): load `1.01s`, `/props` anunciou `kitt-session/1` + `sha256:51f1b096...`, turno (`79.55s`) + replay sem incrementar `kitt_inference_requests_total`.
+  - `Qwen4-35B-A3B-Fable-5-Coding-Distilled-GGUF-Q4_K_M` (`--ple` IQ2_XS shard 2, mesmos flags do Qwen4): load `1.01s`, `/props` anunciou `kitt-session/1` + `sha256:2823d1e0...`, turno (`77.33s`) + replay sem incrementar `kitt_inference_requests_total`.
 - **Testes automatizados**:
   - `cargo test --locked --lib identity`: 3 passed
   - `cargo test --locked --lib sessions`: 3 passed
@@ -25,12 +26,10 @@
   - `git diff --check`: sem erros de whitespace
 
 ## O que faltou / Não medido
-1. **Modelo `Fable`**:
-   - `$FABLE_DIR/*.gguf` não foi encontrado em disco (**NOT MEASURED**).
-2. **Preparação incremental em modelos reais (`src/incremental.rs`)**:
-   - Validada na suíte `tests/incremental.rs` (200 turnos com UTF-8 e tokens especiais), porém não medida contra os tokenizers/templates reais de MiniCPM5 e Qwen4 (**NOT MEASURED**).
-3. **Rede LAN física entre duas máquinas**:
+1. **Preparação incremental em modelos reais (`src/incremental.rs`)**:
+   - Validada na suíte `tests/incremental.rs` (200 turnos com UTF-8 e tokens especiais), porém não medida contra os tokenizers/templates reais de MiniCPM5, Qwen4 e Fable (**NOT MEASURED**).
+2. **Rede LAN física entre duas máquinas**:
    - HTTP LAN (`--addr 0.0.0.0:<port>`) e helpers TLS/mDNS (`tools/kitt_tls_proxy.py`, `tools/kitt_mdns.py`) não foram testados entre duas máquinas físicas na LAN (**NOT MEASURED**).
-4. **Gates globais do repositório**:
+3. **Gates globais do repositório**:
    - `cargo clippy --locked --all-targets -- -D warnings` reporta 748 lints pré-existentes no repositório (`src/host_attn.rs`, `src/backend.rs`, `src/vulkan/mod.rs`, `src/gpu_model.rs`, etc.).
    - `cargo fmt --all -- --check` falha em arquivos pré-existentes do repositório com formatação compacta (não alterados para evitar diff ruidoso).
