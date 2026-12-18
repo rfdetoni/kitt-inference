@@ -28,6 +28,26 @@ For LAN use, `tools/kitt_tls_proxy.py` provides a bounded HTTPS bridge to a loop
 
 When Avahi and the Python D-Bus and GLib bindings are available, the desktop launcher also runs `tools/kitt_mdns.py`. It advertises `_kitt-inference._tcp` on the selected interface after the authenticated HTTPS endpoint reports a loaded model, and withdraws the service on shutdown. Announcements contain only the protocol version, server UUID and TLS flag. Treat discovery as untrusted and verify the certificate before sending credentials; direct HTTPS works without Avahi.
 
+To check LAN access from a client without a GPU, copy the launcher's certificate and API key to the client through a trusted channel, keep the key file private, and replace the address and paths below. The address must match the certificate's IP or DNS name; use a new connection when selecting a different server. This example uses Python's standard library and validates the certificate and hostname:
+
+```sh
+export KITT_SERVER=192.168.1.10 KITT_PORT=8443
+export KITT_CERT="$HOME/kitt-cert.pem" KITT_KEY_FILE="$HOME/kitt-api-key"
+python3 - <<'PY'
+import http.client, json, os, ssl
+
+context = ssl.create_default_context(cafile=os.environ['KITT_CERT'])
+with open(os.environ['KITT_KEY_FILE'], encoding='ascii') as f:
+    key = f.read().strip()
+conn = http.client.HTTPSConnection(os.environ['KITT_SERVER'], int(os.environ['KITT_PORT']), context=context, timeout=120)
+body = json.dumps({'messages': [{'role': 'user', 'content': 'Reply with OK only.'}], 'max_tokens': 32})
+conn.request('POST', '/v1/chat/completions', body, {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
+response = conn.getresponse()
+print(response.status, response.read().decode('utf-8'))
+conn.close()
+PY
+```
+
 State, cache, and data use separate KITT Inference directories. Existing RustingStrata files and weights are not migrated or deleted automatically. See [migration notes](docs/kitt-migration-baseline.md) and [calibration](docs/CALIBRATION.md) before reusing a previous installation. Inherited installers and the upstream updater are disabled; there is no KITT release installer yet.
 
 ## Development
