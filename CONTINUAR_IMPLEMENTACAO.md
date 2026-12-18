@@ -15,3 +15,7 @@ Estado em 18/12/2026: a implementação de sessões neste repositório é **expe
 ## Verificação disponível
 
 Passaram o teste do estado de sessões, o teste de preparação incremental e os 69 testes de servidor. O teste de servidor com modelo sintético cobre criação, duas revisões, replay sem nova contagem de inferência, conflito de revisão e exclusão. Isso não comprova o protocolo completo, segurança sob concorrência, paridade de saída, desempenho ou operação de sessões com GPU.
+
+O teste de estado também cobre cancelamento durante a preparação do prompt. O servidor verifica novamente o cancelamento antes de iniciar o prefill; ainda são necessários testes de cancelamento durante prefill e decode em inferência real.
+
+IDs de gerações confirmadas continuam reservados durante a sessão: o último permite replay idêntico, e a reutilização de IDs anteriores retorna conflito. O teste HTTP cobre essa política sequencialmente; ainda falta validá-la sob concorrência.

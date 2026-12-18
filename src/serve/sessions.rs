@@ -3,7 +3,7 @@ use crate::incremental::{IncrementalCommit, IncrementalState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -43,6 +43,7 @@ struct Session {
     incremental: IncrementalState,
     active: Option<Active>,
     last: Option<Replay>,
+    committed_ids: HashSet<String>,
     cancelled: Option<String>,
 }
 
@@ -198,6 +199,7 @@ impl Sessions {
                     incremental: IncrementalState::default(),
                     active: None,
                     last: None,
+                    committed_ids: HashSet::new(),
                     cancelled: None,
                 };
                 let info = s.info(&id);
@@ -254,6 +256,9 @@ impl Sessions {
                 message: last.message.clone(),
                 terminal: last.terminal.clone(),
             });
+        }
+        if s.committed_ids.contains(&q.request_id) {
+            return Err(REUSE);
         }
         if let Some(active) = &s.active {
             if active.id == q.request_id && active.body != body {
@@ -368,7 +373,9 @@ impl Ticket {
         active(s, &self.id)?;
         let state = s.incremental.clone();
         drop(all);
-        Ok(f(&state))
+        let prepared = f(&state);
+        self.check()?;
+        Ok(prepared)
     }
 
     pub fn check(&self) -> Result<(), Error> {
@@ -396,6 +403,7 @@ impl Ticket {
         }
         terminal["committed"] = json!(true);
         terminal["revision"] = json!(s.revision);
+        s.committed_ids.insert(a.id.clone());
         s.last = Some(Replay {
             id: a.id,
             body: a.body,
@@ -477,6 +485,13 @@ mod tests {
             (serde_json::from_slice::<Value>(&chat).unwrap(), ticket)
         };
         let first = body(0, "first");
+        let c = create("create-c");
+        let (_, cancelled_during_prepare) = start(&c, &first);
+        assert_eq!(cancelled_during_prepare.prepare(|_| {
+            assert!(matches!(store.admit(Route::Cancel(&c), 7, br#"{"request_id":"first"}"#, MODEL),
+                Ok(Admission::Reply("202 Accepted", _))));
+        }), Err(CANCELED));
+        drop(cancelled_during_prepare);
         let (_, mut ticket) = start(&a, &first);
         assert!(matches!(
             store.admit(Route::Generate(&a), 7, body(0, "race").as_bytes(), MODEL),
@@ -529,6 +544,10 @@ mod tests {
             replacement.commit(message, json!({})).unwrap()["revision"],
             2
         );
+        assert!(matches!(
+            store.admit(Route::Generate(&a), 7, body(2, "first").as_bytes(), MODEL),
+            Err(REUSE)
+        ));
         store.invalidate();
         assert!(matches!(
             store.admit(Route::Generate(&a), 7, body(2, "old").as_bytes(), MODEL),

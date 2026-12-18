@@ -7131,6 +7131,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 ids
             };
             let n_system = sys_ids.len();
+            if let Some(ticket) = &session && let Err((status, code)) = ticket.check() {
+                return send(&mut w, status, session_error(code));
+            }
             let (mut t0, mut t1) = (Instant::now(), Instant::now());
             let mut first_emit_at: Option<Instant> = None;
             let mut send_ns = 0u64;

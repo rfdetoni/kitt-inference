@@ -2213,6 +2213,11 @@ fn tokenized_fixture_loads_and_sse_emits_timings_once_with_include_usage() {
     let (status, response) = req_http("POST", &path, Some(&next));
     assert!(status.contains("200"), "{status} {response}");
     assert_eq!(terminal(&response)["revision"], 2);
+    let reused = serde_json::json!({"request_id": "turn-1", "base_revision": 2,
+        "append": [{"role": "user", "content": "different"}], "generation": {"max_tokens": 1}}).to_string();
+    let (status, response) = req_http("POST", &path, Some(&reused));
+    assert!(status.contains("409"), "{status} {response}");
+    assert!(response.contains("request_id_reused"), "{response}");
     let delete_path = format!("/v1/sessions/{id}");
     assert!(req_http("DELETE", &delete_path, None).0.contains("200"));
     assert!(req_http("DELETE", &delete_path, None).0.contains("200"));
