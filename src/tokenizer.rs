@@ -43,6 +43,7 @@ const FLINT_RE: [&str; 3] = [
 const RAON_RE: &str = " ?[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+| ?(?:(?:(?![\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}])\\p{L})\\p{M}*)+(?: (?:(?:(?![\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}])\\p{L})\\p{M}*)+)*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
 pub struct Tokenizer {
+    cache_id: u64,
     inner: tokenizers::Tokenizer,
     eos: Vec<u32>,
     /// The BOS id when the GGUF asks for one at the start (`tokenizer.ggml.add_bos_token`).
@@ -55,6 +56,12 @@ pub struct Tokenizer {
     spm: bool,
     bytes: std::sync::OnceLock<Vec<Vec<u8>>>,
     gbytes: std::sync::OnceLock<std::sync::Arc<Vec<Vec<u8>>>>,
+}
+
+fn next_cache_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1))
+        .expect("tokenizer cache identity exhausted")
 }
 
 /// The BOS id when the GGUF asks for one at the start of a prompt.
@@ -154,7 +161,7 @@ impl Tokenizer {
                 if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
             }
         }
-        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, special_strs, spm: false, bytes: Default::default(), gbytes: Default::default() })
+        Ok(Tokenizer { cache_id: next_cache_id(), inner, eos, bos: add_bos(g), special, special_strs, spm: false, bytes: Default::default(), gbytes: Default::default() })
     }
 
     /// Gemma 4: SPM-style BPE. Spaces become U+2581, merges run over each newline-free run of raw UTF-8, unknown bytes fall back to <0xXX>.
@@ -193,10 +200,12 @@ impl Tokenizer {
         for t in ["<turn|>", "<eos>"] {
             if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
         }
-        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, special_strs, spm: true, bytes: Default::default(), gbytes: Default::default() })
+        Ok(Tokenizer { cache_id: next_cache_id(), inner, eos, bos: add_bos(g), special, special_strs, spm: true, bytes: Default::default(), gbytes: Default::default() })
     }
 
     pub fn token_id(&self, t: &str) -> Option<u32> { self.inner.token_to_id(t) }
+
+    pub(crate) fn cache_id(&self) -> u64 { self.cache_id }
 
     pub fn encode(&self, text: &str) -> anyhow::Result<Vec<u32>> {
         Ok(self.inner.encode(text, false).map_err(|e| anyhow!("{e}"))?.get_ids().to_vec())

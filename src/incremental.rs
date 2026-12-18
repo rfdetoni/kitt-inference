@@ -134,6 +134,7 @@ fn hash_str(s: &str) -> u64 {
 
 #[derive(Clone, PartialEq, Eq)]
 struct SystemKey {
+    tokenizer_id: u64,
     template_key: u64,
     tools_hash: u64,
     think: bool,
@@ -173,6 +174,7 @@ impl SystemCache {
             return Ok((Vec::new(), true));
         }
         let key = SystemKey {
+            tokenizer_id: tok.cache_id(),
             template_key,
             tools_hash,
             think,
@@ -205,6 +207,7 @@ impl SystemCache {
 /// Confirmed incremental prompt boundary stored per logical session (bounded in messages and tokens).
 #[derive(Clone, Default)]
 pub struct IncrementalState {
+    tokenizer_id: u64,
     pub template_key: u64,
     pub tools_hash: u64,
     pub think: bool,
@@ -221,6 +224,7 @@ impl IncrementalState {
             *self = Self::default();
             return;
         }
+        self.tokenizer_id = c.tokenizer_id;
         self.template_key = c.template_key;
         self.tools_hash = c.tools_hash;
         self.think = c.think;
@@ -240,6 +244,7 @@ impl IncrementalState {
 /// Snapshot produced during prompt preparation, committed only when generation succeeds.
 #[derive(Clone)]
 pub struct IncrementalCommit {
+    tokenizer_id: u64,
     pub template_key: u64,
     pub tools_hash: u64,
     pub think: bool,
@@ -314,6 +319,8 @@ pub fn prepare_canonical(
             fallback_reason = Some("open_assistant");
         } else if state.msg_hashes.is_empty() || state.history_ids.is_empty() {
             fallback_reason = Some("no_prior_state");
+        } else if state.tokenizer_id != tok.cache_id() {
+            fallback_reason = Some("tokenizer_changed");
         } else if state.template_key != tpl_key {
             fallback_reason = Some("template_changed");
         } else if state.tools_hash != tools_hash {
@@ -378,6 +385,7 @@ pub fn prepare_canonical(
                         };
                         let combined_tail = tail_slice(&format!("{}{}", state.history_tail, hist_delta), max_spec_bytes);
                         let commit = Some(IncrementalCommit {
+                            tokenizer_id: tok.cache_id(),
                             template_key: tpl_key,
                             tools_hash,
                             think,
@@ -441,6 +449,7 @@ pub fn prepare_canonical(
 
     let think_open = prompt.trim_end().ends_with("<think>");
     let commit = (!open && jinja.is_none()).then(|| IncrementalCommit {
+        tokenizer_id: tok.cache_id(),
         template_key: tpl_key,
         tools_hash,
         think,
