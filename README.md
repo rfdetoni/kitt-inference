@@ -2,11 +2,17 @@
 
 KITT Inference is an in-progress fork of RustingStrata, a Rust GGUF inference engine. Uses RustingStrata by Vasyl Trefilov. See [UPSTREAM.md](UPSTREAM.md), [NOTICE.md](NOTICE.md), and [LICENSE.md](LICENSE.md) for provenance, third-party notices, and licensing restrictions. The original author does not endorse this fork.
 
-**Status:** the inference listener is loopback-only. An authenticated HTTP or HTTPS bridge is available for LAN use; optional Avahi discovery requires HTTPS. Session routes are experimental and `kitt-session/1` is not advertised or validated. The listener rejects browser UI, administrative, file, MCP, and slot routes. Requests do not switch models; only a model selected at startup can be used. Comparative fork performance has not been measured.
+**Status:** the inference listener is loopback-only. An HTTP or HTTPS bridge with optional authentication and Avahi discovery is available for LAN use. Session routes are experimental. The listener rejects browser UI, administrative, file, MCP, and slot routes. Requests do not switch models; only a model selected at startup can be used. Comparative fork performance has not been measured.
 
 ## Build and run
 
-Install a Rust toolchain supporting edition 2024, then build from this checkout:
+Install Git and Rust 1.95 or later, then install the latest `main` into `~/.local/bin`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rfdetoni/kitt-inference/main/install.sh | bash
+```
+
+The installer shallow-clones only `main`, builds with `cargo build --release --locked`, and replaces `~/.local/bin/kitt-inference`. Make sure `~/.local/bin` is in `PATH`. To build from an existing checkout instead:
 
 ```sh
 cargo build --release --locked
