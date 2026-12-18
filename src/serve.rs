@@ -649,7 +649,7 @@ impl Keys {
             use std::hash::{Hash, Hasher};
             let mut h = std::hash::DefaultHasher::new();
             k.hash(&mut h);
-            Who { name: n.clone(), id: h.finish().max(1), admin: false }
+            Who { name: n.clone(), id: (h.finish() & ((1u64 << 63) - 1)).max(1), admin: false }
         })
     }
 }
@@ -1011,6 +1011,8 @@ pub struct SlotSnapshot {
 pub struct Stats {
     #[serde(skip)]
     pub session_epoch: Option<String>,
+    #[serde(skip)]
+    pub model_fingerprint: Option<String>,
     /// The loaded model's name, or the one loading.
     pub model: Option<String>,
     /// The file name of `model` without `.gguf`, which `--alias` hides.
@@ -1309,7 +1311,7 @@ impl Default for Stats {
     fn default() -> Self {
         Stats {
             model: None, file: String::new(), loading: false, unloaded: false, backend: String::new(),
-            session_epoch: None, device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
+            session_epoch: None, model_fingerprint: None, device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
             vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
             slot_list: Vec::new(),
             state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,

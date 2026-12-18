@@ -488,6 +488,9 @@ impl Runner<'_> {
     /// later requests that rewrite the history). Returns the logits and the number of tokens reused.
     /// `ids`, `h`, `s`: the prompt, the history and the system block, tokenized.
     fn chat(&mut self, ids: Vec<u32>, h: &[u32], s: &[u32], live: &mut term::Live) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
+        self.chat_cancellable(ids, h, s, live, None)
+    }
+    fn chat_cancellable(&mut self, ids: Vec<u32>, h: &[u32], s: &[u32], live: &mut term::Live, cancel: Option<&std::sync::atomic::AtomicBool>) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
         let keep = if ids.starts_with(h) { h.len() } else {
             let at = ids.iter().zip(h).position(|(a, b)| a != b).unwrap_or(ids.len().min(h.len()));
             crate::detail!("chat: no history prefix ({} prompt ids, {} history ids, first difference at {at}): nothing is reused or saved", ids.len(), h.len());
@@ -500,9 +503,18 @@ impl Runner<'_> {
         live.prefill_total(ids.len().saturating_sub(keep));
         live.prefill_cached(keep);
         let (logits, reused) = match self {
-            Runner::Gpu(g) => g.prefill_cached(&ids, sys, keep)?,
+            Runner::Gpu(g) => g.prefill_cached_with(&ids, sys, keep, &mut |_| {
+                if cancel.is_some_and(|c| c.load(Relaxed)) {
+                    anyhow::bail!("cancelled");
+                }
+                Ok(())
+            })?,
             Runner::Slot(c) => c.chat(&ids, sys, keep)?,
-            _ => { self.reset()?; (self.prefill(&ids)?, 0) }
+            _ => {
+                if cancel.is_some_and(|c| c.load(Relaxed)) { anyhow::bail!("cancelled"); }
+                self.reset()?;
+                (self.prefill(&ids)?, 0)
+            }
         };
         live.prefill_cached(reused);
         detail!("prompt cache: {reused} of {} tokens reused, history {keep}", ids.len());
@@ -3647,7 +3659,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         }
                         let st = st.lock().unwrap();
                         let model = st.model.as_deref().zip(st.session_epoch.as_deref())
-                            .map(|(name, epoch)| (name, epoch, st.slot_list.iter().map(|slot| slot.n_ctx).min().unwrap_or(st.ctx)));
+                            .map(|(name, epoch)| (name, epoch, st.model_fingerprint.as_deref(), st.slot_list.iter().map(|slot| slot.n_ctx).min().unwrap_or(st.ctx)));
                         let admitted = sessions.admit(route, who.id, &r.body, model);
                         drop(st);
                         match admitted {
@@ -3789,15 +3801,15 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         // Clients list the models often; a model still loading is listed, as its chats wait for the load.
                         Ok(r) if r.method == "GET" && r.path.split('?').next() == Some("/v1/models") && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
                             let created = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                            let (m, n_ctx, n_ctx_train, efforts, loaded, actual_ctx) = {
+                            let (m, n_ctx, n_ctx_train, efforts, loaded, actual_ctx, fp) = {
                                 let state = st.lock().unwrap();
                                 (state.model.clone(), state.ctx, state.ctx_train, state.efforts.clone(), !state.loading && !state.unloaded,
-                                 state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0))
+                                 state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0), state.model_fingerprint.clone())
                             };
                             let data: Vec<_> = m.iter().map(|id| json!({
                                 "id": id, "object": "model", "created": created, "owned_by": "kitt-inference",
                                 "loaded": loaded, "context_window": if loaded { actual_ctx } else { None },
-                                "model_fingerprint": null, "capabilities": if loaded { vec!["sse", "full_chat"] } else { Vec::new() },
+                                "model_fingerprint": if loaded { fp.as_deref() } else { None }, "capabilities": if loaded { vec!["sse", "full_chat"] } else { Vec::new() },
                                 "meta": {"n_ctx": n_ctx, "n_ctx_train": n_ctx_train, "reasoning_effort": efforts}
                             })).collect();
                             return reply(json!({"object": "list", "data": data}), "200 OK");
@@ -3805,16 +3817,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         Ok(r) if r.method == "GET" && r.path.split('?').next().and_then(|p| p.strip_prefix("/v1/models/")).is_some_and(|id| !id.is_empty() && !id.contains('/')) && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
                             let model_id = r.path.split('?').next().unwrap().strip_prefix("/v1/models/").unwrap();
                             let created = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                            let (m, n_ctx, n_ctx_train, efforts, loaded, actual_ctx) = {
+                            let (m, n_ctx, n_ctx_train, efforts, loaded, actual_ctx, fp) = {
                                 let state = st.lock().unwrap();
                                 (state.model.clone(), state.ctx, state.ctx_train, state.efforts.clone(), !state.loading && !state.unloaded,
-                                 state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0))
+                                 state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0), state.model_fingerprint.clone())
                             };
                             if m.as_deref() == Some(model_id) {
                                 return reply(json!({
                                     "id": model_id, "object": "model", "created": created, "owned_by": "kitt-inference",
                                     "loaded": loaded, "context_window": if loaded { actual_ctx } else { None },
-                                    "model_fingerprint": null, "capabilities": if loaded { vec!["sse", "full_chat"] } else { Vec::new() },
+                                    "model_fingerprint": if loaded { fp.as_deref() } else { None }, "capabilities": if loaded { vec!["sse", "full_chat"] } else { Vec::new() },
                                     "meta": {"n_ctx": n_ctx, "n_ctx_train": n_ctx_train, "reasoning_effort": efforts}
                                 }), "200 OK");
                             }
@@ -3826,8 +3838,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             let state = st.lock().unwrap();
                             let b = json!({"provider": "kitt-inference", "api_version": 1, "server_id": identity.server_id, "boot_id": identity.boot_id,
                                 "loaded_model": if state.unloaded || state.loading { None } else { state.model.clone() },
-                                "model_fingerprint": null, "context_window": if state.model.is_some() && !state.loading && !state.unloaded { state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0) } else { None },
-                                "session_protocols": [], "session_limits": serve::sessions::limits(), "capabilities": if state.model.is_some() && !state.loading && !state.unloaded { vec!["sse", "full_chat"] } else { Vec::new() },
+                                "model_fingerprint": if state.unloaded || state.loading { None } else { state.model_fingerprint.clone() }, "context_window": if state.model.is_some() && !state.loading && !state.unloaded { state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0) } else { None },
+                                "session_protocols": if state.model.is_some() && !state.loading && !state.unloaded { vec!["kitt-session/1"] } else { Vec::new() }, "session_limits": serve::sessions::limits(), "capabilities": if state.model.is_some() && !state.loading && !state.unloaded { vec!["sse", "full_chat"] } else { Vec::new() },
                                 "role": "model", "model_alias": state.model, "total_slots": state.slots.max(1),
                                 "default_generation_settings": {"n_ctx": state.ctx, "params": {}}, "n_ctx_train": state.ctx_train,
                                 "build_info": concat!("kitt-inference ", env!("CARGO_PKG_VERSION"))});
@@ -5760,7 +5772,7 @@ fn slot_action(g: &mut GpuModel, id: usize, action: &str, file: Option<(String, 
 /// A request's handle on the model under `--parallel`; dropping it frees the slot.
 /// `conn` is the request's connection, watched while the chat waits for a slot; `started` is when the model took
 /// the chat, after that wait.
-struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u64, conn: Option<TcpStream>, started: Option<Instant> }
+struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u64, conn: Option<TcpStream>, cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>, started: Option<Instant> }
 
 impl Client {
     fn chat(&mut self, ids: &[u32], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
@@ -5783,7 +5795,7 @@ impl Client {
                 Ok(x) => break x?,
                 // A client that left is flagged, and the wait goes on: the model drops the chat if it is still queued
                 // (the channel closes), or sends its slot if the prefill already started, which `handle` then frees.
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => if !gone.load(Relaxed) && self.conn.as_ref().is_some_and(serve::gone) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => if !gone.load(Relaxed) && (self.conn.as_ref().is_some_and(serve::gone) || self.cancel.as_ref().is_some_and(|c| c.load(Relaxed))) {
                     gone.store(true, Relaxed);
                 },
                 Err(_) if gone.load(Relaxed) => anyhow::bail!("client closed the connection"),
@@ -5927,7 +5939,7 @@ impl Serving {
                             let (tx, tok, tpl, jinja, name, path, next, live, last) = (tx.clone(), &**tok, *tpl, *jinja, name.clone(), path.clone(), &next, &live, &last);
                             sc.spawn(move || {
                                 let chat = self.wants_model(&q);
-                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None }), tok, tpl, jinja, name, path };
+                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, cancel: None, started: None }), tok, tpl, jinja, name, path };
                                 let mut nx = None;
                                 // A panic still gives back the counts below, so the model thread can switch models.
                                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(c, q, Some(&mut l), e, self, i, &mut nx)))
@@ -6226,8 +6238,9 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     engine.own_reserve(&g);
     // Declared before the model, so it is dropped after it.
     let _own = kitt_inference::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
-    let (aux_g, m);
+    let (mut aux_g, m);
     let mut r = if _own.is_some() {
+        aux_g = None;
         let mmproj = engine.mmproj_for(model);
         Runner::Own(match arch {
             "gemma4" => kitt_inference::gemma4::serve(&g, &tok, &name, mmproj.as_deref())?,
@@ -6263,6 +6276,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
             _ => ("cpu".into(), String::new(), engine.ctx, 1),
         };
         st.own = matches!(r, Runner::Own(_));
+        st.model_fingerprint = Some(semantic_model_fingerprint(&g, aux_g.as_ref(), if st.own { Template::Xml } else { tpl }, jinja.is_some(), &engine, st.ctx, st.slots, st.own));
         if !st.own && st.ctx > 0 && engine.prompt_cache.is_none() && s.slot_dir.is_none() {
             let mut epoch = [0; 24];
             getrandom::getrandom(&mut epoch).map_err(|err| anyhow::anyhow!("cannot establish model epoch: {err}"))?;
@@ -6644,6 +6658,31 @@ fn send_unload_reply(mut w: TcpStream, model: Option<&str>) {
     let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
 }
 
+fn semantic_model_fingerprint(
+    g: &Gguf,
+    aux_g: Option<&Gguf>,
+    tpl: Template,
+    has_jinja: bool,
+    engine: &Engine,
+    ctx: usize,
+    slots: usize,
+    own: bool,
+) -> String {
+    let mut h = kitt_inference::identity::Sha256::new();
+    h.update(b"kitt-fp/1\0");
+    g.hash_identity(&mut h);
+    if let Some(aux) = aux_g {
+        h.update(b"aux\0");
+        aux.hash_identity(&mut h);
+    } else {
+        h.update(b"no-aux\0");
+    }
+    h.update(format!("{tpl:?}|{has_jinja}|{}|{}|{}|{}|{}|{:?}|{}|{ctx}|{slots}|{own}",
+        engine.kv, engine.think_default, engine.preserve_thinking, engine.thinking_budget, engine.jinja, engine.reasoning_effort, engine.mtp()
+    ).as_bytes());
+    format!("sha256:{}", h.finish_hex())
+}
+
 fn session_error(code: &str) -> serde_json::Value {
     json!({"error": {"code": code, "message": code}})
 }
@@ -6928,7 +6967,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let mut _live = term::Live::start();
             let (r, tok, tpl, jinja, name) = (&mut l.r, &l.tok, l.tpl, l.jinja, l.name.as_str());
             let cache_owner = session.as_ref().map_or(who.id, |ticket| ticket.cache_owner);
-            match r { Runner::Gpu(g) => g.owner = cache_owner, Runner::Slot(c) => (c.owner, c.conn) = (cache_owner, w.try_clone().ok()), _ => {} }
+            match r { Runner::Gpu(g) => g.owner = cache_owner, Runner::Slot(c) => { c.owner = cache_owner; c.conn = w.try_clone().ok(); c.cancel = session.as_ref().map(|t| t.cancel_flag()); }, _ => {} }
             let mut req = match if anth { serve::messages_body(&body) } else if resp { serve::responses_body(&body) } else { Ok(body.clone()) }.and_then(|b| serve::chat_request(&b)) {
                 Ok(q) => q,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
@@ -7164,8 +7203,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, n_sys, *keep, &mut _live)?;
                         (p.ids.clone(), logits, reused)
                     }
-                    None => r.chat(ids.clone(), &hist_ids,
-                                   &sys_ids, &mut _live)?,
+                    None => {
+                        let cancel_flag = session.as_ref().map(|t| t.cancel_flag());
+                        r.chat_cancellable(ids.clone(), &hist_ids, &sys_ids, &mut _live, cancel_flag.as_deref())?
+                    }
                 }))?;
                 (_, logits, cached) = (chat_ids, chat_logits, chat_cached);
                 _live.prefill_cached(cached);
@@ -7253,6 +7294,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let (out, stop) = match res {
                 Ok(x) => x,
                 Err(err) => {
+                    if session.is_some() { let _ = r.reset(); }
                     // Logged with the tokens decoded so far, which a client that left may have received.
                     let gone = serve::gone(&w);
                     last.finish = if gone { "cut" } else { "error" }.into();
@@ -7302,8 +7344,13 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             last.completion_tokens = out.len();
             last.finish = if called { "tool_calls" } else if stop { "stop" } else { "length" }.into();
             let timings = llama_timings(&last);
-            log(&last, &experts, &drafts);
-            s.stats.lock().unwrap().record(last);
+            let mut deferred_last = None;
+            if session.is_none() {
+                log(&last, &experts, &drafts);
+                s.stats.lock().unwrap().record(last);
+            } else {
+                deferred_last = Some(last);
+            }
             let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
                 let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
                     let mut c = json!({"id": format!("call_{i}_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
@@ -7404,7 +7451,13 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     let terminal = ticket.commit(message, last);
                     drop(keys);
                     return match terminal {
-                        Ok(event) => Ok(write!(w, "data: {event}\n\ndata: [DONE]\n\n")?),
+                        Ok(event) => {
+                            if let Some(last) = deferred_last.take() {
+                                log(&last, &experts, &drafts);
+                                s.stats.lock().unwrap().record(last);
+                            }
+                            Ok(write!(w, "data: {event}\n\ndata: [DONE]\n\n")?)
+                        }
                         Err((_, code)) => sse(&mut w, session_error(code)),
                     };
                 }

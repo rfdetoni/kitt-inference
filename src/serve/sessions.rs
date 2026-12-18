@@ -4,12 +4,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
 const TTL: Duration = Duration::from_secs(900);
 const DEADLINE: Duration = Duration::from_secs(120);
+const REPLAY_WAIT: Duration = Duration::from_secs(5);
 const BODY: usize = 128 * 1024;
 const HISTORY: usize = 512 * 1024;
 const MESSAGES: usize = 256;
@@ -27,7 +31,10 @@ const REUSE: Error = ("409 Conflict", "request_id_reused");
 const CANCELED: Error = ("409 Conflict", "cancelled");
 
 #[derive(Default)]
-pub struct Sessions(Mutex<HashMap<String, Session>>);
+pub struct Sessions {
+    map: Mutex<HashMap<String, Session>>,
+    notify: Condvar,
+}
 
 struct Session {
     owner: u64,
@@ -35,6 +42,7 @@ struct Session {
     creation: String,
     model: String,
     epoch: String,
+    fingerprint: Option<String>,
     ctx: usize,
     until: Instant,
     deleted: bool,
@@ -52,6 +60,7 @@ struct Active {
     body: Vec<u8>,
     until: Instant,
     cancelled: bool,
+    cancel_flag: Arc<AtomicBool>,
 }
 
 struct Replay {
@@ -128,7 +137,7 @@ fn request_id(id: &str) -> Result<(), Error> {
 impl Session {
     fn info(&self, id: &str) -> Value {
         json!({"id": id, "revision": self.revision, "model": self.model,
-            "model_fingerprint": null, "context_window": self.ctx, "ttl_seconds": TTL.as_secs()})
+            "model_fingerprint": self.fingerprint, "context_window": self.ctx, "ttl_seconds": TTL.as_secs()})
     }
 }
 
@@ -138,18 +147,19 @@ impl Sessions {
         route: Route<'_>,
         owner: u64,
         body: &[u8],
-        model: Option<(&str, &str, usize)>,
+        model: Option<(&str, &str, Option<&str>, usize)>,
     ) -> Result<Admission, Error> {
         if body.len() > BODY {
             return Err(LARGE);
         }
         let now = Instant::now();
-        let mut sessions = self.0.lock().unwrap();
+        let mut sessions = self.map.lock().unwrap();
         sessions.retain(|_, s| {
             if now >= s.until {
                 s.messages = Vec::new();
                 s.incremental = IncrementalState::default();
                 s.last = None;
+                s.committed_ids.clear();
                 s.active = None;
             }
             now < s.until + TTL
@@ -164,19 +174,21 @@ impl Sessions {
                         if s.model != q.model {
                             return Err(REUSE);
                         }
-                        if !model.is_some_and(|(_, epoch, _)| epoch == s.epoch) {
+                        if !model.is_some_and(|(_, epoch, _, _)| epoch == s.epoch) {
                             return Err(GONE);
                         }
                         return Ok(Admission::Reply("201 Created", s.info(id)));
                     }
                 }
-                let (name, epoch, ctx) =
+                let (name, epoch, fingerprint, ctx) =
                     model.ok_or(("503 Service Unavailable", "model_unavailable"))?;
                 if name != q.model {
                     return Err(("409 Conflict", "model_mismatch"));
                 }
-                if sessions.len() >= 32
-                    || sessions.values().filter(|s| s.owner == owner).count() >= 8
+                if sessions.len() >= 4096
+                    || sessions.values().filter(|s| s.owner == owner).count() >= 1024
+                    || sessions.values().filter(|s| !s.deleted && now < s.until).count() >= 32
+                    || sessions.values().filter(|s| s.owner == owner && !s.deleted && now < s.until).count() >= 8
                 {
                     return Err(QUOTA);
                 }
@@ -184,13 +196,14 @@ impl Sessions {
                 getrandom::getrandom(&mut bytes)
                     .map_err(|_| ("503 Service Unavailable", "unavailable"))?;
                 let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-                let cache_owner = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                let cache_owner = u64::from_le_bytes(bytes[..8].try_into().unwrap()) | (1u64 << 63);
                 let s = Session {
                     owner,
                     cache_owner,
                     creation: q.request_id,
                     model: name.into(),
                     epoch: epoch.into(),
+                    fingerprint: fingerprint.map(str::to_string),
                     ctx,
                     until: now + TTL,
                     deleted: false,
@@ -215,13 +228,17 @@ impl Sessions {
             .ok_or(MISSING)?;
         if matches!(route, Route::Delete(_)) {
             s.deleted = true;
-            s.active = None;
+            if let Some(a) = s.active.take() {
+                a.cancel_flag.store(true, Relaxed);
+            }
             s.messages = Vec::new();
             s.incremental = IncrementalState::default();
             s.last = None;
+            s.committed_ids.clear();
+            self.notify.notify_all();
             return Ok(Admission::Reply("200 OK", json!({"deleted": true})));
         }
-        if s.deleted || now >= s.until || !model.is_some_and(|(_, epoch, _)| epoch == s.epoch) {
+        if s.deleted || now >= s.until || !model.is_some_and(|(_, epoch, _, _)| epoch == s.epoch) {
             return Err(GONE);
         }
         if !generate {
@@ -231,6 +248,8 @@ impl Sessions {
                 && active.id == q.request_id
             {
                 active.cancelled = true;
+                active.cancel_flag.store(true, Relaxed);
+                self.notify.notify_all();
                 ("202 Accepted", "pending")
             } else if s.last.as_ref().is_some_and(|r| r.id == q.request_id) {
                 ("200 OK", "committed")
@@ -264,7 +283,58 @@ impl Sessions {
             if active.id == q.request_id && active.body != body {
                 return Err(REUSE);
             }
-            return Err(IN_FLIGHT);
+            if active.id == q.request_id && active.body == body {
+                let deadline = Instant::now() + REPLAY_WAIT;
+                loop {
+                    let s_cur = sessions.get(id).filter(|s| s.owner == owner).ok_or(MISSING)?;
+                    if s_cur.deleted || Instant::now() >= s_cur.until {
+                        return Err(GONE);
+                    }
+                    if let Some(last) = &s_cur.last && last.id == q.request_id {
+                        if last.body != body {
+                            return Err(REUSE);
+                        }
+                        return Ok(Admission::Replay {
+                            message: last.message.clone(),
+                            terminal: last.terminal.clone(),
+                        });
+                    }
+                    if s_cur.cancelled.as_ref() == Some(&q.request_id) {
+                        return Err(CANCELED);
+                    }
+                    if let Some(act) = &s_cur.active {
+                        if act.cancelled {
+                            return Err(CANCELED);
+                        }
+                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                            return Err(IN_FLIGHT);
+                        };
+                        let (guard, timed_out) = self.notify.wait_timeout(sessions, rem).unwrap();
+                        sessions = guard;
+                        if timed_out.timed_out() {
+                            let s_after = sessions.get(id).filter(|s| s.owner == owner).ok_or(MISSING)?;
+                            if let Some(last) = &s_after.last && last.id == q.request_id {
+                                return Ok(Admission::Replay {
+                                    message: last.message.clone(),
+                                    terminal: last.terminal.clone(),
+                                });
+                            }
+                            return Err(IN_FLIGHT);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                return Err(IN_FLIGHT);
+            }
+        }
+        let s = sessions.get_mut(id).filter(|s| s.owner == owner).ok_or(MISSING)?;
+        if s.deleted || Instant::now() >= s.until {
+            return Err(GONE);
+        }
+        if s.committed_ids.contains(&q.request_id) {
+            return Err(REUSE);
         }
         if q.base_revision != s.revision {
             return Err(("409 Conflict", "revision_conflict"));
@@ -291,7 +361,10 @@ impl Sessions {
             .remove("max_tokens")
             .map_or(Some(OUTPUT as u64), |v| v.as_u64())
             .ok_or(INVALID)?;
-        if max == 0 || max > OUTPUT as u64 {
+        if max == 0 {
+            return Err(INVALID);
+        }
+        if max > OUTPUT as u64 {
             return Err(LARGE);
         }
         for (k, v) in &q.generation {
@@ -319,11 +392,13 @@ impl Sessions {
         let mut rollback = [0; 8];
         getrandom::getrandom(&mut rollback)
             .map_err(|_| ("503 Service Unavailable", "unavailable"))?;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
         s.active = Some(Active {
             id: q.request_id.clone(),
             body: body.to_vec(),
             until: now + DEADLINE,
             cancelled: false,
+            cancel_flag: cancel_flag.clone(),
         });
         Ok(Admission::Generate {
             chat: serde_json::to_vec(&q.generation).unwrap(),
@@ -335,21 +410,26 @@ impl Sessions {
                 owner,
                 cache_owner: s.cache_owner,
                 epoch: s.epoch.clone(),
-                rollback_owner: u64::from_le_bytes(rollback),
+                rollback_owner: u64::from_le_bytes(rollback) | (1u64 << 63),
                 committed: false,
+                cancel_flag,
                 prompt_commit: None,
             },
         })
     }
 
     pub fn invalidate(&self) {
-        let mut all = self.0.lock().unwrap();
+        let mut all = self.map.lock().unwrap();
         for s in all.values_mut() {
             s.until = Instant::now();
+            if let Some(a) = s.active.take() {
+                a.cancel_flag.store(true, Relaxed);
+            }
             s.messages = Vec::new();
             s.incremental = IncrementalState::default();
             s.last = None;
         }
+        self.notify.notify_all();
     }
 }
 
@@ -363,12 +443,17 @@ pub struct Ticket {
     pub epoch: String,
     rollback_owner: u64,
     committed: bool,
+    cancel_flag: Arc<AtomicBool>,
     pub prompt_commit: Option<IncrementalCommit>,
 }
 
 impl Ticket {
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancel_flag.clone()
+    }
+
     pub fn prepare<T>(&self, f: impl FnOnce(&IncrementalState) -> T) -> Result<T, Error> {
-        let all = self.store.0.lock().unwrap();
+        let all = self.store.map.lock().unwrap();
         let s = all.get(&self.session).ok_or(GONE)?;
         active(s, &self.id)?;
         let state = s.incremental.clone();
@@ -379,13 +464,13 @@ impl Ticket {
     }
 
     pub fn check(&self) -> Result<(), Error> {
-        let all = self.store.0.lock().unwrap();
+        let all = self.store.map.lock().unwrap();
         let s = all.get(&self.session).ok_or(GONE)?;
         active(s, &self.id).map(|_| ())
     }
 
     pub fn commit(&mut self, message: Value, mut terminal: Value) -> Result<Value, Error> {
-        let mut all = self.store.0.lock().unwrap();
+        let mut all = self.store.map.lock().unwrap();
         let s = all.get_mut(&self.session).ok_or(GONE)?;
         active(s, &self.id)?;
         if message.to_string().len() + terminal.to_string().len() > REPLAY {
@@ -411,6 +496,7 @@ impl Ticket {
             terminal: terminal.clone(),
         });
         self.committed = true;
+        self.store.notify.notify_all();
         Ok(terminal)
     }
 }
@@ -432,7 +518,7 @@ impl Drop for Ticket {
         if self.committed {
             return;
         }
-        let mut all = self.store.0.lock().unwrap();
+        let mut all = self.store.map.lock().unwrap();
         if let Some(s) = all.get_mut(&self.session)
             && s.active.as_ref().is_some_and(|a| a.id == self.id)
             && let Some(a) = s.active.take()
@@ -443,6 +529,7 @@ impl Drop for Ticket {
                 s.cancelled = Some(a.id);
             }
         }
+        self.store.notify.notify_all();
     }
 }
 
@@ -450,7 +537,23 @@ impl Drop for Ticket {
 mod tests {
     use super::*;
 
-    const MODEL: Option<(&str, &str, usize)> = Some(("m", "load-a", 8192));
+    const MODEL: Option<(&str, &str, Option<&str>, usize)> = Some(("m", "load-a", Some("sha256:test"), 8192));
+
+    #[test]
+    fn deleted_sessions_do_not_consume_active_quota() {
+        let store = Arc::new(Sessions::default());
+        let mut first = String::new();
+        for i in 0..1000 {
+            let body = json!({"request_id": format!("create-{i}"), "model": "m"}).to_string();
+            let Admission::Reply(_, info) = store.admit(Route::Create, 7, body.as_bytes(), MODEL).unwrap() else {
+                panic!("expected creation response");
+            };
+            let id = info["id"].as_str().unwrap();
+            if i == 0 { first = id.to_owned(); }
+            assert!(matches!(store.admit(Route::Delete(id), 7, b"", MODEL), Ok(Admission::Reply("200 OK", _))));
+        }
+        assert!(matches!(store.admit(Route::Delete(&first), 7, b"", MODEL), Ok(Admission::Reply("200 OK", _))));
+    }
 
     #[test]
     fn bounded_transactions_replay_cancel_and_isolate() {
@@ -553,5 +656,51 @@ mod tests {
             store.admit(Route::Generate(&a), 7, body(2, "old").as_bytes(), MODEL),
             Err(GONE)
         ));
+    }
+
+    #[test]
+    fn max_tokens_validation_and_inflight_replay_wait() {
+        let store = Arc::new(Sessions::default());
+        let create = json!({"request_id": "c1", "model": "m"}).to_string();
+        let Admission::Reply(_, info) = store.admit(Route::Create, 1, create.as_bytes(), MODEL).unwrap() else {
+            panic!("expected create");
+        };
+        let id = info["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            store.admit(Route::Generate(&id), 1, json!({"request_id": "zero", "base_revision": 0, "append": [{"role": "user", "content": "hi"}], "generation": {"max_tokens": 0}}).to_string().as_bytes(), MODEL).err(),
+            Some(INVALID)
+        );
+        assert_eq!(
+            store.admit(Route::Generate(&id), 1, json!({"request_id": "huge", "base_revision": 0, "append": [{"role": "user", "content": "hi"}], "generation": {"max_tokens": 2049}}).to_string().as_bytes(), MODEL).err(),
+            Some(LARGE)
+        );
+
+        let gen_req = json!({"request_id": "g1", "base_revision": 0, "append": [{"role": "user", "content": "hi"}], "generation": {"max_tokens": 4}}).to_string();
+        let Admission::Generate { mut ticket, .. } = store.admit(Route::Generate(&id), 1, gen_req.as_bytes(), MODEL).unwrap() else {
+            panic!("expected generate");
+        };
+        let store2 = store.clone();
+        let id2 = id.clone();
+        let gen2 = gen_req.clone();
+        let h = std::thread::spawn(move || store2.admit(Route::Generate(&id2), 1, gen2.as_bytes(), MODEL));
+        std::thread::sleep(Duration::from_millis(50));
+        let term = ticket.commit(json!({"role": "assistant", "content": "ok"}), json!({"id": "1", "model": "m", "choices": []})).unwrap();
+        assert_eq!(term["revision"], 1);
+        let Ok(Admission::Replay { terminal, .. }) = h.join().unwrap() else {
+            panic!("expected replay after commit");
+        };
+        assert_eq!(terminal["revision"], 1);
+
+        let gen_a = json!({"request_id": "g2", "base_revision": 1, "append": [{"role": "user", "content": "a"}], "generation": {"max_tokens": 4}}).to_string();
+        let Admission::Generate { ticket: t2, .. } = store.admit(Route::Generate(&id), 1, gen_a.as_bytes(), MODEL).unwrap() else {
+            panic!("expected generate 2");
+        };
+        let gen_b = json!({"request_id": "g3", "base_revision": 1, "append": [{"role": "user", "content": "b"}], "generation": {"max_tokens": 4}}).to_string();
+        assert_eq!(store.admit(Route::Generate(&id), 1, gen_b.as_bytes(), MODEL).err(), Some(IN_FLIGHT));
+        assert!(!t2.cancel_flag().load(Relaxed));
+        let cancel_body = json!({"request_id": "g2"}).to_string();
+        assert!(matches!(store.admit(Route::Cancel(&id), 1, cancel_body.as_bytes(), MODEL), Ok(Admission::Reply("202 Accepted", _))));
+        assert!(t2.cancel_flag().load(Relaxed));
+        assert_eq!(t2.check().err(), Some(CANCELED));
     }
 }

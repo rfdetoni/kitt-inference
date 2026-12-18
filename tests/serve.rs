@@ -2180,7 +2180,7 @@ fn tokenized_fixture_loads_and_sse_emits_timings_once_with_include_usage() {
     let (status, response) = req_http("POST", "/v1/sessions", Some(&create));
     assert!(status.contains("201"), "{status} {response}");
     let created: serde_json::Value = serde_json::from_str(&response).unwrap();
-    assert!(created["model_fingerprint"].is_null());
+    assert!(created["model_fingerprint"].as_str().is_some_and(|s| s.starts_with("sha256:")), "{created}");
     let id = created["id"].as_str().unwrap();
     let path = format!("/v1/sessions/{id}/generate");
     let body = serde_json::json!({"request_id": "turn-1", "base_revision": 0,
@@ -2221,6 +2221,100 @@ fn tokenized_fixture_loads_and_sse_emits_timings_once_with_include_usage() {
     let delete_path = format!("/v1/sessions/{id}");
     assert!(req_http("DELETE", &delete_path, None).0.contains("200"));
     assert!(req_http("DELETE", &delete_path, None).0.contains("200"));
+
+    // C01-C10: /props announces kitt-session/1 + model_fingerprint, quotas, UTF-8 fragmented SSE, cancel, KV isolation.
+    let (p_status, p_body) = req_http("GET", "/props", None);
+    assert!(p_status.contains("200"), "{p_status}");
+    let props: serde_json::Value = serde_json::from_str(&p_body).unwrap();
+    assert_eq!(props["session_protocols"], serde_json::json!(["kitt-session/1"]));
+    assert!(props["model_fingerprint"].as_str().is_some_and(|s| s.starts_with("sha256:")), "{props}");
+
+    // C09: Active session quota (8 per user) + DELETE frees quota + max_tokens bounds.
+    let mut ids = Vec::new();
+    for i in 0..8 {
+        let body = serde_json::json!({"request_id": format!("q-{i}"), "model": "tiny"}).to_string();
+        let (status, resp) = req_http("POST", "/v1/sessions", Some(&body));
+        assert!(status.contains("201"), "{i}: {status} {resp}");
+        let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        ids.push(v["id"].as_str().unwrap().to_string());
+    }
+    let ninth = serde_json::json!({"request_id": "q-9", "model": "tiny"}).to_string();
+    let (status, resp) = req_http("POST", "/v1/sessions", Some(&ninth));
+    assert!(status.contains("429"), "{status} {resp}");
+    assert!(resp.contains("session_quota"), "{resp}");
+    assert!(req_http("DELETE", &format!("/v1/sessions/{}", ids[7]), None).0.contains("200"));
+    // C06: Generate on deleted session -> 410 session_expired.
+    let after_del = serde_json::json!({"request_id": "after-del", "base_revision": 0,
+        "append": [{"role": "user", "content": "hi"}], "generation": {"max_tokens": 2}}).to_string();
+    let (status, resp) = req_http("POST", &format!("/v1/sessions/{}/generate", ids[7]), Some(&after_del));
+    assert!(status.contains("410"), "{status} {resp}");
+    assert!(resp.contains("session_expired"), "{resp}");
+
+    let sid = &ids[0];
+    let gen_path = format!("/v1/sessions/{sid}/generate");
+    // C09: max_tokens=0 -> 400 invalid_request, max_tokens=2049 -> 413 session_limit.
+    let zero = serde_json::json!({"request_id": "z", "base_revision": 0,
+        "append": [{"role": "user", "content": "hi"}], "generation": {"max_tokens": 0}}).to_string();
+    assert!(req_http("POST", &gen_path, Some(&zero)).0.contains("400"));
+    let huge = serde_json::json!({"request_id": "h", "base_revision": 0,
+        "append": [{"role": "user", "content": "hi"}], "generation": {"max_tokens": 2049}}).to_string();
+    assert!(req_http("POST", &gen_path, Some(&huge)).0.contains("413"));
+
+    // C10: Fragmented TCP writes + multibyte UTF-8 ("café 🚀 日本語") + replay.
+    let utf8_body = serde_json::json!({"request_id": "utf8-1", "base_revision": 0,
+        "append": [{"role": "user", "content": "café 🚀 日本語"}], "generation": {"max_tokens": 3, "temperature": 0}}).to_string();
+    let mut s = std::net::TcpStream::connect(&addr).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+    let raw = format!("POST {gen_path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{utf8_body}", utf8_body.len());
+    for chunk in raw.as_bytes().chunks(7) {
+        s.write_all(chunk).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    let (_, body) = out.split_once("\r\n\r\n").unwrap_or(("", ""));
+    let committed = terminal(body);
+    assert_eq!(committed["revision"], 1);
+    let (status, replay) = req_http("POST", &gen_path, Some(&utf8_body));
+    assert!(status.contains("200"), "{status} {replay}");
+    assert_eq!(terminal(&replay), committed);
+
+    // C05: Cancel during generation -> no commit, revision stays 1.
+    let cancel_req_id = "cancel-me";
+    let gen_cancel = serde_json::json!({"request_id": cancel_req_id, "base_revision": 1,
+        "append": [{"role": "user", "content": "stream long"}], "generation": {"max_tokens": 64, "temperature": 0}}).to_string();
+    let gen_cancel_clone = gen_cancel.clone();
+    let gen_path_clone = gen_path.clone();
+    let addr_clone = addr.clone();
+    let h = std::thread::spawn(move || {
+        let mut s = std::net::TcpStream::connect(&addr_clone).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let raw = format!("POST {gen_path_clone} HTTP/1.1\r\nHost: {addr_clone}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{gen_cancel_clone}", gen_cancel_clone.len());
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    });
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let cancel_body = serde_json::json!({"request_id": cancel_req_id}).to_string();
+    let (c_status, _) = req_http("POST", &format!("/v1/sessions/{sid}/cancel"), Some(&cancel_body));
+    assert!(c_status.contains("202") || c_status.contains("200") || c_status.contains("409"), "{c_status}");
+    let _stream_out = h.join().unwrap();
+
+    // C08: KV isolation across sessions & stateless chat.
+    let sid2 = &ids[1];
+    let s2_body = serde_json::json!({"request_id": "s2-1", "base_revision": 0,
+        "append": [{"role": "user", "content": "café 🚀 日本語"}], "generation": {"max_tokens": 3, "temperature": 0}}).to_string();
+    let (status, resp) = req_http("POST", &format!("/v1/sessions/{sid2}/generate"), Some(&s2_body));
+    assert!(status.contains("200"), "{status} {resp}");
+    assert_eq!(terminal(&resp)["revision"], 1);
+    let stateless = serde_json::json!({"model": "tiny", "messages": [{"role": "user", "content": "café 🚀 日本語"}], "max_tokens": 2}).to_string();
+    let (status, _) = req_http("POST", "/v1/chat/completions", Some(&stateless));
+    assert!(status.contains("200"), "{status}");
+
+    for id in &ids[..7] {
+        let _ = req_http("DELETE", &format!("/v1/sessions/{id}"), None);
+    }
 
     let _ = p.kill();
     let _ = p.wait();

@@ -164,6 +164,19 @@ impl<'a> Cur<'a> {
 }
 
 impl Gguf {
+    /// Feed every shard's GGUF header, metadata, tensor table, and byte length into `h`.
+    pub fn hash_identity(&self, h: &mut crate::identity::Sha256) {
+        h.update(&(self.files.len() as u64).to_le_bytes());
+        for (i, (map, data_offset)) in self.files.iter().enumerate() {
+            h.update(&(i as u64).to_le_bytes());
+            let bytes: &[u8] = &map.0;
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            let end = (*data_offset).min(bytes.len());
+            h.update(&(end as u64).to_le_bytes());
+            h.update(&bytes[..end]);
+        }
+    }
+
     /// Open a GGUF; for a split model (`split.count` > 1), pass the `-00001-of-0000N` shard and the others are
     /// opened from the same directory.
     pub fn open(path: &Path) -> anyhow::Result<Gguf> {
