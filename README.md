@@ -2,7 +2,7 @@
 
 KITT Inference is an in-progress fork of RustingStrata, a Rust GGUF inference engine. Uses RustingStrata by Vasyl Trefilov. See [UPSTREAM.md](UPSTREAM.md), [NOTICE.md](NOTICE.md), and [LICENSE.md](LICENSE.md) for provenance, third-party notices, and licensing restrictions. The original author does not endorse this fork.
 
-**Status:** local inference only. TLS, LAN serving, discovery, and `kitt-session/1` are not implemented. Do not expose the HTTP port remotely. The listener rejects browser UI, administrative, file, MCP, and slot routes. Requests do not switch models; only a model selected at startup can be used. Comparative fork performance has not been measured.
+**Status:** the inference listener is loopback-only. An authenticated HTTPS bridge and optional Avahi discovery are available for LAN use; `kitt-session/1` is not implemented. Do not expose the HTTP port remotely. The listener rejects browser UI, administrative, file, MCP, and slot routes. Requests do not switch models; only a model selected at startup can be used. Comparative fork performance has not been measured.
 
 ## Build and run
 
@@ -23,6 +23,10 @@ With an existing local GGUF file, for example:
 Add `--gpu` and a compatible installed backend when appropriate. Only load files you are authorized to use. Model and architecture notes are in [docs/MODELS.md](docs/MODELS.md); [docs/SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md) and [docs/HIP.md](docs/HIP.md) describe upstream hardware support, which has not all been validated in this fork.
 
 The local API supports `/health`, `/props`, `/v1/status`, `/v1/models`, and inference endpoints including `/v1/chat/completions`. `/props` reports only the capabilities currently available. Configure a local key using `KITT_INFERENCE_API_KEY` rather than passing a secret in process arguments. See `serve --help` for the current flags. The inherited [usage guide](docs/USAGE.md) is still being migrated and is not remote deployment guidance.
+
+For LAN use, `tools/kitt_tls_proxy.py` provides a bounded HTTPS bridge to a loopback listener. Both the bridge and the listener require the same `KITT_INFERENCE_API_KEY` of at least 32 printable ASCII characters. Supply the bridge with a certificate and private key for the specific private IPv4 address; clients must trust that certificate and send the API key. The bridge accepts one request per connection and is not a discovery or session service. The machine-specific desktop launcher creates a self-signed certificate and a random private API key on first use and prints their paths; transfer the certificate and API key to clients through a trusted channel. Keep the certificate's private key on the server. LAN connectivity has not been tested from another machine.
+
+When Avahi and the Python D-Bus and GLib bindings are available, the desktop launcher also runs `tools/kitt_mdns.py`. It advertises `_kitt-inference._tcp` on the selected interface after the authenticated HTTPS endpoint reports a loaded model, and withdraws the service on shutdown. Announcements contain only the protocol version, server UUID and TLS flag. Treat discovery as untrusted and verify the certificate before sending credentials; direct HTTPS works without Avahi.
 
 State, cache, and data use separate KITT Inference directories. Existing RustingStrata files and weights are not migrated or deleted automatically. See [migration notes](docs/kitt-migration-baseline.md) and [calibration](docs/CALIBRATION.md) before reusing a previous installation. Inherited installers and the upstream updater are disabled; there is no KITT release installer yet.
 
