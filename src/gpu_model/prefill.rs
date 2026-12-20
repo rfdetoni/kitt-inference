@@ -158,6 +158,7 @@ fn plan(m: &Model, chunk: usize) -> Plan {
         (hg, mix, mo) = (take(md), take(ne), take(ne));
         total = at;
     }
+    if c.is_muse() { mix = total; total += ne * chunk; }
     let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
     Plan {
         lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
@@ -308,6 +309,7 @@ impl GpuModel<'_> {
         }
         let h = s.dense_head(h, 1)?;
         g.gemv(s.output.as_ref().unwrap(), h, s.logits.addr())?;
+        s.muse_softcap(s.logits.addr(), 1)?;
         g.get::<f32>(&s.logits, 0, s.m.cfg.n_vocab)
     }
 
@@ -438,6 +440,19 @@ impl GpuModel<'_> {
     pub(super) fn prefill_image_rows(&mut self, embs: &[Vec<f32>], pos: &[[i32; 4]], ids: &[u32]) -> anyhow::Result<usize> {
         let c = &self.m.cfg;
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return Ok(0) };
+        if c.is_muse() {
+            let n=embs.len().min(chunk).min(pos.len().saturating_sub(1));
+            if n<2 { return Ok(0); }
+            anyhow::ensure!(self.pos+n<=self.ctx,"context full");
+            self.kv_need(self.cur,self.pos+n)?;
+            self.rope_offset=pos[0][0]-self.pos as i32;
+            let mut emb:Vec<f32>=embs[..n].iter().flatten().copied().collect();
+            anyhow::ensure!(emb.len()==n*c.n_embd,"invalid Muse image embedding width");
+            for row in emb.chunks_exact_mut(c.n_embd) { crate::ops::rms_norm_inplace(row,None,c.eps); }
+            self.prefill_chunk(&ids[..n],Some((&emb,&[])),None)?;
+            crate::term::prefilled(n);
+            return Ok(n);
+        }
         if c.mrope_sections.is_none() { return Ok(0); }
         let min = self.pf_chunk_min();
         let chunk = if min == 0 { chunk } else { min.min(chunk) }.max(1);
@@ -920,7 +935,7 @@ impl GpuModel<'_> {
             // Hyper-connections / mHC: mixer and FFN outputs go to "mix" and "mo", then into the streams.
             // A batched step (`rows`) may take the decode GEMM; one request keeps the prefill GEMM's bits.
             let bf = if rows.is_some() { BATCHED } else { 0 };
-            let (mx, mact) = if c.hc_n > 0 || ly.mhc.is_some() { (at(l.mix), 0) } else { (x, 2) };
+            let (mx, mact) = if c.hc_n > 0 || ly.mhc.is_some() || c.is_muse() { (at(l.mix), 0) } else { (x, 2) };
             if let Some(pl) = &ly.ple { self.ple(pl, x, step, t, &ha)?; }
             if let Some((mk, mhc_a, _)) = &ly.mhc {
                 let s = c.mhc_streams;
@@ -1011,20 +1026,24 @@ impl GpuModel<'_> {
                     g.gemm_dense(out, t, rot(at(l.d), c.ssm_d_inner, perm, t)?, c.ssm_d_inner, mx, ne, mact | bf)?;
                     pp.mark(&**g, pf_prof::DELTA)?;
                 }
-                Mixer::Attn { q, k, v, gate: Some(gate), o, kc, vc, .. } if c.arch == "minicpm5_moe" => {
+                Mixer::Attn { q, k, v, qn, kn, gate: Some(gate), o, kc, vc, .. } if c.separate_attention_gate() => {
                     anyhow::ensure!(rows.is_none(), "MiniCPM5 prefill currently supports one sequence");
                     let (kk, vv) = (at(l.c), at(l.c + 2 * n * kv));
                     g.gemm_dense(q, t, hm, ne, at(l.b), nh * hd, 0)?;
                     g.gemm_dense(k, t, hm, ne, kk, kv, SAME_X)?;
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
                     g.gemm_dense(gate, t, hm, ne, at(l.a), nh * hd, SAME_X)?;
+                    if let (Some(qn), Some(kn)) = (qn, kn) {
+                        g.rms_norm(at(l.b), hd, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
+                        g.rms_norm(kk, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
+                    }
                     if c.rope_layer.get(il).copied().unwrap_or(true) {
                         self.rope_chunk(at(l.b), hd, t, nh, rope)?;
                         self.rope_chunk(kk, hd, t, nkv, rope)?;
                     }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     g.attn_prefill_m_at(at(l.b), kc[self.cur].addr(), vc[self.cur].addr(), 0, at(l.d), step, t, nh, nkv, hd,
-                        1.0 / (hd as f32).sqrt(), 0, 0, 0, 0, self.pos)?;
+                        1.0 / (hd as f32).sqrt(), 0, 0, 0, if c.swa.get(il).copied().unwrap_or(false) { c.n_swa } else { 0 }, self.pos)?;
                     g.sigmoid_mul(at(l.d), at(l.a), t * nh * hd)?;
                     g.gemm_dense(o, t, at(l.d), nh * hd, mx, ne, mact)?;
                 }
@@ -1126,6 +1145,10 @@ impl GpuModel<'_> {
                     pp.mark(&**g, pf_prof::ATTN)?;
                 }
             }
+            if let Some((an, _)) = &ly.muse_post {
+                g.rms_norm(mx, ne, an.ptr, mx, ne, ne, t, 1e-8)?;
+                g.add(x, mx, t * ne)?;
+            }
             probe(&mut tr, "| mixer", &pf.slab, x, d, t)?;
             if let Some((_, mhc_a, mhc_f)) = &ly.mhc {
                 let s = c.mhc_streams;
@@ -1166,6 +1189,10 @@ impl GpuModel<'_> {
                         if mk & 2 != 0 {
                             g.dtod(&pf.slab, 4 * l.mo, &pf.slab, 0, 4 * t * ne)?;
                         }
+                    } else if let Some((_, fnorm)) = &ly.muse_post {
+                        g.gemm_dense(down, t, at(l.ge), c.n_ff, mx, ne, 0)?;
+                        g.rms_norm(mx, ne, fnorm.ptr, mx, ne, ne, t, 1e-8)?;
+                        g.add(x, mx, t * ne)?;
                     } else {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | bf)?;
                     }

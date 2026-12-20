@@ -526,7 +526,7 @@ impl Runner<'_> {
     fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize, live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)> {
         live.prefill_total(p.ids.len());
         let (logits, reused) = match self {
-            Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
+            Runner::Cpu(m, st) => { *st = State::with_kv(&m.cfg, st.kv_types.0, st.kv_types.1); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
             Runner::Gpu(g) => g.prefill_image_cached_with(p, embs, hashes, sys, keep, &mut |_| Ok(())),
             Runner::Slot(c) => c.chat_image(p, embs, hashes, sys, keep),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
@@ -550,7 +550,7 @@ impl Runner<'_> {
     }
     /// Forget the sequence so far.
     fn reset(&mut self) -> anyhow::Result<()> {
-        match self { Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
+        match self { Runner::Cpu(m, st) => { *st = State::with_kv(&m.cfg, st.kv_types.0, st.kv_types.1); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
     }
     /// Seconds spent waiting on CPU experts so far (GPU only).
     fn cpu_secs(&self) -> f64 { if let Runner::Gpu(g) = self { g.parts().map(|p| p.cpu_time.as_secs_f64()).sum() } else { 0.0 } }
@@ -568,7 +568,7 @@ impl Runner<'_> {
     /// Backend name of the first part (`"cpu"` on the CPU, `"slot"` for a serve slot).
     fn backend_name(&self) -> &'static str {
         match self {
-            Runner::Cpu(..) => "cpu",
+            Runner::Cpu(m, _) => m.muse_device().map_or("cpu", |d| d.0),
             Runner::Gpu(g) => g.parts().next().map_or("cpu", |p| p.gpu.name()),
             Runner::Slot(_) => "slot",
             Runner::Own(_) => "own",
@@ -924,8 +924,14 @@ impl Engine {
 
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
         let cap_room_mb = if let Some(cap) = self.ram_cap() {
-            let used = m.ram_estimate() as u64;
-            anyhow::ensure!(used <= cap, "model needs ~{} MB of host RAM (baked tensors, LoRA), over the {} MB cap; lower --ram-margin or raise --max-ram", used >> 20, cap >> 20);
+            let kv = if m.cfg.is_muse() {
+                let rows = m.cfg.swa.iter().map(|local| if *local { self.ctx.min(m.cfg.n_swa) } else { self.ctx }).sum::<usize>();
+                let (k, v) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+                let rb = |s: &str| kitt_inference::model::CpuKvType::parse(s).map_or(4 * m.cfg.head_dim, |t| t.row_bytes(m.cfg.head_dim));
+                rows.saturating_mul(m.cfg.n_head_kv).saturating_mul(rb(&k).saturating_add(rb(&v)))
+            } else { 0 };
+            let used = m.ram_estimate().saturating_add(kv) as u64;
+            anyhow::ensure!(used <= cap, "model needs ~{} MB of host RAM (baked tensors, LoRA, Muse KV), over the {} MB cap; lower --ram-margin or raise --max-ram", used >> 20, cap >> 20);
             let room_mb = ((cap - used) >> 20) as usize;
             if let Some(want) = self.cache_ram && want > room_mb {
                 say!("RAM cap: clamping --cache-ram from {want} MB to {room_mb} MB");
@@ -935,6 +941,70 @@ impl Engine {
         } else {
             None
         };
+        if m.cfg.is_muse() {
+            anyhow::ensure!(self.parallel == 1 && self.rpc.is_empty() && !self.ngram_config()?.is_enabled(),
+                "Muse Glimmer currently supports a single sequence without RPC or n-gram drafts");
+            anyhow::ensure!(self.thinking_budget == 0, "Muse Glimmer uses reasoning_effort instead of a forced thinking budget");
+            let (kt, vt) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+            let draft = m.cfg.dflash.as_ref();
+            let k = self.mtp.unwrap_or_else(|| draft.map_or(0, |d| d.block_size.saturating_sub(1)));
+            anyhow::ensure!(k == 0 || draft.is_some(), "Muse speculative decoding requires its DFlash-2 GGUF");
+            self.ds_threads();
+            if self.gpu {
+                set_kv_env(&kt, &vt);
+                let margins = vram_margins(&self.margin_spec(), &self.device)?.into_iter().map(|m| m << 20).collect::<Vec<_>>();
+                let setup = backend::open_all(self.backend.as_deref(), &self.device);
+                match setup {
+                    Ok(devs) => {
+                        let weights = m.w.g.tensors.values().filter(|t| t.name != "token_embd.weight").filter_map(|t|m.w.get(&t.name).ok()).map(|t|t.data.len()).sum::<usize>();
+                        let draft_bytes = if k>0 { m.w.aux_g.map_or(0, |g|g.tensors.values().filter_map(|t|kitt_inference::quant::GgmlType::from_u32(t.ty).ok().map(|ty|ty.row_bytes(t.dims[0]) * t.dims[1..].iter().product::<u64>() as usize)).sum()) } else { 0 };
+                        let available = devs.iter().zip(&margins).map(|(d,&margin)|d.mem_info().map_or(0,|(f,_)|f.saturating_sub(margin))).sum::<usize>();
+                        let full = devs.iter().all(|d| d.name() == "cuda") && (k == 0 || devs.len() == 1)
+                            && available >= weights.saturating_add(draft_bytes);
+                        if full {
+                            let chunk = self.chunk().min(self.ctx).clamp(1, 256);
+                            let split = split_arg(self.split.as_deref(), devs.len())?;
+                            match GpuModel::load_split_margins(m, devs, self.ctx, chunk, &margins, split.as_deref(), k, 1) {
+                                Ok(mut g) => {
+                                    self.mtp = Some(g.k);
+                                    self.chunk = Some(ChunkArg::Fixed(chunk));
+                                    g.cache_ram = resolve_cache_ram_mb(self.cache_ram, cap_room_mb, memory::available_ram(), self.ram_margin, false) << 20;
+                                    g.short = self.short.unwrap_or(32);
+                                    say!("Muse Glimmer: native CUDA forward, KV {kt}/{vt}, draft length {}", g.k);
+                                    return Ok(Runner::Gpu(Box::new(g)));
+                                }
+                                Err(e) if k > 0 && !self.mtp_auto => return Err(e).context("Muse DFlash-2 requires enough CUDA VRAM for the target and draft"),
+                                Err(e) => say!("Muse full CUDA load unavailable ({e:#}); trying hybrid matrix offload"),
+                            }
+                        } else {
+                            anyhow::ensure!(k == 0 || self.mtp_auto, "Muse DFlash-2 requires a single CUDA GPU with enough VRAM");
+                            match m.enable_muse_offload(devs, &margins) {
+                                Ok(bytes) => {
+                                    say!("Muse Glimmer: {} MiB of matrix weights resident on GPU", bytes >> 20);
+                                    self.mtp = Some(0);
+                                    return Ok(Runner::Cpu(m, State::with_kv(&m.cfg, kitt_inference::model::CpuKvType::parse(&kt)?, kitt_inference::model::CpuKvType::parse(&vt)?)));
+                                }
+                                Err(err) if self.cpu_fallback => say!("Muse GPU unavailable ({err:#}); running on CPU"),
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        if full {
+                            let hybrid = backend::open_all(self.backend.as_deref(), &self.device).and_then(|devs| m.enable_muse_offload(devs, &margins));
+                            match hybrid {
+                                Ok(bytes) => say!("Muse Glimmer: {} MiB of matrix weights resident on GPU; remaining forward on CPU", bytes >> 20),
+                                Err(err) if self.cpu_fallback => say!("Muse GPU unavailable ({err:#}); running on CPU"),
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    }
+                    Err(err) if self.cpu_fallback && (k == 0 || self.mtp_auto) => say!("Muse GPU unavailable ({err:#}); running on CPU"),
+                    Err(err) => return Err(err),
+                }
+            } else { anyhow::ensure!(k == 0, "Muse DFlash-2 requires CUDA"); }
+            if k > 0 { say!("Muse DFlash-2 disabled for CPU/hybrid forward"); }
+            self.mtp = Some(0);
+            return Ok(Runner::Cpu(m, State::with_kv(&m.cfg, kitt_inference::model::CpuKvType::parse(&kt)?, kitt_inference::model::CpuKvType::parse(&vt)?)));
+        }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
         let open = || backend::open_all(self.backend.as_deref(), &self.device);
@@ -1743,6 +1813,9 @@ fn build_video_prompt(tok: &Tokenizer, input: &ImageInput, stamps: &[String], pr
     let n_mark = prompt.matches("<video>").count();
     anyhow::ensure!(n_mark <= 1, "prompt has {n_mark} <video> placeholders for one --video");
     let (before, after) = prompt.split_once("<video>").unwrap_or(("", prompt));
+    if tok.token_id("<|vid_frame_separator|>").is_some() && tok.token_id("<|image_start|>").is_some() {
+        return build_media_prompt(tok,input,&[stamps.to_vec()],&format!("{before}<image>{after}"));
+    }
     vision::video::video_prompt(tok, before, stamps, after, &input.grids)
 }
 
@@ -1754,6 +1827,9 @@ fn build_image_prompt(tok: &Tokenizer, input: &ImageInput, images: &[String], pr
 /// Like `build_image_prompt` for sources that may be videos: `stamps` has one entry per source, and a video's entry
 /// puts each group's `<t seconds>` line before its vision tokens, as llama.cpp's mtmd lays out a Qwen3-VL video.
 fn build_media_prompt(tok: &Tokenizer, input: &ImageInput, stamps: &[Vec<String>], prompt: &str) -> anyhow::Result<vision::Prompt> {
+    if tok.token_id("<|vid_frame_separator|>").is_some() && tok.token_id("<|image_start|>").is_some() {
+        return build_muse_media_prompt(tok,input,stamps,prompt);
+    }
     let (start, end, pad) = (
         tok.token_id("<|vision_start|>").context("tokenizer has no <vision_start|>")?,
         tok.token_id("<|vision_end|>").context("tokenizer has no <vision_end|>")?,
@@ -1777,6 +1853,47 @@ fn build_media_prompt(tok: &Tokenizer, input: &ImageInput, stamps: &[Vec<String>
         }
     }
     vision::expand_images(&ids, start, end, pad, &input.grids)
+}
+
+/// Muse uses ordinary sequential text positions for projector rows, with
+/// image markers or one video envelope and a separator between temporal pairs.
+fn build_muse_media_prompt(tok: &Tokenizer,input:&ImageInput,stamps:&[Vec<String>],prompt:&str)->anyhow::Result<vision::Prompt>{
+    let mut out=vision::Prompt::default();
+    let pad=tok.token_id("<|image_start|>").context("Muse image marker missing")?;
+    let mut grids=input.grids.iter();
+    let text=|out:&mut vision::Prompt,s:&str|->anyhow::Result<()> {
+        for id in tok.encode(s)? {out.ids.push(id);}
+        Ok(())
+    };
+    let unit=|out:&mut vision::Prompt, groups:&Vec<String>, grids:&mut std::slice::Iter<'_,(usize,usize)>|->anyhow::Result<()> {
+        let video=!groups.is_empty();
+        text(out,if video{"<|vid_start|>"}else{"<|image_start|>"})?;
+        for i in 0..groups.len().max(1) {
+            if i>0 {text(out,"<|vid_frame_separator|>")?;}
+            let &(width,height)=grids.next().context("missing Muse media grid")?;
+            let n=width.checked_mul(height).context("Muse media grid overflow")?;
+            anyhow::ensure!(n>0,"empty Muse media grid");
+            out.images.push(vision::ImageSpan{start:out.ids.len(),width,height});
+            out.ids.extend(std::iter::repeat_n(pad,n));
+        }
+        text(out,if video{"<|vid_end|>"}else{"<|image_end|>"})
+    };
+    let mark=kitt_inference::chat::image_mark(prompt);
+    let n=prompt.matches(mark).count();
+    if n==0 {
+        for g in stamps {unit(&mut out,g,&mut grids)?;}
+        text(&mut out,prompt)?;
+    } else {
+        anyhow::ensure!(n==stamps.len(),"Muse media placeholder count differs from attachments");
+        for (i,part) in prompt.split(mark).enumerate(){
+            if i>0 {unit(&mut out,&stamps[i-1],&mut grids)?;}
+            text(&mut out,part)?;
+        }
+    }
+    anyhow::ensure!(grids.next().is_none(),"unused Muse media grids");
+    out.next_position=i32::try_from(out.ids.len())?;
+    out.positions=(0..out.next_position).map(|p|[p;4]).collect();
+    Ok(out)
 }
 
 /// The negative log-likelihood of `tok` under `logits`, and in `row` the log-probabilities as llama-perplexity stores
@@ -1950,7 +2067,8 @@ fn chunk_env_updates(n: usize, present: impl Fn(&str) -> bool) -> Vec<(&'static 
 
 impl Engine {
     fn load_inference_model<'a>(&self, g: &'a Gguf, aux: Option<&'a Gguf>) -> anyhow::Result<Model<'a>> {
-        Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu)
+        let muse = g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("muse-glimmer");
+        Model::load_with_matvec(g, aux, &self.lora_specs(), (self.fast_cpu && !self.gpu) || (muse && (self.fast_cpu || self.gpu)))
     }
 
     pub fn lora_specs(&self) -> Vec<(String, f32)> {
@@ -3457,11 +3575,17 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 if dim && think_cap.is_some_and(|c| c.0) { print!("\x1b[2m"); }
                 let (h0, t0) = (r.expert_summary(), Instant::now());
                 let cap = room(&engine, ids.len(), n);
-                let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut smp, logits, cap, think_cap, &mut |t| {
+                let muse = matches!(tpl, Template::Muse { .. });
+                let mut muse_output = kitt_inference::muse::Output::default();
+                let mut muse_text = String::new();
+                let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut smp, logits, cap, if muse { None } else { think_cap }, &mut |raw| {
+                    let normalized;
+                    let t = if muse { normalized = muse_output.push(raw, &[], false)?; muse_text.push_str(&normalized); &normalized } else { raw };
                     if dim { print!("{}", t.replace("<think>", "\x1b[2m<think>").replace("</think>", "</think>\x1b[0m")); } else { print!("{t}"); }
                     std::io::stdout().flush()?;
                     Ok(false)
                 })?;
+                if muse { let tail = muse_output.push("", &[], true)?; print!("{tail}"); muse_text.push_str(&tail); }
                 println!("{}", if dim { "\x1b[0m" } else { "" });
                 if out.len() == cap && cap < n { eprintln!("(stopped: the context is full at {} tokens; raise --ctx)", engine.ctx); }
                 // One status line a reply: its decode speed and, with an expert cache, its own expert hit rate.
@@ -3471,7 +3595,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     _ => String::new(),
                 };
                 say!("decode: {:.1} tok/s, {} tok{hit}", out.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9), out.len());
-                msgs.push(Msg::new("assistant", &answer(&tok.decode(&out)?)));
+                if muse {
+                    let (reasoning, content) = split_think(false, &muse_text);
+                    let mut msg = Msg::new("assistant", &content);
+                    if !reasoning.is_empty() { msg.reasoning = Some(reasoning); }
+                    msgs.push(msg);
+                } else { msgs.push(Msg::new("assistant", &answer(&tok.decode(&out)?))); }
             }
             r.finish()?;
         }
@@ -4674,6 +4803,11 @@ fn model_has_mtp(g: &Gguf, aux: bool) -> bool {
 /// name>` first, else the only head in the folder. Several heads and none named for the model: none is taken.
 fn find_mtp_head(model: &Path, g: &Gguf) -> Option<PathBuf> {
     let arch = g.get("general.architecture").ok()?.as_str()?;
+    if arch == "muse-glimmer" {
+        let p=model.with_file_name(format!("dflash-{}",model.file_name()?.to_str()?));
+        return Gguf::head(&p).ok().filter(|h| h.get("general.architecture").ok().and_then(|v|v.as_str())==Some("dflash")
+            && h.get("dflash.selector_rank").ok().and_then(|v|v.as_u64()).is_some_and(|n|n>0)).map(|_|p);
+    }
     let key = |h: &Gguf, k: &str| h.get(&format!("{arch}.{k}")).ok().and_then(|v| v.as_u64());
     let fits = |h: &Gguf| h.is_mtp_head() && h.get("general.architecture").ok().and_then(|v| v.as_str()).is_none_or(|a| a == arch)
         && match (key(h, "embedding_length"), key(g, "embedding_length")) { (Some(a), Some(b)) => a == b, _ => true };
@@ -5515,10 +5649,13 @@ fn room(e: &Engine, used: usize, n: usize) -> usize { n.min(e.ctx.saturating_sub
 fn template(g: &Gguf, e: &Engine) -> anyhow::Result<(Template, Option<Jinja>)> {
     let own = g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str());
     let t = Template::detect(own);
+    let muse = g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("muse-glimmer");
+    let t = if muse { Template::Muse { effort: None } } else { t };
     detail!("chat template: {t:?}");
     let (name, src) = match (&e.chat_template, e.jinja) {
         (Some(f), _) => (f.display().to_string(), std::fs::read_to_string(f).with_context(|| format!("cannot read {}", f.display()))?),
         (None, true) => ("of the model".into(), own.context("the model has no chat template")?.to_string()),
+        (None, false) if muse => ("Muse Glimmer GGUF".into(), own.context("Muse Glimmer requires a chat template")?.to_string()),
         (None, false) => return Ok((t, None)),
     };
     let arch = g.meta.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
@@ -5526,6 +5663,7 @@ fn template(g: &Gguf, e: &Engine) -> anyhow::Result<(Template, Option<Jinja>)> {
     let token = |k: &str| g.meta.get(k).and_then(|v| v.as_u64())
         .and_then(|id| g.meta.get("tokenizer.ggml.tokens")?.as_arr()?.get(id as usize)?.as_str().map(str::to_string)).unwrap_or_default();
     let add_bos = g.meta.get("tokenizer.ggml.add_bos_token").and_then(|v| v.as_u64()) == Some(1);
+    let name = if muse && !name.contains("Muse Glimmer") { format!("Muse Glimmer: {name}") } else { name };
     let j = Jinja::new(&name, src, &token("tokenizer.ggml.bos_token_id"), &token("tokenizer.ggml.eos_token_id"), add_bos)?;
     detail!("chat template {name}: Jinja");
     Ok((t, Some(j)))
@@ -5545,6 +5683,7 @@ fn effort_levels(arch: &str, tpl: Template, names: Option<&[String]>) -> Vec<Str
         },
         kitt_inference::inkling2::ARCH | kitt_inference::inkling2::ARCH_RUNS => lv(&["none", "minimal", "low", "medium", "high", "xhigh"]),
         kitt_inference::kolibri::ARCH => lv(&["none", "low", "medium", "high"]),
+        "muse-glimmer" => lv(&["low", "medium", "high", "xhigh"]),
         _ => match tpl { Template::Qwen4 { .. } => lv(&["off", "low", "high", "xhigh"]), _ => lv(&["none", "high"]) },
     }
 }
@@ -6273,6 +6412,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         (st.backend, st.device, st.ctx, st.slots) = match &r {
             Runner::Gpu(g) => (g.gpu.name().into(), g.parts().map(|p| p.gpu.device()).collect::<Vec<_>>().join(" + "), engine.ctx, g.slots()),
             Runner::Own(_) => { let d = kitt_inference::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), kitt_inference::ctx_limit(st.ctx_train.unwrap_or(0) as usize), 1) }
+            Runner::Cpu(m, _) => { let d = m.muse_device(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), engine.ctx, 1) },
             _ => ("cpu".into(), String::new(), engine.ctx, 1),
         };
         st.own = matches!(r, Runner::Own(_));
@@ -6320,6 +6460,11 @@ fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
     match r {
         Runner::Gpu(g) => { gpu_model_stats(g, s); publish_slots(g, s); }
         Runner::Own(_) => s.vram = kitt_inference::deepseek::mat::dev_stats().and_then(|d| d.2),
+        Runner::Cpu(m, _) if m.cfg.is_muse() => {
+            let d = m.muse_device();
+            s.backend = d.as_ref().map_or("cpu", |d| d.0).into();
+            s.device = d.map(|d| d.1).unwrap_or_default();
+        },
         _ => {}
     }
 }
@@ -6975,7 +7120,12 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             req.default_effort(e.reasoning_effort.as_deref());
             // Qwen4 reads the effort level itself; "off" turns its thinking off.
             let (tpl, think) = tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
+            let muse = matches!(tpl, Template::Muse { .. });
+            if muse && (req.grammar.is_some() || req.thinking_budget.is_some_and(|n| n > 0)) {
+                return send(&mut w, "400 Bad Request", json!({"error":{"message":"Muse Glimmer: grammar and forced thinking budgets are not supported yet","type":"invalid_request_error"}}));
+            }
             req.think = think;
+            if muse && !req.tool_calls { req.tools.clear(); }
             if e.force_sampling { req.drop_sampling(); }
             else if let Some(r) = s.routed_for(&l.path) { req.drop_sampling_of(&r.forced); }
             let key_name = if who.name.is_empty() { "open" } else { who.name.as_str() };
@@ -7227,8 +7377,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     }
                 }
                 let mut last_stream_activity = Instant::now();
+                let mut muse_output = kitt_inference::muse::Output::default();
                 let think_cap = Some((think_open, req.thinking_budget.unwrap_or(e.thinking_budget), tpl.think_close_newlines()));
-                decode(r, tok, e.mtp() > 0, &mut smp, logits, n, think_cap, &mut |t| {
+                let result = decode(r, tok, e.mtp() > 0, &mut smp, logits, n, if muse { None } else { think_cap }, &mut |raw| {
+                    let normalized;
+                    let t = if muse { normalized = muse_output.push(raw, &req.tools, false)?; &normalized } else { raw };
                     s.stats.lock().unwrap().live_tokens += 1;
                     // A client that left stops the reply (a stream notices on the next write; held text writes nothing).
                     k += 1;
@@ -7260,7 +7413,16 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         send_ns += t_send.elapsed().as_nanos() as u64;
                     }
                     Ok(hold.stopped)
-                })
+                })?;
+                if muse && !hold.stopped {
+                    let tail = muse_output.push("", &req.tools, true)?;
+                    let t = hold.push(&tail);
+                    if req.stream && !t.is_empty() {
+                        if anth { blocks.feed(&mut w, t)?; } else if resp { rstream.feed(&mut w, t)?; }
+                        else { send_split(&mut w, &chunk, think.feed(t))?; }
+                    }
+                }
+                Ok(result)
             })();
             let draft_counts = match r { Runner::Gpu(g) => Some(g.drafts), _ => None };
             term::server_quality(hits(r), draft_counts);
@@ -9184,6 +9346,21 @@ mod effort_levels_tests {
 
     /// A video among the request's sources gets the ids `video_prompt` gives it, which follow mtmd: the text around the
     /// stamps is tokenized apart from them. Needs a tokenizer (`STRATA_QWEN4`).
+    #[test]
+    fn muse_media_prompt_uses_linear_positions_and_video_envelope() {
+        let Some(path)=std::env::var_os("KITT_MUSE_METADATA_GGUF") else {return;};
+        let g=Gguf::head(Path::new(&path)).unwrap();
+        let tok=Tokenizer::from_gguf(&g).unwrap();
+        let input=ImageInput{grids:vec![(2,2),(1,2),(1,2)],embeddings:vec![],hashes:vec![]};
+        let mark=kitt_inference::chat::IMAGE_MARK;
+        let p=build_media_prompt(&tok,&input,&[vec![],vec!["a".into(),"b".into()]],&format!("A{mark}B{mark}C")).unwrap();
+        assert_eq!(p.images.iter().map(|s|s.n_tokens()).collect::<Vec<_>>(),[4,2,2]);
+        assert!(p.positions.iter().enumerate().all(|(i,&p)|p==[i as i32;4]));
+        for m in ["<|image_end|>","<|vid_start|>","<|vid_frame_separator|>","<|vid_end|>"] {
+            assert_eq!(p.ids.iter().filter(|&&id|Some(id)==tok.token_id(m)).count(),1);
+        }
+    }
+
     #[test]
     fn media_prompt_lays_a_video_out_like_video_prompt() {
         let Ok(path) = std::env::var("STRATA_QWEN4") else { eprintln!("skip: STRATA_QWEN4 unset"); return; };

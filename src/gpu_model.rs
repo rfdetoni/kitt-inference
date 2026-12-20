@@ -243,7 +243,7 @@ fn dense_ranges(l: &Layer, mut cap: usize) -> Vec<(u64, usize)> {
     v
 }
 
-struct Layer { attn_norm: Option<GpuTensor>, post_norm: Option<GpuTensor>, hc: Option<[HcRead; 2]>, mhc: Option<(u8, MhcRouter, MhcRouter)>, ple: Option<Ple>, mixer: Mixer, ffn: Ffn }
+struct Layer { attn_norm: Option<GpuTensor>, post_norm: Option<GpuTensor>, muse_post: Option<(GpuTensor, GpuTensor)>, hc: Option<[HcRead; 2]>, mhc: Option<(u8, MhcRouter, MhcRouter)>, ple: Option<Ple>, mixer: Mixer, ffn: Ffn }
 
 /// MTP draft head: the `nextn` block (layer n_layer) with its own KV cache and CPU worker.
 /// Buffers for a copy of the DeltaNet (conv, s) states of `layers` (all or none).
@@ -609,7 +609,13 @@ pub(crate) fn dflash_check(m: &Model, dc: &crate::config::DFlashConfig, backend:
             }
         }
     }
-    if dc.selector_rank > 0 { dim("dflash.selector.hidden_proj.weight".into(), dc.selector_rank, ne)?; }
+    if dc.selector_rank > 0 {
+        dim("dflash.selector.hidden_proj.weight".into(), dc.selector_rank, ne)?;
+        for name in ["pred_codebook","succ_codebook"] {
+            dim(format!("dflash.selector.{name}.weight"), c.n_vocab, dc.selector_rank)?;
+        }
+        ensure!(dc.selector_top_k > 0 && dc.selector_top_k <= c.n_vocab, "invalid DFlash-2 selector top_k");
+    }
     Ok(())
 }
 
@@ -1135,6 +1141,10 @@ impl<'a> GpuModel<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_part_snap(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool) -> anyhow::Result<GpuModel<'a>> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
+        if m.cfg.is_muse() {
+            ensure!(gpu.name() == "cuda" && ns == 1, "Muse native GPU forward currently requires CUDA and one sequence");
+            ensure!(k == 0 || m.cfg.dflash.as_ref().is_some_and(|d| d.is_dflash2()), "Muse speculative GPU forward requires DFlash-2");
+        }
         if m.cfg.arch == "minicpm5_moe" {
             ensure!(gpu.name() == "cuda", "MiniCPM5 GPU execution currently requires CUDA");
             ensure!(k == 0 || m.cfg.dflash.is_some(), "MiniCPM5 speculation currently supports only the DFlash draft model; MTP (--mtp without --draft-model) is not implemented");
@@ -1279,7 +1289,7 @@ impl<'a> GpuModel<'a> {
                     q: lt(il, "attn_q.weight")?, k: lt(il, "attn_k.weight")?, v: lt(il, "attn_v.weight")?,
                     qn: if c.arch == "minicpm5_moe" { None } else { Some(lt(il, "attn_q_norm.weight")?) },
                     kn: if c.arch == "minicpm5_moe" { None } else { Some(lt(il, "attn_k_norm.weight")?) },
-                    gate: if c.arch == "minicpm5_moe" { Some(lt(il, "attn_gate.weight")?) } else { None },
+                    gate: if c.separate_attention_gate() { Some(lt(il, "attn_gate.weight")?) } else { None },
                     o: lt(il, "attn_output.weight")?,
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
                     kc: (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
@@ -1322,11 +1332,18 @@ impl<'a> GpuModel<'a> {
                     conv: GpuTensor::new(GgmlType::F32, kw.rows, kw.cols, conv),
                 })
             } else { None };
-            let (attn_norm, post_norm) = if hc.is_some() { (None, None) } else { (Some(lt(il, "attn_norm.weight")?), Some(lt(il, "post_attention_norm.weight")?)) };
-            Ok(Layer { attn_norm, post_norm, hc, mhc, ple, mixer, ffn })
+            let (attn_norm, post_norm) = if hc.is_some() { (None, None) } else { (Some(lt(il, "attn_norm.weight")?), Some(lt(il, if c.is_muse() { "ffn_norm.weight" } else { "post_attention_norm.weight" })?)) };
+            let muse_post = if c.is_muse() { Some((lt(il, "post_attention_norm.weight")?, lt(il, "post_ffw_norm.weight")?)) } else { None };
+            Ok(Layer { attn_norm, post_norm, muse_post, hc, mhc, ple, mixer, ffn })
         };
         let layers = range.clone().map(|il| load_layer(il, c.layers[il])).collect::<anyhow::Result<Vec<_>>>()?;
-        let (output_norm, output_hc) = if !last { (None, None) } else if c.hc_n > 0 { (None, Some(hc_read("output_hc_")?)) } else { (Some(up("output_norm.weight")?), None) };
+        let (output_norm, output_hc) = if !last { (None, None) } else if c.hc_n > 0 { (None, Some(hc_read("output_hc_")?)) } else if let Some((scale, _)) = c.muse_logits {
+            let mut v = m.w.get("output_norm.weight")?.to_f32();
+            for w in &mut v { *w *= scale; }
+            let buf = gpu.zeros::<f32>(v.len())?;
+            gpu.put(&v, &buf, 0)?;
+            (Some(GpuTensor::new(GgmlType::F32, 1, v.len(), buf)), None)
+        } else { (Some(up("output_norm.weight")?), None) };
         let ple_ring = if c.n_embd_ple > 0 {
             Some((0..ns).map(|_| Ok((gpu.zeros::<f32>(16 * hcn * c.n_embd)?, gpu.zeros::<f32>(16 * hcn * c.n_embd)?))).collect::<anyhow::Result<Vec<_>>>()?)
         } else { None };
@@ -1483,6 +1500,7 @@ impl<'a> GpuModel<'a> {
                 let layer = Layer {
                     attn_norm: None,
                     post_norm: Some(lt(il, "post_attention_norm.weight")?),
+                    muse_post: None,
                     hc: None,
                     mhc: None,
                     ple: None,
@@ -1794,7 +1812,7 @@ impl<'a> GpuModel<'a> {
                 && c.rope_layer.get(range.start + il).copied().unwrap_or(true));
         let bt = match &pf {
             // MiniCPM5 interleaves independent slots without a shared row forward for prefill or decode.
-            Some(p) if ns > STEP_ROWS && plain && gpu.kv_rows() && c.arch != "minicpm5_moe" => {
+            Some(p) if ns > STEP_ROWS && plain && gpu.kv_rows() && !c.separate_attention_gate() => {
                 // ponytail: 128 rows a forward, the size of the CUDA argmax scratch; split the argmax to go past it.
                 let cap = ns.min(pf_rows).min(128);
                 let rows = pf_rows;
@@ -2240,7 +2258,9 @@ impl<'a> GpuModel<'a> {
         self.kv_need(self.cur, self.pos + 1)?;
         ensure!(!self.windowed(self.cur), "an image token into a sliding K/V window");
         let seq = self.begin_seq();
-        self.gpu.put(&x.repeat(self.m.cfg.hc_n.max(1)), &self.x, 0)?;
+        let mut emb=x.repeat(self.m.cfg.hc_n.max(1));
+        if self.m.cfg.is_muse() { crate::ops::rms_norm_inplace(&mut emb,None,self.m.cfg.eps); }
+        self.gpu.put(&emb, &self.x, 0)?;
         if self.ple_ring.is_some() {
             self.ple_undo = (self.ple_prev, vec![id]);
             let pe = self.m.ple_embed(&mut self.ple_prev, id);
@@ -2248,7 +2268,10 @@ impl<'a> GpuModel<'a> {
         }
         self.gpu.put(&[self.pos as i32, seq as i32], &self.step_buf, 0)?;
         self.gpu.put(&pos.map(|p| [p, seq as i32]).concat(), &self.mrope_buf, 0)?;
-        self.mrope = true;
+        if self.m.cfg.is_muse() {
+            self.gpu.put(&[pos[0],seq as i32],&self.rope_buf,0)?;
+            self.mrope=false;
+        } else { self.mrope = true; }
         let r = self.pass(1);
         self.mrope = false;
         r?;
@@ -2303,7 +2326,7 @@ impl<'a> GpuModel<'a> {
     pub fn is_moe(&self) -> bool { self.m.cfg.is_moe() }
 
     /// MiniCPM5's attention path currently steps each slot separately instead of batching rows.
-    pub fn serial_decode_only(&self) -> bool { self.m.cfg.arch == "minicpm5_moe" }
+    pub fn serial_decode_only(&self) -> bool { self.m.cfg.separate_attention_gate() }
 
 
 
@@ -3873,10 +3896,18 @@ impl<'a> GpuModel<'a> {
             g.rms_norm(df.x.addr(), ne, df.hidden_norm.ptr, df.th.addr(), ne, ne, nt, df.cfg.eps)?;
         }
         if out_gemm {
-            g.gemm_dense(out_w, nt, p("h"), ne, self.logits.addr(), c.n_vocab, 0)
+            g.gemm_dense(out_w, nt, p("h"), ne, self.logits.addr(), c.n_vocab, 0)?;
         } else {
-            g.gemvq(out_w, p(if dense.is_some() { "hr" } else { "h" }), ne, p("hq"), self.logits.addr(), c.n_vocab, nt)
+            g.gemvq(out_w, p(if dense.is_some() { "hr" } else { "h" }), ne, p("hq"), self.logits.addr(), c.n_vocab, nt)?;
         }
+        self.muse_softcap(self.logits.addr(), nt)
+    }
+
+    fn muse_softcap(&self, logits: u64, rows: usize) -> anyhow::Result<()> {
+        if let Some((_, cap)) = self.m.cfg.muse_logits && cap > 0.0 {
+            self.gpu.softcap(logits, rows * self.m.cfg.n_vocab, cap)?;
+        }
+        Ok(())
     }
 
     /// Per-stream RMSNorm of nt stacks (rows of hc * n_embd) at `x` with the hc * n_embd gamma `w` into `out`.
@@ -5245,21 +5276,26 @@ impl<'a> GpuModel<'a> {
                         if oq != 0 { g.gemvq(out, p("o"), c.ssm_d_inner, oq, p("mix"), ne, nt)?; } else { mv(out, "o", c.ssm_d_inner, "mix", ne)?; }
                     }
                 }
-                Mixer::Attn { q, k, v, gate: Some(gate), o, kc, vc, .. } if c.arch == "minicpm5_moe" => {
+                Mixer::Attn { q, k, v, qn, kn, gate: Some(gate), o, kc, vc, .. } if c.separate_attention_gate() => {
                     ensure!(self.rows.is_empty() && self.rope_offset == 0 && !self.mrope && kw == 0,
                         "MiniCPM5 decode supports single-slot rows only (no --parallel slots, M-RoPE or windowed KV)");
+                    if mixer_gemm { g.quant_xq(p("h"), ne, ne, nt, p("hq"))?; }
                     g.batch(&mut || {
                         mv2(q, k, "qg", "kraw")?;
                         mv(v, "h", ne, "v", kv)?;
                         mv(gate, "h", ne, "q", nh * hd)
                     })?;
+                    if let (Some(qn), Some(kn)) = (qn, kn) {
+                        g.rms_norm(p("qg"), hd, qn.ptr, p("qg"), hd, hd, nt * nh, eps)?;
+                        g.rms_norm(p("kraw"), hd, kn.ptr, p("kraw"), hd, hd, nt * nkv, eps)?;
+                    }
                     if use_rope {
                         g.rope_neox(p("qg"), hd, nt * nh, nh, c.n_rot, rope, c.rope_base)?;
                         g.rope_neox(p("kraw"), hd, nt * nkv, nkv, c.n_rot, rope, c.rope_base)?;
                     }
                     g.kv_store(p("kraw"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
                     g.attn_decode_q(p("qg"), kc[self.cur].addr(), vc[self.cur].addr(), 0, p("att"), p("attp"), step,
-                        nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq, nt, 0, 0, 0, 0, 0)?;
+                        nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq, nt, 0, 0, 0, 0, win)?;
                     g.sigmoid_mul(p("att"), p("q"), nt * nh * hd)?;
                     mv(o, "att", nh * hd, "mix", ne)?;
                 }
@@ -5388,6 +5424,9 @@ impl<'a> GpuModel<'a> {
                     }
                 }
             }
+            if let Some((an, _)) = &l.muse_post {
+                g.rms_norm(p("mix"), ne, an.ptr, p("mix"), ne, ne, nt, 1e-8)?;
+            }
             let post_hq = match &l.ffn {
                 _ if dense.is_some() => 0,
                 Ffn::Dense { down, .. } if vg && ne % 64 == 0 && down.cols % 64 == 0 => 0,
@@ -5439,6 +5478,9 @@ impl<'a> GpuModel<'a> {
                             g.dtod(&self.bufs["ye"], 0, &self.x, 0, 4 * nt * ne)?;
                         }
                         return Ok(0);
+                    }
+                    if let Some((_, fnorm)) = &l.muse_post {
+                        g.rms_norm(p("ye"), ne, fnorm.ptr, p("ye"), ne, ne, nt, 1e-8)?;
                     }
                     return Ok(p("ye"));
                 }

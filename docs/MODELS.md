@@ -9,6 +9,7 @@ Which GGUF files the upstream project runs, with which command, and what is limi
 
 | Model family | `general.architecture` | GPU | Decoding | Notes |
 |---|---|---|---|---|
+| [Muse Glimmer 1.5](#muse-glimmer-15) | `muse-glimmer` | CPU / CUDA native, experimental matrix offload | sampling / DFlash-2 | text, image, video; experimental |
 | Qwen3 | `qwen3`, `qwen3moe` | CUDA or Vulkan with `--gpu`, CPU without it | sampling | |
 | Qwen3-Next | `qwen3next` | same | sampling | |
 | Qwen3.5 / Qwen3.6, [Ternary Bonsai 2](#ternary-bonsai-2-2b-and-9b-ptq1_0) | `qwen35`, `qwen35moe` | same | sampling | |
@@ -46,6 +47,63 @@ VRAM variables of these models:
 `STRATA_DS_GPU_FRACTION` defaults to 0.9 for Gemma 4, GLM and Inkling 2, and to 0.95 for DeepSeek and GigaChat 4. On
 a card with less than 8 GB free it is 0.6 for Inkling 2 and 0.8 for DeepSeek and GigaChat 4. A pair such as
 `0.6,0.9` sets both values.
+
+## Muse Glimmer 1.5
+
+Use the official [Meta Q4_K GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF), file
+`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`. The runtime automatically selects the embedded Muse Spark Open
+chat template and tokenizer.
+
+```sh
+kitt-inference serve --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --fast-cpu --ctx 8192 --addr 127.0.0.1:8080
+# Experimental GPU weight offload (e.g. an RTX 2060):
+kitt-inference serve --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --gpu --backend cuda --vram-margin 512 --ctx 8192 --addr 127.0.0.1:8080
+```
+
+The model is dense. Native Rust target inference implements Q/K norms, local RoPE / global
+NoPE attention, a separate attention gate, pre/post RMS norms, SwiGLU and scaled/softcapped
+logits. CPU/hybrid KV supports independent F16, Q8 and Q4 caches (one scale per head for
+quantized storage); local rows are circular. The reference library's default State remains F32.
+For example, `--k q8 --v q4` reduces host KV use. A full CUDA path is attempted when the
+weights fit; otherwise the runtime can keep matrices in VRAM and run the remaining
+forward on CPU. Vulkan/HIP use the hybrid path for Muse.
+
+### DFlash-2 (experimental)
+With the exact official companion next to the target, or with an explicit path:
+
+```sh
+kitt-inference serve --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --gpu --backend cuda \
+  --draft-model dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --mtp 15 --ctx 8192
+```
+
+The draft requires a single CUDA device with room for target weights, draft, KV and scratch.
+An explicitly requested draft fails if it cannot run; an automatically discovered one may
+be disabled when falling back to hybrid mode. The existing DFlash-2 verifier checks draft
+tokens against the target. Drafts are suspended for image/video requests.
+
+### Images and videos (experimental)
+Use the matching 1.5 projector `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` with `--mmproj`.
+The perception encoder implements paired temporal patch embeddings, learned resized
+positions, window and full attention, 2D RoPE and channel-major pixel shuffle, with video
+spatial pooling and model-specific media markers. Video input uses ffmpeg/ffprobe. GPU
+vision reuses the existing vision kernels, with CPU fallback.
+
+The chat endpoint recognizes reasoning effort `low`, `medium`, `high`, `xhigh`
+(off/none maps to low). Muse ATEM calls are normalized to JSON and tool IDs stay in Jinja
+history. Grammar, forced reasoning budgets, RPC and parallel slots are not enabled.
+
+Validation: synthetic target with independent CPU scalar logits, CPU prefill/decode
+parity, KV rollover and compression, and official metadata/tokenizer/template. Projector
+and DFlash-2 integration are experimental: full real-weight generation, real GPU
+numerical parity and acceptance-rate/throughput measurements still require hardware.
+
+Optional metadata-only tests:
+```sh
+KITT_MUSE_METADATA_GGUF=/path/to/target.gguf \
+KITT_MUSE_DRAFT_HEADER=/path/to/draft.gguf \
+KITT_MUSE_PROJECTOR_HEADER=/path/to/mmproj.gguf \
+cargo test --locked --test muse_glimmer
+```
 
 ## GGUF types
 

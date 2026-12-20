@@ -39,6 +39,7 @@ pub struct Model<'a> {
     pub draft_model: Option<Box<Model<'a>>>,
     ple: Option<Ple>,
     fast_matvec: bool,
+    muse_offload: std::sync::Mutex<Option<crate::muse::Offload>>,
     /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
     lora_rt: HashMap<usize, Vec<RtLora>>,
 }
@@ -83,16 +84,98 @@ const PLE_HIST: usize = (PLE_KERNEL - 1) * PLE_NGRAM;
 /// QSA: cells per pooled indexer key.
 const QSA_POOL: usize = 4;
 
+/// CPU K/V storage. Quantized rows are encoded per head, with a separate
+/// scale so global contexts do not require a full dequantized cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuKvType { F32, F16, Q8, Q4 }
+impl CpuKvType {
+    pub fn parse(s: &str) -> anyhow::Result<Self> {
+        match s { "f32" => Ok(Self::F32), "f16" => Ok(Self::F16), "q8" => Ok(Self::Q8),
+            "q4" => Ok(Self::Q4), _ => anyhow::bail!("CPU Muse KV type {s} is not supported (f16, q8, q4)") }
+    }
+    pub fn row_bytes(self, hd: usize) -> usize {
+        match self { Self::F32 => 4 * hd, Self::F16 => 2 * hd, Self::Q8 => hd + 4, Self::Q4 => hd.div_ceil(2) + 4 }
+    }
+}
+pub enum CpuKv {
+    Float(Vec<f32>),
+    Half(Vec<half::f16>),
+    Quant { bytes: Vec<u8>, scales: Vec<f32>, hd: usize, bits: u8 },
+}
+impl CpuKv {
+    fn new(ty: CpuKvType, hd: usize) -> Self {
+        match ty { CpuKvType::F32 => Self::Float(vec![]), CpuKvType::F16 => Self::Half(vec![]),
+            CpuKvType::Q8 | CpuKvType::Q4 => Self::Quant { bytes: vec![], scales: vec![], hd,
+                bits: if ty == CpuKvType::Q8 { 8 } else { 4 } } }
+    }
+    pub fn len(&self) -> usize {
+        match self { Self::Float(v) => v.len(), Self::Half(v) => v.len(),
+            Self::Quant { scales, hd, .. } => scales.len() * hd }
+    }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn storage_bytes(&self) -> usize {
+        match self { Self::Float(v) => 4 * v.len(), Self::Half(v) => 2 * v.len(),
+            Self::Quant { bytes, scales, .. } => bytes.len() + 4 * scales.len() }
+    }
+    fn write(&mut self, at: usize, row: &[f32]) {
+        debug_assert!(at <= self.len());
+        match self {
+            Self::Float(v) => { if at == v.len() { v.extend_from_slice(row); } else { v[at..at+row.len()].copy_from_slice(row); } }
+            Self::Half(v) => {
+                if at == v.len() { v.resize(at + row.len(), half::f16::ZERO); }
+                for (y,x) in v[at..at+row.len()].iter_mut().zip(row) { *y = half::f16::from_f32(*x); }
+            }
+            Self::Quant { bytes, scales, hd, bits } => {
+                let (hd, bits) = (*hd, *bits);
+                let rb = if bits == 8 { hd } else { hd.div_ceil(2) };
+                let start = at / hd;
+                let count = row.len() / hd;
+                if start == scales.len() { scales.resize(start + count, 0.0); bytes.resize((start + count) * rb, 0); }
+                let max = if bits == 8 { 127.0 } else { 7.0 };
+                for (i, x) in row.chunks_exact(hd).enumerate() {
+                    let scale = x.iter().fold(0.0f32, |m, v| m.max(v.abs())) / max;
+                    scales[start+i] = scale;
+                    let dst = &mut bytes[(start+i)*rb..(start+i+1)*rb];
+                    dst.fill(0);
+                    for (j, &v) in x.iter().enumerate() {
+                        let q = if scale > 0.0 { (v/scale).round().clamp(-max,max) as i8 } else { 0 };
+                        if bits == 8 { dst[j] = q as u8; }
+                        else { dst[j/2] |= ((q as u8) & 15) << (4 * (j%2)); }
+                    }
+                }
+            }
+        }
+    }
+    fn for_head(&self, at: usize, hd: usize, mut f: impl FnMut(usize, f32)) {
+        match self {
+            Self::Float(v) => for (i,&x) in v[at..at+hd].iter().enumerate() { f(i,x); },
+            Self::Half(v) => for (i,x) in v[at..at+hd].iter().enumerate() { f(i,x.to_f32()); },
+            Self::Quant { bytes, scales, hd: d, bits } => {
+                debug_assert_eq!(hd,*d);
+                let r = at/hd;
+                let scale = scales[r];
+                let rb = if *bits == 8 { hd } else { hd.div_ceil(2) };
+                for i in 0..hd {
+                    let q = if *bits == 8 { bytes[r*rb+i] as i8 }
+                        else { (((bytes[r*rb+i/2] >> (4*(i%2))) & 15) as i8) << 4 >> 4 };
+                    f(i, scale * q as f32);
+                }
+            }
+        }
+    }
+}
+
 pub enum LayerState {
     /// conv: last (ssm_conv - 1) inputs per channel, oldest first; s: dt_rank x head_v x head_k.
     Recurrent { conv: Vec<f32>, s: Vec<f32> },
     /// k, v: pos x n_head_kv x head_dim; ik: pos x idx_head_dim raw QSA indexer keys (empty without an indexer).
-    Attn { k: Vec<f32>, v: Vec<f32>, ik: Vec<f32> },
+    Attn { k: CpuKv, v: CpuKv, ik: Vec<f32> },
 }
 
 pub struct State {
     pub layers: Vec<LayerState>,
     pub pos: usize,
+    pub kv_types: (CpuKvType, CpuKvType),
     /// M-RoPE positions for the next token: `[t, y, x, z]`. Text tokens use `pos` in all four slots.
     pub rope_pos: [i32; 4],
     /// qwen4exp PLE: the last PLE_HIST normalized rows (hc * n_embd each, oldest first), and the two previous
@@ -102,7 +185,8 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(c: &ModelConfig) -> State {
+    pub fn new(c: &ModelConfig) -> State { Self::with_kv(c, CpuKvType::F32, CpuKvType::F32) }
+    pub fn with_kv(c: &ModelConfig, kt: CpuKvType, vt: CpuKvType) -> State {
         let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
         let layers = c.layers.iter()
             .map(|k| match k {
@@ -110,11 +194,11 @@ impl State {
                     conv: vec![0.0; (c.ssm_conv - 1) * channels],
                     s: vec![0.0; c.ssm_dt_rank * c.ssm_dv() * c.ssm_d_state],
                 },
-                LayerKind::Attn => LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() },
+                LayerKind::Attn => LayerState::Attn { k: CpuKv::new(kt, c.head_dim), v: CpuKv::new(vt, c.head_dim), ik: Vec::new() },
             })
             .collect();
         let ple = if c.n_embd_ple > 0 { PLE_HIST * c.hc_n * c.n_embd } else { 0 };
-        State { layers, pos: 0, rope_pos: [0; 4], ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
+        State { layers, pos: 0, kv_types: (kt, vt), rope_pos: [0; 4], ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
     }
 }
 
@@ -122,10 +206,36 @@ impl State {
 pub struct Mtp { pub kv: LayerState, pub pos: usize }
 
 impl Default for Mtp {
-    fn default() -> Mtp { Mtp { kv: LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() }, pos: 0 } }
+    fn default() -> Mtp { Mtp { kv: LayerState::Attn { k: CpuKv::Float(vec![]), v: CpuKv::Float(vec![]), ik: Vec::new() }, pos: 0 } }
 }
 
 impl<'a> Model<'a> {
+    pub fn enable_muse_offload(&self, devices: Vec<Box<dyn crate::backend::Backend>>, margins: &[usize]) -> anyhow::Result<usize> {
+        anyhow::ensure!(self.cfg.is_muse(), "not a Muse Glimmer model");
+        let offload = crate::muse::Offload::load(self, devices, margins)?;
+        let bytes = offload.bytes;
+        *self.muse_offload.lock().map_err(|_| anyhow::anyhow!("Muse GPU lock poisoned"))? = Some(offload);
+        Ok(bytes)
+    }
+
+    pub fn muse_device(&self) -> Option<(&'static str, String)> {
+        self.muse_offload.lock().ok()?.as_ref().map(|o| o.names())
+    }
+
+    fn muse_matmul(&self, t: &Tensor, xs: &[&[f32]]) -> Option<Vec<Vec<f32>>> {
+        if !self.cfg.is_muse() { return None; }
+        let mut device = self.muse_offload.lock().ok()?;
+        let result = device.as_ref()?.matmul(t, xs);
+        match result {
+            Ok(r) => r,
+            Err(e) => {
+                crate::say!("Muse GPU matrix failed ({e:#}); disabling GPU offload, continuing on CPU");
+                *device = None;
+                None
+            }
+        }
+    }
+
     fn integer_kernel(&self, t: &Tensor) -> Option<fn(&[u8], &[Q8K]) -> f32> {
         let block = cpu_moe::affine_block_elems(t.ty).unwrap_or(256);
         if self.fast_matvec && t.cols % block == 0 { cpu_moe::int_dot(t.ty) } else { None }
@@ -137,6 +247,9 @@ impl<'a> Model<'a> {
 
     fn mv_cached(&self, t: &Tensor, x: &[f32], activation: &OnceCell<Vec<Q8K>>) -> Vec<f32> {
         assert_eq!(t.cols, x.len());
+        if let Some(mut ys) = self.muse_matmul(t, &[x]) {
+            if let Some(mut y) = ys.pop() { self.lora_add(t, x, &mut y); return y; }
+        }
         let mut y = vec![0.0; t.rows];
         if let Some(dot) = self.integer_kernel(t) {
             cpu_moe::matvec_q8k(t, activation.get_or_init(|| cpu_moe::quantize_q8k(x)), &mut y, dot);
@@ -151,6 +264,10 @@ impl<'a> Model<'a> {
 
     /// `mv` of each row of `xs`, with its bits; matrices on the same input share `xq`, its quantization.
     fn mm(&self, t: &Tensor, xs: &[Vec<f32>], xq: &OnceCell<Vec<Vec<Q8K>>>) -> Vec<Vec<f32>> {
+        if xs.len() > 1 && let Some(mut ys) = self.muse_matmul(t, &xs.iter().map(Vec::as_slice).collect::<Vec<_>>()) {
+            for (x,y) in xs.iter().zip(&mut ys) { self.lora_add(t, x, y); }
+            return ys;
+        }
         if !self.fast_matvec || xs.len() <= 1 {
             return xs.iter().map(|x| self.mv(t, x)).collect();
         }
@@ -204,10 +321,12 @@ impl<'a> Model<'a> {
             xs.iter().map(|x| { let mut h = vec![0f32; c.n_embd]; ops::rms_norm(x, &w, c.eps, &mut h); h }).collect::<Vec<_>>()
         };
         let hs = norm("attn_norm.weight", xs);
-        let mix = self.mixer_batch(il, &hs, ls, pos, rope);
+        let mut mix = self.mixer_batch(il, &hs, ls, pos, rope);
+        if c.is_muse() { for m in &mut mix { self.muse_post_norm(il, "post_attention_norm.weight", m); } }
         for (x, m) in xs.iter_mut().zip(&mix) { for (a, b) in x.iter_mut().zip(m) { *a += b; } }
-        let hs = norm("post_attention_norm.weight", xs);
-        let ffn = self.ffn_layer_batch(il, &hs);
+        let hs = norm(if c.is_muse() { "ffn_norm.weight" } else { "post_attention_norm.weight" }, xs);
+        let mut ffn = self.ffn_layer_batch(il, &hs);
+        if c.is_muse() { for f in &mut ffn { self.muse_post_norm(il, "post_ffw_norm.weight", f); } }
         for (x, f) in xs.iter_mut().zip(&ffn) { for (a, b) in x.iter_mut().zip(f) { *a += b; } }
     }
 
@@ -235,7 +354,7 @@ impl<'a> Model<'a> {
                     let cells = cells.unwrap_or_else(|| self.cells(il, pos + t));
                     self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, &cells, pos + t, rope[t])
                 }).collect();
-                if self.cfg.arch == "minicpm5_moe" {
+                if self.cfg.separate_attention_gate() {
                     for (y, gate) in out.iter_mut().zip(self.mm(&self.t(il, "attn_gate.weight"), &hr, &qr)) {
                         for (v, g) in y.iter_mut().zip(gate) { *v *= ops::sigmoid(g); }
                     }
@@ -359,6 +478,7 @@ impl<'a> Model<'a> {
 
     pub fn load_with_matvec(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)], fast_matvec: bool) -> anyhow::Result<Model<'a>> {
         let mut cfg = ModelConfig::from_gguf(g)?;
+
         // A DFlash draft given on the command line replaces the target's own MTP head; without this the draft was
         // ignored without a word for a target GGUF that carries one.
         let is_dflash_gguf = aux.is_some_and(|ag| {
@@ -377,6 +497,13 @@ impl<'a> Model<'a> {
                 && ag.tensors.contains_key("token_embd.weight")
                 && ModelConfig::from_gguf(ag).is_ok()
         });
+        if cfg.is_muse() && let Some(d) = aux {
+            anyhow::ensure!(is_dflash_gguf, "Muse Glimmer requires its matching DFlash-2 draft");
+            let a=g.get("tokenizer.ggml.tokens")?.as_arr().context("missing target vocabulary")?;
+            let b=d.get("tokenizer.ggml.tokens")?.as_arr().context("missing draft vocabulary")?;
+            anyhow::ensure!(a.len()==b.len() && a.iter().zip(b).all(|(a,b)|a.as_str()==b.as_str()), "Muse draft tokenizer differs from target");
+            anyhow::ensure!(d.get("dflash.embedding_length")?.as_u64()==Some(cfg.n_embd as u64), "Muse draft width differs from target");
+        }
         let mut w = Weights::new_with_aux(g, if is_standalone_draft { None } else { aux })?;
         // Tensor::scale is scalar. Ignoring a separate scale for each expert corrupts both CPU and GPU output.
         for file in std::iter::once(g).chain(w.aux_g) {
@@ -531,6 +658,7 @@ impl<'a> Model<'a> {
                 crate::say!("note: loaded standalone MTP draft head from companion GGUF (layer {})", cfg.n_layer);
             }
         }
+        anyhow::ensure!(!cfg.is_muse() || aux.is_none() || cfg.dflash.as_ref().is_some_and(|d| d.is_dflash2()), "Muse Glimmer requires its matching DFlash-2 draft");
         if !w.validate(cfg.n_layer)? && cfg.n_nextn > 0 {
             crate::say!("note: the MTP (nextn) layer has a quant type this engine does not support; loading without MTP");
             cfg.n_nextn = 0;
@@ -570,7 +698,7 @@ impl<'a> Model<'a> {
             w.get("output_norm.weight")?;
             None
         };
-        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, lora_rt: HashMap::new() };
+        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, muse_offload: Default::default(), lora_rt: HashMap::new() };
         m.apply_lora(loras)?;
         Ok(m)
     }
@@ -679,6 +807,7 @@ impl<'a> Model<'a> {
         let idx = (token as usize).min(self.cfg.n_vocab.saturating_sub(1));
         self.w.get("token_embd.weight").unwrap().row(idx, out);
         if let Some(r) = self.cfg.hadamard.as_ref().filter(|r| r.dense) { r.unrotate(out); }
+        if self.cfg.is_muse() { ops::rms_norm_inplace(out, None, self.cfg.eps); }
     }
 
     /// Run one token; returns logits over the vocabulary.
@@ -1024,14 +1153,20 @@ impl<'a> Model<'a> {
         let c = &self.cfg;
         let mut h = vec![0f32; c.n_embd];
         ops::rms_norm(x, &self.f(il, "attn_norm.weight"), c.eps, &mut h);
-        let mix = match ls {
+        let mut mix = match ls {
             LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
             LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, pos, rope_pos),
         };
+        if c.is_muse() { self.muse_post_norm(il, "post_attention_norm.weight", &mut mix); }
         for (a, b) in x.iter_mut().zip(&mix) { *a += b; }
-        ops::rms_norm(x, &self.f(il, "post_attention_norm.weight"), c.eps, &mut h);
-        let ffn = if c.is_moe_layer(il) { self.moe(il, &h) } else { self.dense_ffn(il, &h) };
+        ops::rms_norm(x, &self.f(il, if c.is_muse() { "ffn_norm.weight" } else { "post_attention_norm.weight" }), c.eps, &mut h);
+        let mut ffn = if c.is_moe_layer(il) { self.moe(il, &h) } else { self.dense_ffn(il, &h) };
+        if c.is_muse() { self.muse_post_norm(il, "post_ffw_norm.weight", &mut ffn); }
         for (a, b) in x.iter_mut().zip(&ffn) { *a += b; }
+    }
+
+    fn muse_post_norm(&self, il: usize, name: &str, x: &mut [f32]) {
+        ops::rms_norm_inplace(x, Some(&self.f(il, name)), 1e-8);
     }
 
     /// Logits of the output head on rms_norm(x) with weights `norm`.
@@ -1041,7 +1176,14 @@ impl<'a> Model<'a> {
         let head = self.w.get("output.weight").or_else(|_| self.w.get("token_embd.weight")).unwrap();
         // A dense rotated file's head is rotated, for the trunk and the MTP draft alike.
         let h = match self.cfg.hadamard.as_ref().filter(|r| r.dense) { Some(r) => r.rotated(&h), None => h };
-        self.mv(&head, &h)
+        let mut logits = self.mv(&head, &h);
+        if let Some((scale, cap)) = self.cfg.muse_logits {
+            for v in &mut logits {
+                *v *= scale;
+                if cap > 0.0 { *v = cap * (*v / cap).tanh(); }
+            }
+        }
+        logits
     }
 
     /// The rotation (`config::Hadamard`) the matrices of block `il` read: none in the MTP draft block of a dense file,
@@ -1380,7 +1522,7 @@ impl<'a> Model<'a> {
         blocks.iter().flat_map(|b| b * QSA_POOL..(b + 1) * QSA_POOL).chain(nb * QSA_POOL..pos + 1).collect()
     }
 
-    fn attention(&self, il: usize, h: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
+    fn attention(&self, il: usize, h: &[f32], kc: &mut CpuKv, vc: &mut CpuKv, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
         -> Vec<f32> {
         let cells = self.qsa(il, h, ik, pos, rope_pos).unwrap_or_else(|| self.cells(il, pos));
         let h = &*self.dense_rot(il, h);
@@ -1389,7 +1531,7 @@ impl<'a> Model<'a> {
         let kraw = self.mv_cached(&self.t(il, "attn_k.weight"), h, &q);
         let v = self.mv_cached(&self.t(il, "attn_v.weight"), h, &q);
         let mut out = self.attn_mix(il, &qg, &kraw, &v, kc, vc, &cells, pos, rope_pos);
-        if self.cfg.arch == "minicpm5_moe" {
+        if self.cfg.separate_attention_gate() {
             for (v, g) in out.iter_mut().zip(self.mv_cached(&self.t(il, "attn_gate.weight"), h, &q)) { *v *= ops::sigmoid(g); }
         }
         self.mv(&self.t(il, "attn_output.weight"), &self.dense_rot(il, &out))
@@ -1403,7 +1545,7 @@ impl<'a> Model<'a> {
 
     /// The token's part of `attention` between its projections and `attn_output`: q/k norms and RoPE, the cache
     /// append, attention over `cells` and the output gate. Returns the input of `attn_output` before `dense_rot`.
-    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
+    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut CpuKv, vc: &mut CpuKv, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
         let c = &self.cfg;
         let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
         let sinks = if c.attn_sinks { self.f(il, "attn_sinks.weight") } else { Default::default() };
@@ -1424,8 +1566,14 @@ impl<'a> Model<'a> {
             else { kh.copy_from_slice(&kraw[i * hd..(i + 1) * hd]); }
             if use_rope { self.rope(kh, pos, rope_pos); }
         }
-        kc.extend_from_slice(&k);
-        vc.extend_from_slice(v);
+        // Muse's local attention never revisits an evicted row. Its CPU state is append-only
+        // between resets, so a circular cache needs no copying and remains bounded by the window.
+        let ring = c.is_muse() && c.swa.get(il).copied().unwrap_or(false);
+        let slot = |t: usize| if ring { t % c.n_swa } else { t };
+        let width = nkv * hd;
+        let at = slot(pos) * width;
+        kc.write(at, &k);
+        vc.write(at, v);
         let scale = 1.0 / (hd as f32).sqrt();
         let mut out = vec![0f32; nh * hd];
         let mut sc = vec![0f32; cells.len()];
@@ -1433,14 +1581,16 @@ impl<'a> Model<'a> {
             let g = i / (nh / nkv);
             let qh = &q[i * hd..(i + 1) * hd];
             for (&t, s) in cells.iter().zip(sc.iter_mut()) {
-                let kt = &kc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
-                *s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+                let t = slot(t);
+                let mut dot = 0.0;
+                kc.for_head((t * nkv + g) * hd, hd, |i, x| dot += qh[i] * x);
+                *s = dot * scale;
             }
             ops::softmax_sink(&mut sc, sinks.get(i).copied());
             let oh = &mut out[i * hd..(i + 1) * hd];
             for (&t, p) in cells.iter().zip(&sc) {
-                let vt = &vc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
-                for (o, vv) in oh.iter_mut().zip(vt) { *o += p * vv; }
+                let t = slot(t);
+                vc.for_head((t * nkv + g) * hd, hd, |i, x| oh[i] += p * x);
             }
             if c.q_gate {
                 let gate = &qg[i * qs + hd..(i + 1) * qs];

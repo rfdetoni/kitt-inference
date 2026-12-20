@@ -152,6 +152,11 @@ impl Tokenizer {
         for t in ["<|im_end|>", "<|endoftext|>"] {
             if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
         }
+        if g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("muse-glimmer") {
+            if let Some(id) = g.meta.get("tokenizer.ggml.eot_token_id").and_then(|v| v.as_u64()).map(|v| v as u32) {
+                if !eos.contains(&id) { eos.push(id); }
+            }
+        }
         if pre == "inkling2" && let Some(id) = inner.token_to_id("<|content_model_end_sampling|>") && !eos.contains(&id) { eos.push(id); }
         // A GigaChat 4 reply ends with the turn separator.
         if pre == "gigachat4" && let Some(id) = inner.token_to_id("<|message_sep|>") && !eos.contains(&id) { eos.push(id); }

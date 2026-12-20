@@ -18,6 +18,9 @@ use std::sync::Mutex;
 
 #[path = "deepseek.rs"]
 mod deepseek;
+#[path = "muse.rs"]
+mod muse;
+pub use muse::grid_size as muse_grid_size;
 
 fn dbg() -> bool { std::env::var_os("STRATA_VISION_DEBUG").is_some() }
 
@@ -36,6 +39,12 @@ impl VisionProjector {
     pub fn preprocess(&self, img: &Rgb) -> anyhow::Result<PreprocessedImage> {
         let c = &self.model.cfg;
         if c.kind == ProjectorKind::DeepSeek41V { return deepseek::preprocess(c, img); }
+        if c.kind == ProjectorKind::MuseGlimmer15 {
+            let align = c.merge_align();
+            let (w,h) = muse::grid_size(img.width() as usize, img.height() as usize, align, (c.image_max_pixels / (align * align)).max(1));
+            let resized = ::image::imageops::resize(img, w as u32, h as u32, ::image::imageops::FilterType::Lanczos3);
+            return PreprocessedImage::from_u8(w,h,resized.as_raw(),c.image_mean,c.image_std);
+        }
         if c.kind == ProjectorKind::Inkling2V {
             let align = c.merge_align().max(1);
             let (mut sw, mut sh) = (img.width() as usize, img.height() as usize);
@@ -81,7 +90,9 @@ impl VisionProjector {
             // A flat sequence including the learned start, newline and end embeddings.
             return Ok((deepseek::tokens(w, h, align), 1));
         }
-        let (w, h) = if c.kind == ProjectorKind::Inkling2V {
+        let (w, h) = if c.kind == ProjectorKind::MuseGlimmer15 {
+            muse::grid_size(width,height,align,(c.image_max_pixels / (align * align)).max(1))
+        } else if c.kind == ProjectorKind::Inkling2V {
             let aw = width.max(1).div_ceil(align) * align;
             let ah = height.max(1).div_ceil(align) * align;
             if c.image_max_pixels > 0 && aw.saturating_mul(ah) > c.image_max_pixels {
@@ -126,6 +137,7 @@ impl VisionProjector {
             ProjectorKind::Gemma4Uv => encode_gemma4uv(self, img),
             ProjectorKind::Inkling2V => encode_inkling2v(self, img),
             ProjectorKind::DeepSeek41V => deepseek::encode(self, img),
+            ProjectorKind::MuseGlimmer15 => muse::encode(self,img,img,1),
             ProjectorKind::Glm4V => bail!("GLM-4V projectors are not implemented yet"),
         }
     }
@@ -133,10 +145,11 @@ impl VisionProjector {
     /// Encode two frames as one Qwen3-VL video group: `f0` goes through `v.patch_embd.weight`, `f1` through
     /// `v.patch_embd.weight.1`. Both frames must be the same size.
     pub fn encode_pair(&self, f0: &PreprocessedImage, f1: &PreprocessedImage) -> anyhow::Result<Vec<Vec<f32>>> {
-        anyhow::ensure!(self.model.cfg.kind == ProjectorKind::Qwen3Vl, "video pairs need a qwen3vl_merger projector");
+        anyhow::ensure!(matches!(self.model.cfg.kind, ProjectorKind::Qwen3Vl | ProjectorKind::MuseGlimmer15), "projector does not support temporal frame pairs");
         anyhow::ensure!(f0.width == f1.width && f0.height == f1.height,
             "video frames differ in size: {}x{} vs {}x{}", f0.width, f0.height, f1.width, f1.height);
-        encode_qwen3vl(self, f0, Some(f1))
+        if self.model.cfg.kind == ProjectorKind::MuseGlimmer15 { muse::encode(self,f0,f1,2) }
+        else { encode_qwen3vl(self, f0, Some(f1)) }
     }
 }
 

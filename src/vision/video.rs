@@ -38,10 +38,10 @@ pub struct VideoLayout {
 /// The stamps and token grid `encode_video` will produce for `src`, from the probe, without decoding a frame.
 pub fn layout(p: &VisionProjector, src: &VideoSource) -> anyhow::Result<VideoLayout> {
     let c = p.cfg();
-    anyhow::ensure!(c.kind == ProjectorKind::Qwen3Vl, "video input needs a qwen3vl_merger projector");
+    anyhow::ensure!(matches!(c.kind, ProjectorKind::Qwen3Vl | ProjectorKind::MuseGlimmer15), "projector does not support videos");
     let info = probe(src)?;
-    let p_plan = plan(&info, c.merge_align() as u32)?;
-    let align = c.merge_align().max(1);
+    let p_plan = plan_for(p,&info)?;
+    let align = c.merge_align().max(1) * if c.kind == ProjectorKind::MuseGlimmer15 { 2 } else { 1 };
     let grid = (p_plan.width as usize / align, p_plan.height as usize / align);
     anyhow::ensure!(grid.0 > 0 && grid.1 > 0, "video: {}x{} is too small for a {align}-pixel token", p_plan.width, p_plan.height);
     Ok(VideoLayout { stamps: group_stamps(&p_plan.indices, p_plan.src_fps), grid })
@@ -195,6 +195,17 @@ pub fn plan(info: &StreamInfo, factor: u32) -> anyhow::Result<VideoPlan> {
     let indices = sample_indices(n_frames, n);
     let (width, height) = smart_resize_video(info.width, info.height, factor, 4096, 25165824, n, 2);
     Ok(VideoPlan { indices, width, height, src_fps: info.fps as f64 })
+}
+
+fn plan_for(p: &VisionProjector, info: &StreamInfo) -> anyhow::Result<VideoPlan> {
+    let c=p.cfg();
+    if c.kind != ProjectorKind::MuseGlimmer15 { return plan(info,c.merge_align() as u32); }
+    let n_src=info.n_frames.filter(|&n|n>0).context("missing video frame count")?;
+    anyhow::ensure!(info.fps.is_finite() && info.fps>0.0,"invalid video fps");
+    let n=((n_src as f64*2.0/info.fps as f64) as i32).min(600).min(n_src);
+    let n=((n/2)*2).max(2).min(n_src);
+    let (w,h)=super::projector::muse_grid_size(info.width as usize,info.height as usize,c.merge_align()*2,256);
+    Ok(VideoPlan{indices:sample_indices(n_src,n),width:w as u32,height:h as u32,src_fps:info.fps as f64})
 }
 
 /// The `<%.1f seconds>` stamp of every group: the midpoint of the pair's source-frame times.
@@ -451,11 +462,35 @@ fn read_frame<R: Read>(out: &mut Option<R>, buf: &mut [u8]) -> anyhow::Result<bo
 /// Decode, sample and encode a video into one image token group per pair of frames.
 pub fn encode_video(p: &VisionProjector, src: &VideoSource) -> anyhow::Result<VideoInput> {
     let c = p.cfg();
-    anyhow::ensure!(c.kind == ProjectorKind::Qwen3Vl, "video input needs a qwen3vl_merger projector");
+    anyhow::ensure!(matches!(c.kind, ProjectorKind::Qwen3Vl | ProjectorKind::MuseGlimmer15), "projector does not support videos");
     let info = probe(src)?;
-    let p_plan = plan(&info, c.merge_align() as u32)?;
-    let mut reader = FrameReader::start(src, (info.enc_width, info.enc_height), (p_plan.width, p_plan.height))?;
+    let p_plan = plan_for(p,&info)?;
     let size = (p_plan.width, p_plan.height);
+    if c.kind == ProjectorKind::MuseGlimmer15 {
+        // Stream only one temporal pair at a time instead of retaining up to
+        // 600 full-resolution normalized frames in RAM.
+        let enc=(info.enc_width,info.enc_height);
+        let mut reader=FrameReader::start(src,enc,enc)?;
+        let mut groups=Vec::new();
+        let align=c.merge_align()*2;
+        let (nx,ny)=(size.0 as usize/align,size.1 as usize/align);
+        let read=|reader:&mut FrameReader,i:i32|->anyhow::Result<PreprocessedImage>{
+            let rgb=reader.frame(i)?.context("video ended before sampled frame")?;
+            let im=::image::RgbImage::from_raw(enc.0,enc.1,rgb.to_vec()).context("invalid video RGB frame")?;
+            let resized=::image::imageops::resize(&im,size.0,size.1,::image::imageops::FilterType::Lanczos3);
+            PreprocessedImage::from_u8(size.0 as usize,size.1 as usize,resized.as_raw(),c.image_mean,c.image_std)
+        };
+        for (pair,stamp) in p_plan.indices.chunks(2).zip(group_stamps(&p_plan.indices,p_plan.src_fps)) {
+            let a=read(&mut reader,pair[0])?;
+            let b=if pair.len()==2{Some(read(&mut reader,pair[1])?)}else{None};
+            let embeddings=p.encode_pair(&a,b.as_ref().unwrap_or(&a))?;
+            anyhow::ensure!(embeddings.len()==nx*ny,"invalid Muse video projection grid");
+            groups.push(VideoGroup{stamp,nx,ny,embeddings});
+        }
+        anyhow::ensure!(!groups.is_empty(),"video: no frames decoded");
+        return Ok(VideoInput{groups});
+    }
+    let mut reader = FrameReader::start(src, (info.enc_width, info.enc_height), size)?;
     let mut frames: Vec<PreprocessedImage> = Vec::with_capacity(p_plan.indices.len());
     for &idx in &p_plan.indices {
         let Some(rgb) = reader.frame(idx)? else { break };
@@ -464,7 +499,7 @@ pub fn encode_video(p: &VisionProjector, src: &VideoSource) -> anyhow::Result<Vi
     anyhow::ensure!(!frames.is_empty(), "video: no frames decoded from the stream");
     drop(reader);
     let indices = &p_plan.indices[..frames.len()];
-    let align = c.merge_align().max(1);
+    let align = c.merge_align().max(1) * if c.kind == ProjectorKind::MuseGlimmer15 { 2 } else { 1 };
     let (nx, ny) = (size.0 as usize / align, size.1 as usize / align);
     anyhow::ensure!(nx > 0 && ny > 0, "video: {size:?} is too small for a {align}-pixel token");
     let mut groups = Vec::with_capacity(frames.len().div_ceil(2));

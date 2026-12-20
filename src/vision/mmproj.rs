@@ -9,7 +9,7 @@ use std::path::Path;
 
 /// The projector graph named by `clip.projector_type`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProjectorKind { Qwen3Vl, Gemma4V, Gemma4Uv, Glm4V, Inkling2V, DeepSeek41V }
+pub enum ProjectorKind { Qwen3Vl, Gemma4V, Gemma4Uv, Glm4V, Inkling2V, DeepSeek41V, MuseGlimmer15 }
 
 impl ProjectorKind {
     pub fn from_name(s: &str) -> Option<Self> {
@@ -20,6 +20,7 @@ impl ProjectorKind {
             "glm4v" => Self::Glm4V,
             "inkling2v" => Self::Inkling2V,
             "deepseek41v" => Self::DeepSeek41V,
+            "muse-glimmer-1.5" => Self::MuseGlimmer15,
             _ => return None,
         })
     }
@@ -86,7 +87,7 @@ impl ClipConfig {
         let image_size = u("clip.vision.image_size")?;
         let mut patch_size = u("clip.vision.patch_size")?;
         let mut n_merge = match kind {
-            ProjectorKind::Qwen3Vl | ProjectorKind::Glm4V | ProjectorKind::Inkling2V => opt_u("clip.vision.spatial_merge_size").unwrap_or(2),
+            ProjectorKind::Qwen3Vl | ProjectorKind::Glm4V | ProjectorKind::Inkling2V | ProjectorKind::MuseGlimmer15 => opt_u("clip.vision.spatial_merge_size").unwrap_or(2),
             ProjectorKind::Gemma4V | ProjectorKind::Gemma4Uv | ProjectorKind::DeepSeek41V => opt_u("clip.vision.projector.scale_factor").unwrap_or(3),
         };
         if kind == ProjectorKind::Gemma4Uv {
@@ -100,7 +101,7 @@ impl ClipConfig {
         let image_std = arr3_f32(g, "clip.vision.image_std")?;
         let use_gelu = opt_bool("clip.use_gelu");
         let use_silu = opt_bool("clip.use_silu");
-        let ffn = if kind == ProjectorKind::Inkling2V {
+        let ffn = if matches!(kind, ProjectorKind::Inkling2V | ProjectorKind::MuseGlimmer15) {
             FfnKind::GeluErf
         } else if use_gelu {
             FfnKind::Gelu
@@ -110,7 +111,7 @@ impl ClipConfig {
             FfnKind::GeluQuick
         };
         let (norm_rms, merge, rope_theta) = match kind {
-            ProjectorKind::Qwen3Vl | ProjectorKind::Inkling2V => (false, MergeKind::SpatialReorder, 10_000.0),
+            ProjectorKind::Qwen3Vl | ProjectorKind::Inkling2V | ProjectorKind::MuseGlimmer15 => (false, MergeKind::SpatialReorder, 10_000.0),
             ProjectorKind::Gemma4V => (true, MergeKind::AvgPool, 100.0),
             ProjectorKind::Gemma4Uv => (true, MergeKind::None, 100.0),
             ProjectorKind::Glm4V => (true, MergeKind::PatchConv, 10_000.0),
@@ -120,6 +121,7 @@ impl ClipConfig {
         let (min_tok, max_tok) = match kind {
             ProjectorKind::Gemma4V | ProjectorKind::Gemma4Uv => (40, 280),
             ProjectorKind::Inkling2V => (1, 4096),
+            ProjectorKind::MuseGlimmer15 => (1, 1024),
             ProjectorKind::DeepSeek41V => (1, 1024),
             _ => (8, 4096),
         };
@@ -139,6 +141,9 @@ impl ClipConfig {
         };
         let d_head = if n_head > 0 { n_embd / n_head } else { 0 };
         anyhow::ensure!(n_head == 0 || n_embd % n_head == 0, "clip: embedding_length {n_embd} is not divisible by head_count {n_head}");
+        if kind == ProjectorKind::MuseGlimmer15 {
+            anyhow::ensure!(n_embd > 0 && n_head > 0 && n_head == n_head_kv && d_head % 4 == 0 && n_layer > 0 && n_ff > 0 && patch_size > 0 && n_merge > 0 && projection_dim > 0, "invalid Muse projector geometry");
+        }
         Ok(ClipConfig {
             kind,
             ffn,
@@ -247,6 +252,15 @@ pub fn find_sibling(model: &Path) -> Option<std::path::PathBuf> {
         Ok(c) => Some(c.cfg),
         Err(e) => { crate::say!("note: skipping {}: {e:#}", p.display()); None }
     };
+    let muse=Gguf::head(model).ok().is_some_and(|g|g.meta.get("general.architecture").and_then(Value::as_str)==Some("muse-glimmer"));
+    if muse {
+        let stem=model.file_stem()?.to_str()?;
+        let exact=dir.join(format!("mmproj-{}.gguf",stem.trim_end_matches("-Q4_K").trim_end_matches("-Q4_K_M")));
+        if exact.is_file() && clip(&exact).is_some_and(|c|c.kind==ProjectorKind::MuseGlimmer15) {return Some(exact);}
+        let mut candidates=mmproj_files(dir).into_iter().filter(|p|clip(p).is_some_and(|c|c.kind==ProjectorKind::MuseGlimmer15));
+        let first=candidates.next();
+        return if candidates.next().is_none(){first}else{None};
+    }
     if let Some(p) = mmproj_files(dir).into_iter().find(|p| clip(p).is_some()) { return Some(p); }
     let up = dir.parent().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p })?;
     let files = mmproj_files(up);

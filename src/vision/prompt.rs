@@ -111,7 +111,8 @@ pub fn feed_prompt(m: &Model, st: &mut State, p: &Prompt, embs: &[Vec<Vec<f32>>]
     let mut row = 0;
     for (i, &id) in p.ids.iter().enumerate() {
         let x = if let Some(span) = p.images.get(img) && i >= span.start && i < span.start + span.n_tokens() {
-            let x = embs[img][row].clone();
+            let mut x = embs[img][row].clone();
+            if m.cfg.is_muse() { crate::ops::rms_norm_inplace(&mut x,None,m.cfg.eps); }
             row += 1;
             if row == span.n_tokens() { img += 1; row = 0; }
             x

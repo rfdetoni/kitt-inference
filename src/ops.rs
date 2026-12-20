@@ -16,6 +16,15 @@ pub fn rms_norm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
     for ((o, v), w) in out.iter_mut().zip(x).zip(w) { *o = v * s * w; }
 }
 
+/// In-place RMS normalization, optionally followed by learned elementwise weights.
+pub fn rms_norm_inplace(x: &mut [f32], w: Option<&[f32]>, eps: f32) {
+    let scale = 1.0 / (sum_sq(x) / x.len() as f32 + eps).sqrt();
+    match w {
+        Some(w) => { debug_assert_eq!(x.len(), w.len()); for (v, w) in x.iter_mut().zip(w) { *v = *v * scale * w; } }
+        None => { for v in x { *v *= scale; } }
+    }
+}
+
 pub fn l2_norm(x: &mut [f32], eps: f32) {
     let s = 1.0 / sum_sq(x).sqrt().max(eps);
     for v in x { *v *= s; }

@@ -20,6 +20,7 @@ pub mod sampling;
 pub mod grammar;
 pub mod tokenizer;
 pub mod model;
+pub mod muse;
 pub mod backend;
 pub mod cuda;
 pub mod vulkan;

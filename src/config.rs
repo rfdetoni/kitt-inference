@@ -82,6 +82,7 @@ fn arch(name: &str) -> Option<Arch> {
         "qwen3next" => Arch { hybrid: true, q_gate: true, k_interleave: true, aliases: &[] },
         // Recursive Flint: Qwen-style attention with sliding windows, per-head QK norms and attention sinks.
         "flint" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
+        "muse-glimmer" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: &[] },
         "qwen3" | "qwen3moe" | "minicpm5_moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
         _ => return None,
     })
@@ -302,6 +303,8 @@ fn hadamard_dense_draft_block_is_plain() {
 
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
+    /// Muse Glimmer output multiplier and tanh cap, read from GGUF.
+    pub muse_logits: Option<(f32, f32)>,
     pub arch: String,
     pub n_layer: usize,
     pub n_nextn: usize,
@@ -376,7 +379,7 @@ impl ModelConfig {
         let arch = g.get("general.architecture")?.as_str().context("general.architecture")?.to_string();
         let Some(a) = self::arch(&arch) else {
             ensure!(!OWN_ARCHS.contains(&arch.as_str()), "'{arch}' models run with chat, generate, bench and serve only");
-            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe)")
+            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe, muse-glimmer)")
         };
         let opt = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let req = |k: &str| -> anyhow::Result<usize> {
@@ -385,7 +388,7 @@ impl ModelConfig {
         };
         let f = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_f32());
         let n_nextn = opt("nextn_predict_layers");
-        let n_layer = req("block_count")? - n_nextn;
+        let n_layer = req("block_count")?.checked_sub(n_nextn).context("nextn exceeds block_count")?;
         let flags = |k: &str| -> anyhow::Result<Option<Vec<bool>>> {
             let key = format!("{arch}.{k}");
             let Some(v) = g.meta.get(&key) else { return Ok(None) };
@@ -407,6 +410,7 @@ impl ModelConfig {
         let has_delta = layers.contains(&LayerKind::Delta);
         let ssm = |k: &str| if has_delta { req(k) } else { Ok(opt(k)) };
         let (n_embd, n_head) = (req("embedding_length")?, req("attention.head_count")?);
+        ensure!(n_head > 0, "attention.head_count must be positive");
         let head_dim = match opt("attention.key_length") { 0 => n_embd / n_head, v => v };
         let n_expert = opt("expert_count");
         anyhow::ensure!(n_expert <= 512, "{n_expert} experts (at most 512 supported)");
@@ -485,12 +489,59 @@ impl ModelConfig {
                 il
             }
         }).collect();
-        let swa = flags("attention.sliding_window_pattern")?.unwrap_or_else(|| vec![false; n_layer]);
-        let rope_layer = flags("attention.rope_pattern")?.unwrap_or_else(|| vec![true; n_layer]);
+        let muse = arch == "muse-glimmer";
+        let swa = flags("attention.sliding_window_pattern")?.unwrap_or_else(|| {
+            (0..n_layer).map(|i| muse && (i + 1) % 4 != 0).collect()
+        });
+        let rope_layer = if muse { swa.clone() } else {
+            flags("attention.rope_pattern")?.unwrap_or_else(|| vec![true; n_layer])
+        };
         let n_swa = opt("attention.sliding_window");
         anyhow::ensure!(!swa.contains(&true) || n_swa > 0, "sliding-window layers without attention.sliding_window");
         let emb = g.tensors.get("token_embd.weight").context("missing tensor token_embd.weight")?;
+        let muse_logits = if muse {
+            let scale = f("logit_scale").context("Muse Glimmer requires logit_scale")?;
+            let cap = f("final_logit_softcapping").unwrap_or(0.0);
+            ensure!(scale.is_finite() && scale > 0.0 && cap.is_finite() && cap >= 0.0,
+                "invalid Muse Glimmer logit scale/cap");
+            let nkv = req("attention.head_count_kv")?;
+            ensure!(n_layer > 0 && n_nextn == 0 && n_embd > 0 && head_dim > 0 && nkv > 0
+                && n_head % nkv == 0 && n_expert == 0 && !has_delta && opt("feed_forward_length") > 0
+                && (opt("rope.dimension_count") == 0 || (opt("rope.dimension_count") <= head_dim && opt("rope.dimension_count") % 2 == 0))
+                && head_dim % 2 == 0 && f("attention.layer_norm_rms_epsilon").is_some_and(|e| e.is_finite() && e > 0.0)
+                && (opt("attention.value_length") == 0 || opt("attention.value_length") == head_dim),
+                "unsupported Muse Glimmer geometry");
+            let check = |name: &str, dims: &[u64]| -> anyhow::Result<()> {
+                let t = g.tensors.get(name).with_context(|| format!("missing Muse Glimmer tensor {name}"))?;
+                ensure!(t.dims == dims, "{name}: expected {dims:?}, got {:?}", t.dims);
+                crate::quant::GgmlType::from_u32(t.ty)?;
+                Ok(())
+            };
+            let ne = n_embd as u64;
+            let hd = head_dim as u64;
+            let q = n_head as u64 * hd;
+            let kv = nkv as u64 * hd;
+            let ff = opt("feed_forward_length") as u64;
+            ensure!(emb.dims.len() == 2 && emb.dims[0] == ne && emb.dims[1] > 0, "invalid Muse Glimmer embeddings");
+            check("output.weight", &[ne, emb.dims[1]])?;
+            check("output_norm.weight", &[ne])?;
+            for il in 0..n_layer {
+                for (suffix, dims) in [
+                    ("attn_norm.weight", &[ne][..]), ("post_attention_norm.weight", &[ne]),
+                    ("ffn_norm.weight", &[ne]), ("post_ffw_norm.weight", &[ne]),
+                    ("attn_q_norm.weight", &[hd]), ("attn_k_norm.weight", &[hd]),
+                    ("attn_q.weight", &[ne, q]), ("attn_k.weight", &[ne, kv]),
+                    ("attn_v.weight", &[ne, kv]), ("attn_gate.weight", &[ne, q]),
+                    ("attn_output.weight", &[q, ne]), ("ffn_up.weight", &[ne, ff]),
+                    ("ffn_gate.weight", &[ne, ff]), ("ffn_down.weight", &[ff, ne]),
+                ] {
+                    check(&format!("blk.{il}.{suffix}"), dims)?;
+                }
+            }
+            Some((scale, cap))
+        } else { None };
         let c = ModelConfig {
+            muse_logits,
             n_layer,
             n_nextn,
             n_embd,
@@ -504,7 +555,7 @@ impl ModelConfig {
                 for (o, v) in s.iter_mut().zip(a) { *o = v.as_u64()? as usize; }
                 Some(s)
             }),
-            rope_base: f("rope.freq_base").unwrap_or(10000.0),
+            rope_base: if muse { f("rope.freq_base_swa").or_else(|| f("rope.freq_base")).unwrap_or(500000.0) } else { f("rope.freq_base").unwrap_or(10000.0) },
             eps: f("attention.layer_norm_rms_epsilon").context("missing rms epsilon")?,
             n_vocab: emb.dims[1] as usize,
             n_ff: opt("feed_forward_length"),
@@ -549,6 +600,8 @@ impl ModelConfig {
         Ok(c)
     }
 
+    pub fn is_muse(&self) -> bool { self.muse_logits.is_some() }
+    pub fn separate_attention_gate(&self) -> bool { self.is_muse() || self.arch == "minicpm5_moe" }
     pub fn is_moe(&self) -> bool { self.n_expert > 0 }
     /// Layer `il` uses the MoE FFN (dense-lead architectures start with `n_dense` dense layers).
     pub fn is_moe_layer(&self, il: usize) -> bool { self.n_expert > 0 && il >= self.n_dense }

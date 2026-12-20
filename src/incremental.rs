@@ -107,9 +107,12 @@ pub fn hash_msg(m: &Msg) -> u64 {
     m.role.hash(&mut h);
     m.content.hash(&mut h);
     m.reasoning.hash(&mut h);
+    m.tool_call_id.hash(&mut h);
+    m.tool_name.hash(&mut h);
     m.calls.len().hash(&mut h);
     for c in &m.calls {
         c.name.hash(&mut h);
+        c.id.hash(&mut h);
         c.args.dump().hash(&mut h);
     }
     m.images.hash(&mut h);

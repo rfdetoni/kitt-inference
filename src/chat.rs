@@ -141,14 +141,14 @@ pub fn image_mark(prompt: &str) -> &'static str { if prompt.contains(IMAGE_MARK)
 /// One chat message. `content` is already text (content parts joined with newlines, as llama.cpp does), with one
 /// `IMAGE_MARK` per image in `images`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Msg { pub role: String, pub content: String, pub reasoning: Option<String>, pub calls: Vec<Call>, pub images: Vec<String> }
+pub struct Msg { pub role: String, pub content: String, pub reasoning: Option<String>, pub calls: Vec<Call>, pub images: Vec<String>, pub tool_call_id: Option<String>, pub tool_name: Option<String> }
 
 /// A tool call in an assistant message; `args` is the parsed arguments object.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Call { pub name: String, pub args: Json }
+pub struct Call { pub name: String, pub args: Json, pub id: Option<String> }
 
 impl Msg {
-    pub fn new(role: &str, content: &str) -> Msg { Msg { role: role.into(), content: content.into(), reasoning: None, calls: vec![], images: vec![] } }
+    pub fn new(role: &str, content: &str) -> Msg { Msg { role: role.into(), content: content.into(), reasoning: None, calls: vec![], images: vec![], tool_call_id: None, tool_name: None } }
 
     /// Parses one OpenAI message. Roles are limited to the ones the templates know, because the role goes into the
     /// prompt verbatim. OpenAI's `developer` role means `system` and is read as one (#136).
@@ -216,11 +216,11 @@ impl Msg {
                     Json::Null => bail!("tool call without arguments"),
                     a => a.clone(),
                 };
-                Ok(Call { name, args })
+                Ok(Call { name, args, id: c.get("id").as_str().map(str::to_owned) })
             }).collect::<anyhow::Result<_>>()?,
             _ => bail!("tool_calls must be an array on an assistant message"),
         };
-        Ok(Msg { role: role.into(), content, reasoning: m.get("reasoning_content").as_str().or_else(|| m.get("reasoning").as_str()).map(Into::into), calls, images })
+        Ok(Msg { role: role.into(), content, reasoning: m.get("reasoning_content").as_str().or_else(|| m.get("reasoning").as_str()).map(Into::into), calls, images, tool_call_id: m.get("tool_call_id").as_str().map(str::to_owned), tool_name: m.get("name").as_str().map(str::to_owned) })
     }
 }
 
@@ -254,6 +254,8 @@ pub enum Template {
     Flint,
     /// MiniCPM5 uses a BOS token and `<function name="...">` calls with named `<param>` elements.
     MiniCpm5,
+    /// Muse Spark Open framing and ATEM tools; prompt rendering uses the original GGUF Jinja template.
+    Muse { effort: Option<&'static str> },
     /// Qwen4: a system turn with `Reasoning effort is set to xhigh|high|low|off.` (and the tools) before every
     /// conversation, an always-present `<think>..</think>` in each assistant turn, `<function=name>` calls as in
     /// Qwen3.6. `effort` is a request's `reasoning_effort` (see `with_effort`); without one, think on renders high.
@@ -783,12 +785,14 @@ impl Template {
             Template::Flint => 4u8.hash(&mut h),
             Template::MiniCpm5 => 5u8.hash(&mut h),
             Template::Qwen4 { effort } => { 6u8.hash(&mut h); effort.hash(&mut h); }
+            Template::Muse { effort } => { 7u8.hash(&mut h); effort.hash(&mut h); }
         }
         h.finish()
     }
     /// The family of a GGUF's `tokenizer.chat_template`. Files without one get Qwen3.6's format.
     pub fn detect(src: Option<&str>) -> Template {
         match src {
+            Some(s) if s.contains("<atem:function_calls>") && s.contains("<|start|>assistant") => Template::Muse { effort: None },
             // Qwen4 GGUFs in the wild contain equivalent templates with different
             // Jinja variable names (`reasoning` or `think_completion`). Match the
             // stable protocol markers rather than one source-template expression.
@@ -812,6 +816,7 @@ impl Template {
     pub fn render(&self, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool) -> String {
         let mut s = String::new();
         match *self {
+            Template::Muse { .. } => return String::new(), // requires the GGUF Jinja template (see prompt)
             Template::MiniCpm5 => s += &render_minicpm5(msgs, tools, think, generate),
             Template::Flint => s += &render_flint(msgs, tools, generate),
             Template::Ds => s += &render_ds(msgs, tools, think, preserve, generate),
@@ -857,6 +862,7 @@ impl Template {
         if k == 0 || k > msgs.len() { return Err("invalid_boundary"); }
         let mut s = String::new();
         match *self {
+            Template::Muse { .. } => return Err("muse_requires_full_jinja_render"),
             Template::Qwen4 { effort } => {
                 if !preserve { return Err("preserve_false_mutates_history"); }
                 let effort = effort.unwrap_or(if think { "high" } else { "off" });
@@ -905,6 +911,13 @@ impl Template {
     /// thinking is off when either the level or `enable_thinking` (or a grammar) says so. Other templates are
     /// returned as they are.
     pub fn with_effort(self, effort: Option<&str>, think: Option<bool>) -> (Template, Option<bool>) {
+        if let Template::Muse { .. } = self {
+            let level = if think == Some(false) { Some("low") } else { match effort.unwrap_or("") {
+                "none" | "off" | "minimal" | "low" => Some("low"),
+                "medium" => Some("medium"), "high" => Some("high"), "max" | "xhigh" => Some("xhigh"), _ => None,
+            }};
+            return (Template::Muse { effort: level }, Some(true));
+        }
         let Template::Qwen4 { .. } = self else { return (self, think) };
         let e = match effort.unwrap_or("") {
             "xhigh" | "max" => "xhigh",
@@ -929,7 +942,14 @@ impl Template {
 
     /// `render` through the Jinja template `j` when there is one (Qwen4's effort level goes in as `reasoning_effort`).
     pub fn prompt(&self, j: Option<&Jinja>, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool) -> anyhow::Result<String> {
-        let effort = if let Template::Qwen4 { effort } = self { *effort } else { None };
+        let effort = match self {
+            Template::Qwen4 { effort } => *effort,
+            Template::Muse { effort } => {
+                anyhow::ensure!(j.is_some(), "Muse Glimmer requires its embedded Jinja chat template");
+                Some(effort.unwrap_or(if think { "xhigh" } else { "low" }))
+            }
+            _ => None,
+        };
         match j {
             Some(j) => j.render(msgs, tools, think, preserve, effort, generate),
             None => Ok(self.render(msgs, tools, think, preserve, generate)),
@@ -961,7 +981,7 @@ impl Template {
         if let Template::MiniCpm5 = self { return minicpm5_calls(text, tools, false); }
         if let Template::Ds = self { return ds_calls(text); }
         if let Template::Flint = self { return flint_calls(text); }
-        if matches!(self, Template::Json { .. }) { return parse_json_calls(text, false); }
+        if matches!(self, Template::Json { .. } | Template::Muse { .. }) { return parse_json_calls(text, false); }
         let start = text.find(TAG)?;
         let mut rest = &text[start..];
         let mut calls = Vec::new();
@@ -979,7 +999,7 @@ impl Template {
     pub fn finished_calls(&self, text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
         if let Template::MiniCpm5 = self { return minicpm5_calls(text, tools, true); }
         if matches!(self, Template::Ds | Template::Flint) { return None; }
-        if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true); }
+        if matches!(self, Template::Json { .. } | Template::Muse { .. }) { return parse_json_calls(text, true); }
         let end = text.rfind("</tool_call>")? + "</tool_call>".len();
         self.parse_calls(&text[..end], tools)
     }
@@ -992,7 +1012,7 @@ impl Template {
         if let Template::MiniCpm5 = self { return self.finished_calls(text, tools).map_or_else(Vec::new, |(_, calls)| calls); }
         let mut out = Vec::new();
         if matches!(self, Template::Ds | Template::Flint) { return out; }
-        if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true).map_or(out, |(_, c)| c); }
+        if matches!(self, Template::Json { .. } | Template::Muse { .. }) { return parse_json_calls(text, true).map_or(out, |(_, c)| c); }
         let Some(start) = text.find(TAG) else { return out };
         let mut rest = &text[start..];
         while let Some(r) = rest.trim_start().strip_prefix(TAG) {
@@ -1009,7 +1029,7 @@ impl Template {
 
 /// A Jinja chat template (`--chat-template FILE`, `--jinja`), rendered with the context llama.cpp gives it. The prompt
 /// comes from it; tool calls and thinking still follow the family `Template` detected from the GGUF.
-pub struct Jinja { env: minijinja::Environment<'static>, name: String, bos: String, eos: String, add_bos: bool }
+pub struct Jinja { env: minijinja::Environment<'static>, name: String, bos: String, eos: String, add_bos: bool, muse: bool }
 
 impl Jinja {
     /// Compiles `src` (named `name` in errors) and renders a one-message chat with it, so that syntax and render
@@ -1034,7 +1054,8 @@ impl Jinja {
         env.add_filter("tojson", |v: Value, _: Kwargs| to_json(&v).dump());
         env.add_filter("string", |v: Value| py(&v).map_or_else(|| v.to_string(), str::to_string));
         env.add_template_owned(name.to_string(), no_generation(&src)).map_err(|e| jinja_err(name, &e))?;
-        let j = Jinja { env, name: name.into(), bos: bos.into(), eos: eos.into(), add_bos };
+        let muse = matches!(Template::detect(Some(&src)), Template::Muse { .. });
+        let j = Jinja { env, name: name.into(), bos: bos.into(), eos: eos.into(), add_bos, muse };
         j.render(&[Msg::new("user", "hi")], &[], true, false, None, true)?;
         Ok(j)
     }
@@ -1044,14 +1065,23 @@ impl Jinja {
     /// `eos_token`, `enable_thinking`, `preserve_thinking` and `reasoning_effort` when given.
     pub fn render(&self, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, effort: Option<&str>, generate: bool) -> anyhow::Result<String> {
         let s = |x: &str| Json::Str(x.into());
+        let muse = self.muse;
         let msg = |m: &Msg| {
             let mut o = vec![("role".into(), s(&m.role)), ("content".into(), s(&m.content))];
             if let Some(r) = m.reasoning.as_deref().filter(|r| !r.is_empty()) { o.push(("reasoning_content".into(), s(r))); }
+            if muse {
+                if let Some(id) = &m.tool_call_id { o.push(("tool_call_id".into(), s(id))); }
+                if let Some(name) = &m.tool_name { o.push(("name".into(), s(name))); }
+            }
             if !m.calls.is_empty() {
-                o.push(("tool_calls".into(), Json::Arr(m.calls.iter().map(|c| Json::Obj(vec![
-                    ("type".into(), s("function")),
-                    ("function".into(), Json::Obj(vec![("name".into(), s(&c.name)), ("arguments".into(), c.args.clone())])),
-                ])).collect())));
+                o.push(("tool_calls".into(), Json::Arr(m.calls.iter().map(|c| {
+                    let mut call = vec![
+                        ("type".into(), s("function")),
+                        ("function".into(), Json::Obj(vec![("name".into(), s(&c.name)), ("arguments".into(), c.args.clone())])),
+                    ];
+                    if muse && let Some(id) = &c.id { call.push(("id".into(), s(id))); }
+                    Json::Obj(call)
+                }).collect())));
             }
             Json::Obj(o)
         };
@@ -1736,7 +1766,7 @@ mod minicpm5_tests {
     #[test]
     fn minicpm5_cdata_terminator_round_trips() {
         let tool: Json = serde_json::from_str(r#"{"function":{"name":"run","parameters":{"properties":{"code":{"type":"string"}}}}}"#).unwrap();
-        let call = Call { name: "run".into(), args: Json::Obj(vec![("code".into(), Json::Str("a ]]> b <think>x</think>".into()))]) };
+        let call = Call { id: None, name: "run".into(), args: Json::Obj(vec![("code".into(), Json::Str("a ]]> b <think>x</think>".into()))]) };
         let xml = minicpm5_call(&call);
         assert!(xml.contains("]]]]><![CDATA[>"));
         let mut msg = Msg::new("assistant", "");
@@ -1850,7 +1880,7 @@ mod qwen4_tests {
         let tool: Json = serde_json::from_str(r#"{"type":"function","function":{"name":"get_weather","description":"Get the weather for a city.","parameters":{"type":"object","properties":{"city":{"type":"string","description":"City name"},"days":{"type":"integer","description":"Days ahead"}},"required":["city"]}}}"#).unwrap();
         let tool = tool_def(&tool).unwrap();
         let mut a = Msg::new("assistant", "");
-        a.calls.push(Call { name: "get_weather".into(), args: serde_json::from_str(r#"{"city":"Paris","days":3}"#).unwrap() });
+        a.calls.push(Call { id: None, name: "get_weather".into(), args: serde_json::from_str(r#"{"city":"Paris","days":3}"#).unwrap() });
         let m = [Msg::new("user", "Weather in Paris?"), a, Msg::new("tool", "Sunny, 21C")];
         assert_eq!(Template::Qwen4 { effort: None }.render(&m, &[tool], true, false, true), "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"description\": \"Days ahead\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nSunny, 21C\n<|im_end|>\n<|im_start|>assistant\n<think>");
     }
