@@ -12,6 +12,7 @@ Which GGUF files the upstream project runs, with which command, and what is limi
 | [Muse Glimmer 1.5](#muse-glimmer-15) | `muse-glimmer` | CPU / CUDA native, experimental matrix offload | sampling / DFlash-2 | text, image, video; experimental |
 | Qwen3 | `qwen3`, `qwen3moe` | CUDA or Vulkan with `--gpu`, CPU without it | sampling | |
 | Qwen3-Next | `qwen3next` | same | sampling | |
+| [Loyal-6GB](#loyal-6gb) | `qwen35` | CPU / CUDA, Vulkan, HIP (experimental), hybrid matrix offload | sampling | text, XML tools; no built-in MTP |
 | Qwen3.5 / Qwen3.6, [Ternary Bonsai 2](#ternary-bonsai-2-2b-and-9b-ptq1_0) | `qwen35`, `qwen35moe` | same | sampling | |
 | Qwen3.8-Flash-Next, [Qwen4-35B-A3B](#qwen4-35b-a3b-ud-q5_k_m-395-gb) | `qwen4exp` | same | sampling | pass the first shard |
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | `minicpm5_moe` | CUDA with `--gpu`, CPU without it | sampling | text; `--mtp 0` |
@@ -185,6 +186,53 @@ A request's `reasoning_effort` sets the thinking level of the chat template:
 
 Quality: same top token as llama.cpp (1579b02) at 618 (CPU), 615 (CUDA) and 618 (Vulkan) of 640 steps. llama.cpp
 agrees with itself at 613 of 640. Speed is in [BENCHMARKS.md](BENCHMARKS.md).
+
+## Loyal-6GB
+
+Official [LoyalAI/loyal-6gb](https://huggingface.co/LoyalAI/loyal-6gb), a 26.9B dense Qwen3.8 model
+with 48 recurrent and 16 full-attention blocks. The 6.16 GB GGUF has TQ1_0 folded trunk
+weights, Q2_K embeddings and a Q3_K vocabulary head. Its `explicit-post` Hadamard input
+transform applies the signs **after** the normalized transform; the embedding and head
+are plain. KITT reads the manifest and does not require a patched llama.cpp or
+an expanded BF16 copy. The stale nextn metadata is ignored when the draft is absent.
+
+```sh
+# CPU, start with a conservative context length
+kitt-inference serve --model loyal-6gb.gguf --fast-cpu --ctx 4096 --k q8 --v q4 --mtp 0 \
+  --temp 1.0 --top-k 20 --top-p 0.95 --min-p 0 --presence-penalty 1.5
+# GPU / automatic hybrid matrix residency if the full device forward cannot fit
+kitt-inference serve --model loyal-6gb.gguf --gpu --backend cuda --vram-margin 512 \
+  --ctx 4096 --k q8 --v q4 --mtp 0 --presence-penalty 1.5
+```
+
+The embedded Jinja template is selected automatically; it uses Qwen XML tool calls and
+supports the normal reasoning and OpenAI-compatible chat paths. The recommended presence
+penalty can be lowered for coding or exact repeated identifiers. Start at 4K context on
+6 GB VRAM: the 262144-token maximum does not imply that its KV/recurrent state fits.
+Full device forward and automatic hybrid fallback use the existing ternary kernels;
+the hybrid path keeps recurrence, attention and independently compressed KV on CPU.
+It supports one sequence, without RPC or speculative decoding.
+
+Validation: the CPU reference test compares true TQ1_0 matrices with independently unfolded
+F32 weights, including grouped recurrent heads, unrotated embeddings/head, decode and prefill.
+The official header/tokenizer/template can be tested without generating from the model:
+
+```sh
+KITT_LOYAL_HEADER=/path/to/loyal-6gb.gguf cargo test --locked --test loyal
+cargo test --locked --test kernels hadamard_matches_matrix_product -- --nocapture
+```
+
+Full real-weight generation, CUDA/Vulkan/HIP execution and throughput must be measured on
+the target hardware. No speedup is guaranteed. Use the same prompt, context, model and
+sampling parameters when comparing to the reference runtime.
+
+```sh
+# Reproducible CPU and CUDA benchmark (warm runs, JSON output)
+kitt-inference bench --model loyal-6gb.gguf --fast-cpu --ctx 4096 --k q8 --v q4 \
+  --mtp 0 --pp 128,512 --tg 64 --reps 3 --json-out loyal-cpu.json
+kitt-inference bench --model loyal-6gb.gguf --gpu --backend cuda --vram-margin 512 \
+  --ctx 4096 --k q8 --v q4 --mtp 0 --pp 128,512 --tg 64 --reps 3 --json-out loyal-cuda.json
+```
 
 ## Ternary Bonsai 2 (2B and 9B, PTQ1_0)
 

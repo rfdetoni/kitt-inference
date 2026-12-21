@@ -39,7 +39,7 @@ pub struct Model<'a> {
     pub draft_model: Option<Box<Model<'a>>>,
     ple: Option<Ple>,
     fast_matvec: bool,
-    muse_offload: std::sync::Mutex<Option<crate::muse::Offload>>,
+    matrix_offload: std::sync::Mutex<Option<crate::matrix_offload::Offload>>,
     /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
     lora_rt: HashMap<usize, Vec<RtLora>>,
 }
@@ -91,7 +91,7 @@ pub enum CpuKvType { F32, F16, Q8, Q4 }
 impl CpuKvType {
     pub fn parse(s: &str) -> anyhow::Result<Self> {
         match s { "f32" => Ok(Self::F32), "f16" => Ok(Self::F16), "q8" => Ok(Self::Q8),
-            "q4" => Ok(Self::Q4), _ => anyhow::bail!("CPU Muse KV type {s} is not supported (f16, q8, q4)") }
+            "q4" => Ok(Self::Q4), _ => anyhow::bail!("CPU KV type {s} is not supported (f16, q8, q4)") }
     }
     pub fn row_bytes(self, hd: usize) -> usize {
         match self { Self::F32 => 4 * hd, Self::F16 => 2 * hd, Self::Q8 => hd + 4, Self::Q4 => hd.div_ceil(2) + 4 }
@@ -210,26 +210,26 @@ impl Default for Mtp {
 }
 
 impl<'a> Model<'a> {
-    pub fn enable_muse_offload(&self, devices: Vec<Box<dyn crate::backend::Backend>>, margins: &[usize]) -> anyhow::Result<usize> {
-        anyhow::ensure!(self.cfg.is_muse(), "not a Muse Glimmer model");
-        let offload = crate::muse::Offload::load(self, devices, margins)?;
+    pub fn enable_matrix_offload(&self, devices: Vec<Box<dyn crate::backend::Backend>>, margins: &[usize]) -> anyhow::Result<usize> {
+        anyhow::ensure!(self.cfg.supports_matrix_offload(), "model does not support hybrid matrix offload");
+        let offload = crate::matrix_offload::Offload::load(self, devices, margins)?;
         let bytes = offload.bytes;
-        *self.muse_offload.lock().map_err(|_| anyhow::anyhow!("Muse GPU lock poisoned"))? = Some(offload);
+        *self.matrix_offload.lock().map_err(|_| anyhow::anyhow!("GPU matrix offload lock poisoned"))? = Some(offload);
         Ok(bytes)
     }
 
-    pub fn muse_device(&self) -> Option<(&'static str, String)> {
-        self.muse_offload.lock().ok()?.as_ref().map(|o| o.names())
+    pub fn matrix_device(&self) -> Option<(&'static str, String)> {
+        self.matrix_offload.lock().ok()?.as_ref().map(|o| o.names())
     }
 
-    fn muse_matmul(&self, t: &Tensor, xs: &[&[f32]]) -> Option<Vec<Vec<f32>>> {
-        if !self.cfg.is_muse() { return None; }
-        let mut device = self.muse_offload.lock().ok()?;
+    fn offload_matmul(&self, t: &Tensor, xs: &[&[f32]]) -> Option<Vec<Vec<f32>>> {
+        if !self.cfg.supports_matrix_offload() { return None; }
+        let mut device = self.matrix_offload.lock().ok()?;
         let result = device.as_ref()?.matmul(t, xs);
         match result {
             Ok(r) => r,
             Err(e) => {
-                crate::say!("Muse GPU matrix failed ({e:#}); disabling GPU offload, continuing on CPU");
+                crate::say!("GPU matrix offload failed ({e:#}); disabling GPU offload, continuing on CPU");
                 *device = None;
                 None
             }
@@ -247,7 +247,7 @@ impl<'a> Model<'a> {
 
     fn mv_cached(&self, t: &Tensor, x: &[f32], activation: &OnceCell<Vec<Q8K>>) -> Vec<f32> {
         assert_eq!(t.cols, x.len());
-        if let Some(mut ys) = self.muse_matmul(t, &[x]) {
+        if let Some(mut ys) = self.offload_matmul(t, &[x]) {
             if let Some(mut y) = ys.pop() { self.lora_add(t, x, &mut y); return y; }
         }
         let mut y = vec![0.0; t.rows];
@@ -264,7 +264,7 @@ impl<'a> Model<'a> {
 
     /// `mv` of each row of `xs`, with its bits; matrices on the same input share `xq`, its quantization.
     fn mm(&self, t: &Tensor, xs: &[Vec<f32>], xq: &OnceCell<Vec<Vec<Q8K>>>) -> Vec<Vec<f32>> {
-        if xs.len() > 1 && let Some(mut ys) = self.muse_matmul(t, &xs.iter().map(Vec::as_slice).collect::<Vec<_>>()) {
+        if xs.len() > 1 && let Some(mut ys) = self.offload_matmul(t, &xs.iter().map(Vec::as_slice).collect::<Vec<_>>()) {
             for (x,y) in xs.iter().zip(&mut ys) { self.lora_add(t, x, y); }
             return ys;
         }
@@ -698,7 +698,7 @@ impl<'a> Model<'a> {
             w.get("output_norm.weight")?;
             None
         };
-        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, muse_offload: Default::default(), lora_rt: HashMap::new() };
+        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, matrix_offload: Default::default(), lora_rt: HashMap::new() };
         m.apply_lora(loras)?;
         Ok(m)
     }
@@ -806,7 +806,7 @@ impl<'a> Model<'a> {
         debug_assert_eq!(out.len(), self.cfg.n_embd);
         let idx = (token as usize).min(self.cfg.n_vocab.saturating_sub(1));
         self.w.get("token_embd.weight").unwrap().row(idx, out);
-        if let Some(r) = self.cfg.hadamard.as_ref().filter(|r| r.dense) { r.unrotate(out); }
+        if let Some(r) = self.cfg.hadamard.as_ref().filter(|r| r.rotate_embedding) { r.unrotate(out); }
         if self.cfg.is_muse() { ops::rms_norm_inplace(out, None, self.cfg.eps); }
     }
 
@@ -1175,7 +1175,7 @@ impl<'a> Model<'a> {
         ops::rms_norm(x, norm, self.cfg.eps, &mut h);
         let head = self.w.get("output.weight").or_else(|_| self.w.get("token_embd.weight")).unwrap();
         // A dense rotated file's head is rotated, for the trunk and the MTP draft alike.
-        let h = match self.cfg.hadamard.as_ref().filter(|r| r.dense) { Some(r) => r.rotated(&h), None => h };
+        let h = match self.cfg.hadamard.as_ref().filter(|r| r.rotate_output) { Some(r) => r.rotated(&h), None => h };
         let mut logits = self.mv(&head, &h);
         if let Some((scale, cap)) = self.cfg.muse_logits {
             for v in &mut logits {

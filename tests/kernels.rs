@@ -1039,38 +1039,40 @@ fn moe_combine_seq_matches_cpu() {
 }
 
 /// `hadamard` against the matrix product: out = H (s x) / sqrt(block) per block, H[j][k] = +1 or -1 by the parity of
-/// the bits of j & k. Two rows, for a Gyro block (128) and a Bonsai block (4096); out of place from x, in place from
+/// the bits of j & k. Both sign orders: Gyro (128), Loyal (1024), Bonsai (4096); out of place from x, in place from
 /// silu(x) * u, and out of place from x through a permutation of each row.
 #[test]
 fn hadamard_matches_matrix_product() {
     for (bk, gpu) in common::backends() {
         let gpu = &*gpu;
-        for (n, block) in [(640, 128), (8192, 4096)] {
+        for (n, block) in [(640, 128), (5120, 1024), (8192, 4096)] {
+            for signs_after in [false, true] {
             let rows = 2;
             let (x, u) = (xs(rows * n).iter().map(|v| v * 4.0).collect::<Vec<f32>>(), xs(rows * n + 1)[1..].to_vec());
             let s: Vec<f32> = (0..n).map(|i| if i * 7 % 5 < 2 { -1.0 } else { 1.0 }).collect();
             let perm: Vec<u32> = (0..n as u32).map(|c| (c * 3 + 1) % n as u32).collect();
             let want = |v: &[f32]| -> Vec<f32> { (0..rows * n).map(|i| {
                 let (b, j) = (i - i % block, i % block);
-                (0..block).map(|k| if (j & k).count_ones() % 2 == 1 { -1.0 } else { 1.0 } * s[(b + k) % n] * v[b + k]).sum::<f32>() / (block as f32).sqrt()
+                (0..block).map(|k| if (j & k).count_ones() % 2 == 1 { -1.0 } else { 1.0 } * s[if signs_after { i % n } else { (b + k) % n }] * v[b + k]).sum::<f32>() / (block as f32).sqrt()
             }).collect() };
             let (dx, du, ds, dout) = (up(gpu, &x), up(gpu, &u), up(gpu, &s), gpu.zeros::<f32>(rows * n).unwrap());
             let dp = gpu.zeros::<u32>(n).unwrap();
             gpu.put(&perm, &dp, 0).unwrap();
-            gpu.hadamard(dx.addr(), 0, ds.addr(), dp.addr(), dout.addr(), n, block, rows).unwrap();
+            gpu.hadamard(dx.addr(), 0, ds.addr(), dp.addr(), dout.addr(), n, block, rows, signs_after).unwrap();
             let xp: Vec<f32> = (0..rows * n).map(|i| x[i - i % n + perm[i % n] as usize]).collect();
             let e = rel_l2(&down::<f32>(gpu, &dout), &want(&xp));
             eprintln!("hadamard {bk} block {block} permuted: rel err {e:.2e}");
             assert!(e < 1e-5, "{bk}: {e}");
-            gpu.hadamard(dx.addr(), 0, ds.addr(), 0, dout.addr(), n, block, rows).unwrap();
+            gpu.hadamard(dx.addr(), 0, ds.addr(), 0, dout.addr(), n, block, rows, signs_after).unwrap();
             let e = rel_l2(&down::<f32>(gpu, &dout), &want(&x));
             eprintln!("hadamard {bk} block {block}: rel err {e:.2e}");
             assert!(e < 1e-5, "{bk}: {e}");
-            gpu.hadamard(dx.addr(), du.addr(), ds.addr(), 0, dx.addr(), n, block, rows).unwrap();
+            gpu.hadamard(dx.addr(), du.addr(), ds.addr(), 0, dx.addr(), n, block, rows, signs_after).unwrap();
             let act: Vec<f32> = x.iter().zip(&u).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect();
             let e = rel_l2(&down::<f32>(gpu, &dx), &want(&act));
             eprintln!("hadamard in place with swiglu {bk} block {block}: rel err {e:.2e}");
             assert!(e < 1e-5, "{bk}: {e}");
+            }
         }
     }
 }

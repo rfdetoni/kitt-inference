@@ -3869,14 +3869,14 @@ impl<'a> GpuModel<'a> {
         if self.output.is_none() { return if res != 0 { g.add(x, res, nt * ne) } else { Ok(()) }; }
         let out_w = self.output.as_ref().unwrap();
         // A dense rotated file's head reads the rotated h ("hr", quantized into "hq").
-        let dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);
+        let dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.rotate_output);
         let out_gemm = vg && self.output_hc.is_none() && out_w.cols % 64 == 0 && dense.is_none();
         match (&self.output_norm, &self.output_hc) {
             (Some(on), _) => {
                 let hq = if out_gemm || dense.is_some() { 0 } else { p("hq") };
                 g.rms_norm_q(x, ne, on.ptr, p("h"), ne, ne, nt, eps, hq, res)?;
                 if let Some((s, r)) = dense {
-                    g.hadamard(p("h"), 0, s[0].addr(), 0, p("hr"), ne, r.block, nt)?;
+                    g.hadamard(p("h"), 0, s[0].addr(), 0, p("hr"), ne, r.block, nt, r.signs_after)?;
                     g.quant_xq(p("hr"), ne, ne, nt, p("hq"))?;
                 }
             }
@@ -5141,12 +5141,12 @@ impl<'a> GpuModel<'a> {
         let hx = if dense.is_some() { "hr" } else { "h" };
         let rot_h = || -> anyhow::Result<()> {
             let Some((s, r)) = dense else { return Ok(()) };
-            g.hadamard(p("h"), 0, s[0].addr(), 0, p("hr"), ne, r.block, nt)?;
+            g.hadamard(p("h"), 0, s[0].addr(), 0, p("hr"), ne, r.block, nt, r.signs_after)?;
             g.quant_xq(p("hr"), ne, ne, nt, p("hq"))
         };
         let rot = |src: &'static str, n: usize, perm: u64| -> anyhow::Result<&'static str> {
             let Some((s, r)) = dense else { return Ok(src) };
-            g.hadamard(p(src), 0, s[if n == ne { 0 } else { 2 }].addr(), perm, p("hr"), n, r.block, nt)?;
+            g.hadamard(p(src), 0, s[if n == ne { 0 } else { 2 }].addr(), perm, p("hr"), n, r.block, nt, r.signs_after)?;
             Ok("hr")
         };
         // Inputs from "h" are quantized once ("hq", after each norm) instead of once per GEMV block.
@@ -5463,7 +5463,7 @@ impl<'a> GpuModel<'a> {
                     } else {
                         g.batch(&mut || mv2(gate, up, "ge", "ue"))?;
                         if let Some((s, r)) = dense {
-                            g.hadamard(p("ge"), p("ue"), s[1].addr(), 0, p("ge"), down.cols, r.block, nt)?;
+                            g.hadamard(p("ge"), p("ue"), s[1].addr(), 0, p("ge"), down.cols, r.block, nt, r.signs_after)?;
                             self.mv(down, p("ge"), down.cols, p("ye"), ne, nt)?;
                         } else {
                             let q = sw(down.ty, "ge", "ue", down.cols, nt, "ffq")?;
@@ -5512,7 +5512,7 @@ impl<'a> GpuModel<'a> {
                     let rot = self.hada.as_ref().zip(c.hadamard.as_ref());
                     let hx = if rot.is_some() { p("hr") } else { p("h") };
                     let swd = || match rot {
-                        Some((s, r)) => g.hadamard(p("ge"), p("ue"), s[1].addr(), 0, p("ge"), c.n_ff_exp, r.block, kt).map(|_| 0),
+                        Some((s, r)) => g.hadamard(p("ge"), p("ue"), s[1].addr(), 0, p("ge"), c.n_ff_exp, r.block, kt, r.signs_after).map(|_| 0),
                         None => sw(md.ty, "ge", "ue", c.n_ff_exp, kt, "ffq"),
                     };
                     // The host share needs the CPU part (a mailbox) and a backend that is not resuming.
@@ -5553,7 +5553,7 @@ impl<'a> GpuModel<'a> {
                         if !sh_gemm && let Some(s) = shared { mv2(&s.gate, &s.up, "shg", "shu")?; }
                     }
                     // ponytail: a launch of its own; it fits the router's batch if it shows in the decode profile.
-                    if let Some((s, r)) = rot { g.hadamard(p("h"), 0, s[0].addr(), 0, hx, ne, r.block, nt)?; }
+                    if let Some((s, r)) = rot { g.hadamard(p("h"), 0, s[0].addr(), 0, hx, ne, r.block, nt, r.signs_after)?; }
                     if fast { route()?; }
                     // A backend whose batch runs in order (HIP) does the routed and the shared SwiGLU in one launch.
                     let sw2 = !sh_gemm && rot.is_none() && !g.batch_overlaps() && !md.ty.float_x() && c.n_ff_exp % 32 == 0 && c.n_ff_shexp % 32 == 0

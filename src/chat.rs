@@ -256,6 +256,8 @@ pub enum Template {
     MiniCpm5,
     /// Muse Spark Open framing and ATEM tools; prompt rendering uses the original GGUF Jinja template.
     Muse { effort: Option<&'static str> },
+    /// Loyal's Qwen XML protocol with xhigh/medium/low effort and an independent thinking switch.
+    Loyal { effort: Option<&'static str> },
     /// Qwen4: a system turn with `Reasoning effort is set to xhigh|high|low|off.` (and the tools) before every
     /// conversation, an always-present `<think>..</think>` in each assistant turn, `<function=name>` calls as in
     /// Qwen3.6. `effort` is a request's `reasoning_effort` (see `with_effort`); without one, think on renders high.
@@ -786,6 +788,7 @@ impl Template {
             Template::MiniCpm5 => 5u8.hash(&mut h),
             Template::Qwen4 { effort } => { 6u8.hash(&mut h); effort.hash(&mut h); }
             Template::Muse { effort } => { 7u8.hash(&mut h); effort.hash(&mut h); }
+            Template::Loyal { effort } => { 8u8.hash(&mut h); effort.hash(&mut h); }
         }
         h.finish()
     }
@@ -793,6 +796,7 @@ impl Template {
     pub fn detect(src: Option<&str>) -> Template {
         match src {
             Some(s) if s.contains("<atem:function_calls>") && s.contains("<|start|>assistant") => Template::Muse { effort: None },
+            Some(s) if s.contains("resolved_reasoning_effort") && s.contains("('xhigh', 'medium', 'low')") && s.contains("<function=") => Template::Loyal { effort: None },
             // Qwen4 GGUFs in the wild contain equivalent templates with different
             // Jinja variable names (`reasoning` or `think_completion`). Match the
             // stable protocol markers rather than one source-template expression.
@@ -816,7 +820,7 @@ impl Template {
     pub fn render(&self, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool) -> String {
         let mut s = String::new();
         match *self {
-            Template::Muse { .. } => return String::new(), // requires the GGUF Jinja template (see prompt)
+            Template::Muse { .. } | Template::Loyal { .. } => return String::new(), // requires the GGUF Jinja template (see prompt)
             Template::MiniCpm5 => s += &render_minicpm5(msgs, tools, think, generate),
             Template::Flint => s += &render_flint(msgs, tools, generate),
             Template::Ds => s += &render_ds(msgs, tools, think, preserve, generate),
@@ -863,6 +867,7 @@ impl Template {
         let mut s = String::new();
         match *self {
             Template::Muse { .. } => return Err("muse_requires_full_jinja_render"),
+            Template::Loyal { .. } => return Err("loyal_requires_full_jinja_render"),
             Template::Qwen4 { effort } => {
                 if !preserve { return Err("preserve_false_mutates_history"); }
                 let effort = effort.unwrap_or(if think { "high" } else { "off" });
@@ -918,6 +923,16 @@ impl Template {
             }};
             return (Template::Muse { effort: level }, Some(true));
         }
+        if let Template::Loyal { .. } = self {
+            let (level, enabled) = match effort.unwrap_or("") {
+                "none" | "off" | "0" => (None, Some(false)),
+                "minimal" | "low" => (Some("low"), Some(true)),
+                "medium" => (Some("medium"), Some(true)),
+                "high" | "max" | "xhigh" => (Some("xhigh"), Some(true)),
+                _ => (None, think),
+            };
+            return (Template::Loyal { effort: level }, if think == Some(false) { think } else { enabled });
+        }
         let Template::Qwen4 { .. } = self else { return (self, think) };
         let e = match effort.unwrap_or("") {
             "xhigh" | "max" => "xhigh",
@@ -944,6 +959,10 @@ impl Template {
     pub fn prompt(&self, j: Option<&Jinja>, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool) -> anyhow::Result<String> {
         let effort = match self {
             Template::Qwen4 { effort } => *effort,
+            Template::Loyal { effort } => {
+                anyhow::ensure!(j.is_some(), "Loyal requires its embedded Jinja chat template");
+                *effort
+            }
             Template::Muse { effort } => {
                 anyhow::ensure!(j.is_some(), "Muse Glimmer requires its embedded Jinja chat template");
                 Some(effort.unwrap_or(if think { "xhigh" } else { "low" }))

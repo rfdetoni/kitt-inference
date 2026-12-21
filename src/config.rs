@@ -90,13 +90,15 @@ fn arch(name: &str) -> Option<Arch> {
 
 /// `prism.hadamard.*`: matrices stored as `W diag(s) H^T` over blocks of `block` input columns (H the normalized
 /// Sylvester-Walsh-Hadamard matrix, s a vector of +1 and -1), so their input x has to become `H (s x)` first.
+/// Loyal's explicit-post instead stores W H diag(s), so its input becomes diag(s) H x.
+/// Dense trunks can independently have a plain or rotated token embedding and head.
 /// agentionai's Gyro files rotate only the routed experts: the layer input before gate and up, the SwiGLU output
 /// before down; the router and the shared expert see the unrotated values. PrismML's Ternary Bonsai files (`dense`)
-/// rotate every matrix but `ssm_alpha` / `ssm_beta` and the output head (tied or not), and store the token embedding
+/// rotate trunk matrices except `ssm_alpha` / `ssm_beta`, may rotate the output head, and store the token embedding
 /// rotated (a looked-up row z becomes `s (H z)`); with `gdn_v_grouped` the input of `ssm_out` is first reordered from
 /// the tiled value-head order [hd, nk, rep] to the grouped one [hd, rep, nk].
 #[derive(Clone)]
-pub struct Hadamard { pub block: usize, signs: Vec<Vec<f32>>, pub dense: bool, gdn_v_grouped: bool }
+pub struct Hadamard { pub block: usize, signs: Vec<Vec<f32>>, pub dense: bool, pub signs_after: bool, pub rotate_embedding: bool, pub rotate_output: bool, gdn_v_grouped: bool }
 
 impl std::fmt::Debug for Hadamard {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -118,28 +120,36 @@ impl Hadamard {
             && text("transform") == "normalized-sylvester-walsh-hadamard" && text("axis") == "input-last-dimension"
             && block > 1 && block.is_power_of_two(),
             "unsupported prism.hadamard metadata (version {version:?}, tied_output {tied}, transform {:?}, axis {:?}, block_size {block})", text("transform"), text("axis"));
-        let mut named: Vec<&str> = arr("weight_names").iter().filter_map(|v| v.as_str()).collect();
+        let mut named: Vec<&str> = arr("weight_names").iter().map(|v| v.as_str().context("invalid Hadamard weight name")).collect::<anyhow::Result<_>>()?;
+        anyhow::ensure!(!named.is_empty(), "empty Hadamard weight manifest");
         named.sort_unstable();
-        let inverse: Vec<&str> = arr("inverse_weight_names").iter().filter_map(|v| v.as_str()).collect();
+        let inverse: Vec<&str> = arr("inverse_weight_names").iter().map(|v| v.as_str().context("invalid inverse tensor name")).collect::<anyhow::Result<_>>()?;
         let routed = |n: &str| ["gate", "up", "down"].iter().any(|r| n.ends_with(&format!(".ffn_{r}_exps.weight")));
         // Every matrix that llama.cpp's loader lets a file rotate (it only rotates inputs of the plain matmul path).
         const KINDS: [&str; 10] = ["attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_output", "ffn_gate", "ffn_up", "ffn_down", "ssm_out"];
         let foldable = |n: &str| n == "output.weight" || n.starts_with("blk.") && KINDS.iter().any(|k| n.ends_with(&format!(".{k}.weight")));
         let mut want: Vec<&str> = g.tensors.keys().map(|n| n.as_str()).filter(|n| routed(n)).collect();
-        let dense = !inverse.is_empty();
+        // Dense files can keep the embedding and output in their original basis (Loyal).
+        let dense = !inverse.is_empty() || named.iter().any(|n| foldable(n));
+        let rotate_embedding = inverse == ["token_embd.weight"];
+        let rotate_output = tied || named.contains(&"output.weight");
+        let signs_after = text("sign_mode") == "explicit-post";
         if dense {
-            // ponytail: all of a dense file rotated or none (true for the Bonsai files); a per-tensor table if a file
-            // ever mixes, and the MoE shared expert / router rules if a rotated dense file has experts. The one
-            // exception is the MTP draft block (the last nextn_predict_layers blocks): Ternary Bonsai 2.5's -mtp files
-            // store it plain (Q4_0 beside the ternary trunk), and the forward runs it without the rotation.
-            anyhow::ensure!(inverse == ["token_embd.weight"] && want.is_empty(), "unsupported prism.hadamard.inverse_weight_names {inverse:?} (only token_embd.weight of a dense model)");
+            // All eligible trunk projections must be rotated; embeddings/head may be plain independently.
+            // The MTP block (when stored) remains plain. Arbitrary mixed projections are rejected rather
+            // than accidentally applying the wrong basis in a shared activation fast path.
+            anyhow::ensure!((inverse.is_empty() || rotate_embedding) && want.is_empty(), "unsupported prism.hadamard.inverse_weight_names {inverse:?} (only token_embd.weight of a dense model)");
             let arch = g.meta.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
             let meta_n = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             let nextn = meta_n("nextn_predict_layers");
             let first_draft = if nextn > 0 { meta_n("block_count").saturating_sub(nextn) } else { usize::MAX };
             let draft = |n: &str| n.strip_prefix("blk.").and_then(|r| r.split('.').next()?.parse::<usize>().ok()).is_some_and(|b| b >= first_draft);
             anyhow::ensure!(!named.iter().any(|n| draft(n)), "prism.hadamard.weight_names lists matrices of the MTP draft block: only a plain draft block is supported");
-            want = g.tensors.keys().map(|n| n.as_str()).filter(|n| foldable(n) && !draft(n)).collect();
+            want = g.tensors.keys().map(|n| n.as_str()).filter(|n| foldable(n) && !draft(n) && (*n != "output.weight" || rotate_output)).collect();
+            // A tied head uses the same stored basis as its embedding.
+            anyhow::ensure!(!tied || rotate_embedding, "prism.hadamard.tied_output needs a rotated token embedding");
+            anyhow::ensure!(g.tensors.contains_key("output.weight") || rotate_embedding == tied,
+                "a shared head must use the same rotation as token_embd.weight");
         } else {
             anyhow::ensure!(!tied, "prism.hadamard.tied_output needs a rotated token_embd.weight");
         }
@@ -147,19 +157,25 @@ impl Hadamard {
         anyhow::ensure!(named == want, "prism.hadamard.weight_names lists {} tensors, the file has {} {}: only files with all of them rotated are supported",
             named.len(), want.len(), if dense { "rotatable matrices" } else { "routed expert tensors" });
         anyhow::ensure!(!tied || !g.tensors.contains_key("output.weight"), "prism.hadamard.tied_output with an output.weight");
-        let mut widths: Vec<usize> = want.iter().chain(&inverse).map(|n| g.tensors[*n].dims[0] as usize).collect();
+        let mut widths: Vec<usize> = want.iter().chain(&inverse).map(|n| {
+            g.tensors.get(*n).and_then(|t| t.dims.first()).copied().map(|d| d as usize)
+                .with_context(|| format!("missing or invalid rotated tensor {n}"))
+        }).collect::<anyhow::Result<_>>()?;
         widths.sort_unstable();
         widths.dedup();
         anyhow::ensure!(widths.iter().all(|w| w % block == 0), "prism.hadamard.block_size {block} does not divide the input widths {widths:?}");
         let signs = match text("sign_mode") {
             "identity" => widths.iter().map(|&w| vec![1f32; w]).collect(),
-            "explicit" => {
-                let sw: Vec<usize> = arr("sign_widths").iter().filter_map(|v| v.as_u64()).map(|v| v as usize).collect();
+            "explicit" | "explicit-post" => {
+                let sw: Vec<usize> = arr("sign_widths").iter().map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()).context("invalid Hadamard sign width")).collect::<anyhow::Result<_>>()?;
+                let total = sw.iter().try_fold(0usize, |sum, &n| sum.checked_add(n)).context("Hadamard sign widths overflow")?;
+                let mut unique = sw.clone(); unique.sort_unstable(); unique.dedup();
+                anyhow::ensure!(unique.len() == sw.len() && !sw.contains(&0), "duplicate or zero Hadamard sign width");
                 let sv: Vec<f32> = arr("sign_values").iter().map(|v| match *v {
                     Value::I8(v) => v as f32, Value::I16(v) => v as f32, Value::I32(v) => v as f32, Value::I64(v) => v as f32,
                     _ => v.as_f32().unwrap_or(0.0),
                 }).collect();
-                anyhow::ensure!(sw.iter().sum::<usize>() == sv.len() && sv.iter().all(|v| v.abs() == 1.0), "prism.hadamard sign_widths / sign_values are inconsistent");
+                anyhow::ensure!(total == sv.len() && sv.iter().all(|v| v.abs() == 1.0), "prism.hadamard sign_widths / sign_values are inconsistent");
                 let mut at = 0;
                 let all: Vec<Vec<f32>> = sw.iter().map(|&w| { at += w; sv[at - w..at].to_vec() }).collect();
                 anyhow::ensure!(widths.iter().all(|w| all.iter().any(|s| s.len() == *w)), "prism.hadamard has no sign vector for one of the widths {widths:?}");
@@ -167,7 +183,7 @@ impl Hadamard {
             }
             mode => bail!("unsupported prism.hadamard.sign_mode {mode:?}"),
         };
-        Ok(Some(Hadamard { block, signs, dense, gdn_v_grouped: flag("gdn_v_grouped") }))
+        Ok(Some(Hadamard { block, signs, dense, signs_after, rotate_embedding, rotate_output, gdn_v_grouped: flag("gdn_v_grouped") }))
     }
 
     /// The input of `ssm_out` (value heads in the tiled order of `nk` key heads, `nv` value heads of `hd` values)
@@ -183,8 +199,9 @@ impl Hadamard {
     /// Where entry j of the regrouped `ssm_out` input comes from (`None`: no reorder). The tiled order has entry
     /// h + hd (k + nk r), the grouped one h + hd (r + rep k).
     pub fn ssm_out_perm(&self, n: usize, nk: usize, nv: usize) -> Option<Vec<u32>> {
+        if !self.gdn_v_grouped || nk == 0 || nv == 0 { return None; }
         let rep = nv / nk;
-        if !self.gdn_v_grouped || rep <= 1 { return None; }
+        if rep <= 1 { return None; }
         let hd = n / nv;
         Some((0..n).map(|j| { let (h, r, k) = (j % hd, j / hd % rep, j / hd / rep); (h + hd * (k + nk * r)) as u32 }).collect())
     }
@@ -194,11 +211,12 @@ impl Hadamard {
         self.signs.iter().find(|s| s.len() == n).unwrap_or_else(|| panic!("no prism.hadamard signs for width {n}"))
     }
 
-    /// `x` becomes `H (s x)`, block by block.
+    /// Apply H(s x) for explicit signs, or s(H x) for explicit-post, block by block.
     pub fn rotate(&self, x: &mut [f32]) {
         let signs = self.signs(x.len());
-        for (v, s) in x.iter_mut().zip(signs) { *v *= s; }
+        if !self.signs_after { for (v, s) in x.iter_mut().zip(signs) { *v *= s; } }
         Self::fwht(x, self.block);
+        if self.signs_after { for (v, s) in x.iter_mut().zip(signs) { *v *= s; } }
     }
 
     /// `x` becomes `H x` per `block` values: the fast Walsh-Hadamard transform in natural (Sylvester) order, where
@@ -219,32 +237,35 @@ impl Hadamard {
 
     pub fn rotated(&self, x: &[f32]) -> Vec<f32> { let mut y = x.to_vec(); self.rotate(&mut y); y }
 
-    /// The inverse of `rotate`: H is its own inverse, so `x` becomes `s (H x)`.
+    /// Invert the input rotation, with the sign multiplication in the opposite order.
     pub fn unrotate(&self, x: &mut [f32]) {
         let signs = self.signs(x.len());
+        if self.signs_after { for (v, s) in x.iter_mut().zip(signs) { *v *= s; } }
         Self::fwht(x, self.block);
-        for (v, s) in x.iter_mut().zip(signs) { *v *= s; }
+        if !self.signs_after { for (v, s) in x.iter_mut().zip(signs) { *v *= s; } }
     }
 }
 
 #[test]
 fn hadamard_rotation_is_the_matrix_product() {
-    let h = Hadamard { block: 8, signs: vec![(0..16).map(|i| if i % 3 == 0 { -1.0 } else { 1.0 }).collect()], dense: true, gdn_v_grouped: true };
-    let x: Vec<f32> = (0..16).map(|i| (i * i) as f32 - 20.0).collect();
-    let y = h.rotated(&x);
-    for r in 0..16 {
-        let want: f32 = (0..8).map(|c| { let i: usize = r / 8 * 8 + c; (if (r % 8 & c as usize).count_ones() % 2 == 1 { -1.0 } else { 1.0 }) * h.signs(16)[i] * x[i] }).sum::<f32>() / 8f32.sqrt();
-        assert!((y[r] - want).abs() < 1e-4, "{r}: {} vs {want}", y[r]);
+    for signs_after in [false, true] {
+        let h = Hadamard { block: 8, signs: vec![(0..16).map(|i| if i % 3 == 0 { -1.0 } else { 1.0 }).collect()], dense: true, signs_after, rotate_embedding: true, rotate_output: true, gdn_v_grouped: true };
+        let x: Vec<f32> = (0..16).map(|i| (i * i) as f32 - 20.0).collect();
+        let y = h.rotated(&x);
+        for r in 0..16 {
+            let want: f32 = (0..8).map(|c| { let i: usize = r / 8 * 8 + c; (if (r % 8 & c as usize).count_ones() % 2 == 1 { -1.0 } else { 1.0 }) * h.signs(16)[if signs_after { r } else { i }] * x[i] }).sum::<f32>() / 8f32.sqrt();
+            assert!((y[r] - want).abs() < 1e-4, "{r}: {} vs {want}", y[r]);
+        }
+        let mut back = y;
+        h.unrotate(&mut back);
+        assert!(back.iter().zip(&x).all(|(a, b)| (a - b).abs() < 1e-4), "unrotate: {back:?} vs {x:?}");
     }
-    let mut back = y;
-    h.unrotate(&mut back);
-    assert!(back.iter().zip(&x).all(|(a, b)| (a - b).abs() < 1e-4), "unrotate: {back:?} vs {x:?}");
 }
 
 #[test]
 fn hadamard_ssm_out_regroups_the_value_heads() {
     // 2 key heads, 4 value heads of 2 values: tiled order is (k, r) = (0,0) (1,0) (0,1) (1,1), grouped (0,0) (0,1) (1,0) (1,1).
-    let h = Hadamard { block: 8, signs: vec![vec![1.0; 8]], dense: true, gdn_v_grouped: true };
+    let h = Hadamard { block: 8, signs: vec![vec![1.0; 8]], dense: true, signs_after: false, rotate_embedding: true, rotate_output: true, gdn_v_grouped: true };
     assert_eq!(h.ssm_out_perm(8, 2, 4).unwrap(), [0, 1, 4, 5, 2, 3, 6, 7]);
     assert!(h.ssm_out_perm(8, 4, 4).is_none());
 }
@@ -389,6 +410,9 @@ impl ModelConfig {
         let f = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_f32());
         let n_nextn = opt("nextn_predict_layers");
         let n_layer = req("block_count")?.checked_sub(n_nextn).context("nextn exceeds block_count")?;
+        // Loyal retains the upstream MTP count, but ships only the trunk.
+        let n_nextn = if g.meta.get("prism.hadamard.sign_mode").and_then(|v| v.as_str()) == Some("explicit-post")
+            && !g.tensors.contains_key(&format!("blk.{n_layer}.nextn.eh_proj.weight")) { 0 } else { n_nextn };
         let flags = |k: &str| -> anyhow::Result<Option<Vec<bool>>> {
             let key = format!("{arch}.{k}");
             let Some(v) = g.meta.get(&key) else { return Ok(None) };
@@ -601,6 +625,9 @@ impl ModelConfig {
     }
 
     pub fn is_muse(&self) -> bool { self.muse_logits.is_some() }
+    /// Loyal-style dense rotated GGUF, with signs applied after the transform.
+    pub fn is_explicit_post_dense(&self) -> bool { self.hadamard.as_ref().is_some_and(|r| r.dense && r.signs_after) }
+    pub fn supports_matrix_offload(&self) -> bool { self.is_muse() || self.is_explicit_post_dense() }
     pub fn separate_attention_gate(&self) -> bool { self.is_muse() || self.arch == "minicpm5_moe" }
     pub fn is_moe(&self) -> bool { self.n_expert > 0 }
     /// Layer `il` uses the MoE FFN (dense-lead architectures start with `n_dense` dense layers).

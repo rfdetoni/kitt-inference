@@ -21,6 +21,7 @@ pub mod grammar;
 pub mod tokenizer;
 pub mod model;
 pub mod muse;
+mod matrix_offload;
 pub mod backend;
 pub mod cuda;
 pub mod vulkan;

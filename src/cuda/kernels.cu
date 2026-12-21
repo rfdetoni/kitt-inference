@@ -4483,13 +4483,13 @@ extern "C" __global__ void ink_route(const float* logits, const float* bias, int
     }
 }
 
-// Gyro files (config::Hadamard): the routed experts read H (s x) in place of x, H the normalized Sylvester-Walsh-
+// Folded files (config::Hadamard): weights read H (s x), or s (H x) when signs_after, H the normalized Sylvester-Walsh-
 // Hadamard matrix over blocks of bs values (a power of two, at most 4096) and s the n signs of a row. One block of
 // min(bs, 1024) threads per block of values, one butterfly stage per barrier, in the order of the CPU's transform
 // (the same bits). With `u`, x is silu(x) * u first (the SwiGLU before the down matrix). With `perm` (n indices),
 // value c of a row is x[perm[c]] of that row (config::Hadamard::ssm_out_perm), and then `out` must not be x;
 // otherwise `out` may be x.
-extern "C" __global__ void hadamard(const float* x, const float* u, const float* s, const unsigned* perm, float* out, int n, int bs, float scale) {
+extern "C" __global__ void hadamard(const float* x, const float* u, const float* s, const unsigned* perm, float* out, int n, int bs, float scale, int signs_after) {
     __shared__ float sh[4096];
     size_t b0 = (size_t)blockIdx.x * bs, r0 = b0 / n * n;
     for (int j = threadIdx.x; j < bs; j += blockDim.x) {
@@ -4497,7 +4497,7 @@ extern "C" __global__ void hadamard(const float* x, const float* u, const float*
         int c = (int)(i - r0);
         float v = x[perm ? r0 + perm[c] : i];
         if (u) v = silu(v) * u[i];
-        sh[j] = v * s[c];
+        sh[j] = signs_after ? v : v * s[c];
     }
     __syncthreads();
     for (int len = 1; len < bs; len <<= 1) {
@@ -4509,7 +4509,7 @@ extern "C" __global__ void hadamard(const float* x, const float* u, const float*
         }
         __syncthreads();
     }
-    for (int j = threadIdx.x; j < bs; j += blockDim.x) out[b0 + j] = sh[j] * scale;
+    for (int j = threadIdx.x; j < bs; j += blockDim.x) out[b0 + j] = sh[j] * scale * (signs_after ? s[b0 + j - r0] : 1.0f);
 }
 
 // swiglu on rows of n (a multiple of 32) quantized as quant_xq does into out; g is left as is. Block (c, t) of one

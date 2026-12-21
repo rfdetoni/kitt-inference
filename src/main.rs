@@ -568,7 +568,7 @@ impl Runner<'_> {
     /// Backend name of the first part (`"cpu"` on the CPU, `"slot"` for a serve slot).
     fn backend_name(&self) -> &'static str {
         match self {
-            Runner::Cpu(m, _) => m.muse_device().map_or("cpu", |d| d.0),
+            Runner::Cpu(m, _) => m.matrix_device().map_or("cpu", |d| d.0),
             Runner::Gpu(g) => g.parts().next().map_or("cpu", |p| p.gpu.name()),
             Runner::Slot(_) => "slot",
             Runner::Own(_) => "own",
@@ -924,14 +924,18 @@ impl Engine {
 
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
         let cap_room_mb = if let Some(cap) = self.ram_cap() {
-            let kv = if m.cfg.is_muse() {
-                let rows = m.cfg.swa.iter().map(|local| if *local { self.ctx.min(m.cfg.n_swa) } else { self.ctx }).sum::<usize>();
+            let kv = if m.cfg.supports_matrix_offload() {
+                let rows = m.cfg.layers.iter().zip(&m.cfg.swa).filter(|(kind, _)| matches!(kind, kitt_inference::config::LayerKind::Attn))
+                    .map(|(_, local)| if *local { self.ctx.min(m.cfg.n_swa) } else { self.ctx }).sum::<usize>();
                 let (k, v) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
                 let rb = |s: &str| kitt_inference::model::CpuKvType::parse(s).map_or(4 * m.cfg.head_dim, |t| t.row_bytes(m.cfg.head_dim));
-                rows.saturating_mul(m.cfg.n_head_kv).saturating_mul(rb(&k).saturating_add(rb(&v)))
+                let recurrent = m.cfg.layers.iter().filter(|kind| matches!(kind, kitt_inference::config::LayerKind::Delta)).count()
+                    .saturating_mul(4 * ((m.cfg.ssm_conv.saturating_sub(1)) * (m.cfg.ssm_d_inner + 2 * m.cfg.ssm_n_group * m.cfg.ssm_d_state)
+                        + m.cfg.ssm_dt_rank * m.cfg.ssm_dv() * m.cfg.ssm_d_state));
+                rows.saturating_mul(m.cfg.n_head_kv).saturating_mul(rb(&k).saturating_add(rb(&v))).saturating_add(recurrent)
             } else { 0 };
             let used = m.ram_estimate().saturating_add(kv) as u64;
-            anyhow::ensure!(used <= cap, "model needs ~{} MB of host RAM (baked tensors, LoRA, Muse KV), over the {} MB cap; lower --ram-margin or raise --max-ram", used >> 20, cap >> 20);
+            anyhow::ensure!(used <= cap, "model needs ~{} MB of host RAM (baked tensors, LoRA, CPU state), over the {} MB cap; lower --ram-margin or raise --max-ram", used >> 20, cap >> 20);
             let room_mb = ((cap - used) >> 20) as usize;
             if let Some(want) = self.cache_ram && want > room_mb {
                 say!("RAM cap: clamping --cache-ram from {want} MB to {room_mb} MB");
@@ -941,12 +945,16 @@ impl Engine {
         } else {
             None
         };
-        if m.cfg.is_muse() {
+        if m.cfg.supports_matrix_offload() {
+            let muse = m.cfg.is_muse();
+            let label = if muse { "Muse Glimmer" } else { "Loyal-style dense GGUF" };
             anyhow::ensure!(self.parallel == 1 && self.rpc.is_empty() && !self.ngram_config()?.is_enabled(),
-                "Muse Glimmer currently supports a single sequence without RPC or n-gram drafts");
-            anyhow::ensure!(self.thinking_budget == 0, "Muse Glimmer uses reasoning_effort instead of a forced thinking budget");
+                "{label} currently supports a single sequence without RPC or n-gram drafts");
+            anyhow::ensure!(!muse || self.thinking_budget == 0, "Muse Glimmer uses reasoning_effort instead of a forced thinking budget");
             let (kt, vt) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
             let draft = m.cfg.dflash.as_ref();
+            anyhow::ensure!(muse || (draft.is_none() && m.draft_model.is_none() && self.mtp.unwrap_or(0) == 0),
+                "Loyal-style hybrid execution does not support speculative decoding");
             let k = self.mtp.unwrap_or_else(|| draft.map_or(0, |d| d.block_size.saturating_sub(1)));
             anyhow::ensure!(k == 0 || draft.is_some(), "Muse speculative decoding requires its DFlash-2 GGUF");
             self.ds_threads();
@@ -959,7 +967,7 @@ impl Engine {
                         let weights = m.w.g.tensors.values().filter(|t| t.name != "token_embd.weight").filter_map(|t|m.w.get(&t.name).ok()).map(|t|t.data.len()).sum::<usize>();
                         let draft_bytes = if k>0 { m.w.aux_g.map_or(0, |g|g.tensors.values().filter_map(|t|kitt_inference::quant::GgmlType::from_u32(t.ty).ok().map(|ty|ty.row_bytes(t.dims[0]) * t.dims[1..].iter().product::<u64>() as usize)).sum()) } else { 0 };
                         let available = devs.iter().zip(&margins).map(|(d,&margin)|d.mem_info().map_or(0,|(f,_)|f.saturating_sub(margin))).sum::<usize>();
-                        let full = devs.iter().all(|d| d.name() == "cuda") && (k == 0 || devs.len() == 1)
+                        let full = (!muse || devs.iter().all(|d| d.name() == "cuda")) && (k == 0 || devs.len() == 1)
                             && available >= weights.saturating_add(draft_bytes);
                         if full {
                             let chunk = self.chunk().min(self.ctx).clamp(1, 256);
@@ -970,34 +978,34 @@ impl Engine {
                                     self.chunk = Some(ChunkArg::Fixed(chunk));
                                     g.cache_ram = resolve_cache_ram_mb(self.cache_ram, cap_room_mb, memory::available_ram(), self.ram_margin, false) << 20;
                                     g.short = self.short.unwrap_or(32);
-                                    say!("Muse Glimmer: native CUDA forward, KV {kt}/{vt}, draft length {}", g.k);
+                                    say!("{label}: native GPU forward, KV {kt}/{vt}, draft length {}", g.k);
                                     return Ok(Runner::Gpu(Box::new(g)));
                                 }
                                 Err(e) if k > 0 && !self.mtp_auto => return Err(e).context("Muse DFlash-2 requires enough CUDA VRAM for the target and draft"),
-                                Err(e) => say!("Muse full CUDA load unavailable ({e:#}); trying hybrid matrix offload"),
+                                Err(e) => say!("{label} full GPU load unavailable ({e:#}); trying hybrid matrix offload"),
                             }
                         } else {
                             anyhow::ensure!(k == 0 || self.mtp_auto, "Muse DFlash-2 requires a single CUDA GPU with enough VRAM");
-                            match m.enable_muse_offload(devs, &margins) {
+                            match m.enable_matrix_offload(devs, &margins) {
                                 Ok(bytes) => {
-                                    say!("Muse Glimmer: {} MiB of matrix weights resident on GPU", bytes >> 20);
+                                    say!("{label}: {} MiB of matrix weights resident on GPU", bytes >> 20);
                                     self.mtp = Some(0);
                                     return Ok(Runner::Cpu(m, State::with_kv(&m.cfg, kitt_inference::model::CpuKvType::parse(&kt)?, kitt_inference::model::CpuKvType::parse(&vt)?)));
                                 }
-                                Err(err) if self.cpu_fallback => say!("Muse GPU unavailable ({err:#}); running on CPU"),
+                                Err(err) if self.cpu_fallback => say!("{label} GPU unavailable ({err:#}); running on CPU"),
                                 Err(err) => return Err(err),
                             }
                         }
                         if full {
-                            let hybrid = backend::open_all(self.backend.as_deref(), &self.device).and_then(|devs| m.enable_muse_offload(devs, &margins));
+                            let hybrid = backend::open_all(self.backend.as_deref(), &self.device).and_then(|devs| m.enable_matrix_offload(devs, &margins));
                             match hybrid {
-                                Ok(bytes) => say!("Muse Glimmer: {} MiB of matrix weights resident on GPU; remaining forward on CPU", bytes >> 20),
-                                Err(err) if self.cpu_fallback => say!("Muse GPU unavailable ({err:#}); running on CPU"),
+                                Ok(bytes) => say!("{label}: {} MiB of matrix weights resident on GPU; remaining forward on CPU", bytes >> 20),
+                                Err(err) if self.cpu_fallback => say!("{label} GPU unavailable ({err:#}); running on CPU"),
                                 Err(err) => return Err(err),
                             }
                         }
                     }
-                    Err(err) if self.cpu_fallback && (k == 0 || self.mtp_auto) => say!("Muse GPU unavailable ({err:#}); running on CPU"),
+                    Err(err) if self.cpu_fallback && (k == 0 || self.mtp_auto) => say!("{label} GPU unavailable ({err:#}); running on CPU"),
                     Err(err) => return Err(err),
                 }
             } else { anyhow::ensure!(k == 0, "Muse DFlash-2 requires CUDA"); }
@@ -2067,8 +2075,9 @@ fn chunk_env_updates(n: usize, present: impl Fn(&str) -> bool) -> Vec<(&'static 
 
 impl Engine {
     fn load_inference_model<'a>(&self, g: &'a Gguf, aux: Option<&'a Gguf>) -> anyhow::Result<Model<'a>> {
-        let muse = g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("muse-glimmer");
-        Model::load_with_matvec(g, aux, &self.lora_specs(), (self.fast_cpu && !self.gpu) || (muse && (self.fast_cpu || self.gpu)))
+        let hybrid = g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("muse-glimmer")
+            || g.meta.get("prism.hadamard.sign_mode").and_then(|v| v.as_str()) == Some("explicit-post");
+        Model::load_with_matvec(g, aux, &self.lora_specs(), (self.fast_cpu && !self.gpu) || (hybrid && (self.fast_cpu || self.gpu)))
     }
 
     pub fn lora_specs(&self) -> Vec<(String, f32)> {
@@ -5650,12 +5659,14 @@ fn template(g: &Gguf, e: &Engine) -> anyhow::Result<(Template, Option<Jinja>)> {
     let own = g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str());
     let t = Template::detect(own);
     let muse = g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("muse-glimmer");
+    let loyal = matches!(t, Template::Loyal { .. });
     let t = if muse { Template::Muse { effort: None } } else { t };
     detail!("chat template: {t:?}");
     let (name, src) = match (&e.chat_template, e.jinja) {
         (Some(f), _) => (f.display().to_string(), std::fs::read_to_string(f).with_context(|| format!("cannot read {}", f.display()))?),
         (None, true) => ("of the model".into(), own.context("the model has no chat template")?.to_string()),
         (None, false) if muse => ("Muse Glimmer GGUF".into(), own.context("Muse Glimmer requires a chat template")?.to_string()),
+        (None, false) if loyal => ("explicit-post GGUF".into(), own.context("Loyal-style GGUF requires a chat template")?.to_string()),
         (None, false) => return Ok((t, None)),
     };
     let arch = g.meta.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
@@ -5684,7 +5695,7 @@ fn effort_levels(arch: &str, tpl: Template, names: Option<&[String]>) -> Vec<Str
         kitt_inference::inkling2::ARCH | kitt_inference::inkling2::ARCH_RUNS => lv(&["none", "minimal", "low", "medium", "high", "xhigh"]),
         kitt_inference::kolibri::ARCH => lv(&["none", "low", "medium", "high"]),
         "muse-glimmer" => lv(&["low", "medium", "high", "xhigh"]),
-        _ => match tpl { Template::Qwen4 { .. } => lv(&["off", "low", "high", "xhigh"]), _ => lv(&["none", "high"]) },
+        _ => match tpl { Template::Qwen4 { .. } => lv(&["off", "low", "high", "xhigh"]), Template::Loyal { .. } => lv(&["none", "low", "medium", "xhigh"]), _ => lv(&["none", "high"]) },
     }
 }
 
@@ -6412,7 +6423,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         (st.backend, st.device, st.ctx, st.slots) = match &r {
             Runner::Gpu(g) => (g.gpu.name().into(), g.parts().map(|p| p.gpu.device()).collect::<Vec<_>>().join(" + "), engine.ctx, g.slots()),
             Runner::Own(_) => { let d = kitt_inference::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), kitt_inference::ctx_limit(st.ctx_train.unwrap_or(0) as usize), 1) }
-            Runner::Cpu(m, _) => { let d = m.muse_device(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), engine.ctx, 1) },
+            Runner::Cpu(m, _) => { let d = m.matrix_device(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), engine.ctx, 1) },
             _ => ("cpu".into(), String::new(), engine.ctx, 1),
         };
         st.own = matches!(r, Runner::Own(_));
@@ -6460,8 +6471,8 @@ fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
     match r {
         Runner::Gpu(g) => { gpu_model_stats(g, s); publish_slots(g, s); }
         Runner::Own(_) => s.vram = kitt_inference::deepseek::mat::dev_stats().and_then(|d| d.2),
-        Runner::Cpu(m, _) if m.cfg.is_muse() => {
-            let d = m.muse_device();
+        Runner::Cpu(m, _) if m.cfg.supports_matrix_offload() => {
+            let d = m.matrix_device();
             s.backend = d.as_ref().map_or("cpu", |d| d.0).into();
             s.device = d.map(|d| d.1).unwrap_or_default();
         },
@@ -9331,6 +9342,7 @@ mod effort_levels_tests {
         let e = |arch: &str, tpl: Template, names: Option<Vec<String>>| effort_levels(arch, tpl, names.as_deref());
         let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(e("qwen4", Template::Qwen4 { effort: None }, None), ["off", "low", "high", "xhigh"]);
+        assert_eq!(e("qwen35", Template::Loyal { effort: None }, None), ["none", "low", "medium", "xhigh"]);
         assert_eq!(e("qwen3", Template::Json { reasoning: false, hybrid: true }, None), ["none", "high"]);
         for arch in ["gemma4", "glm5-next", "deepseek41", "hy_v4_flash", "gigachat4"] {
             assert_eq!(e(arch, Template::Xml, None), ["none", "high"], "{}", arch);
