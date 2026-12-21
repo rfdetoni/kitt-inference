@@ -67,7 +67,10 @@ logits. CPU/hybrid KV supports independent F16, Q8 and Q4 caches (one scale per 
 quantized storage); local rows are circular. The reference library's default State remains F32.
 For example, `--k q8 --v q4` reduces host KV use. A full CUDA path is attempted when the
 weights fit; otherwise the runtime can keep matrices in VRAM and run the remaining
-forward on CPU. Vulkan/HIP use the hybrid path for Muse.
+forward on CPU. On a single CUDA device, the hybrid path can also stage quantized weights
+from RAM in a reusable GPU buffer and use 128-token prefill batches. CPU attention
+processes heads in parallel at 128 cached positions or more. Vulkan/HIP use the hybrid
+path for Muse.
 
 ### DFlash-2 (experimental)
 With the exact official companion next to the target, or with an explicit path:
@@ -200,7 +203,7 @@ an expanded BF16 copy. The stale nextn metadata is ignored when the draft is abs
 # CPU, start with a conservative context length
 kitt-inference serve --model loyal-6gb.gguf --fast-cpu --ctx 4096 --k q8 --v q4 --mtp 0 \
   --temp 1.0 --top-k 20 --top-p 0.95 --min-p 0 --presence-penalty 1.5
-# GPU / automatic hybrid matrix residency if the full device forward cannot fit
+# CUDA with automatic mapped weights and hybrid fallback
 kitt-inference serve --model loyal-6gb.gguf --gpu --backend cuda --vram-margin 512 \
   --ctx 4096 --k q8 --v q4 --mtp 0 --presence-penalty 1.5
 ```
@@ -209,8 +212,10 @@ The embedded Jinja template is selected automatically; it uses Qwen XML tool cal
 supports the normal reasoning and OpenAI-compatible chat paths. The recommended presence
 penalty can be lowered for coding or exact repeated identifiers. Start at 4K context on
 6 GB VRAM: the 262144-token maximum does not imply that its KV/recurrent state fits.
-Full device forward and automatic hybrid fallback use the existing ternary kernels;
-the hybrid path keeps recurrence, attention and independently compressed KV on CPU.
+On a single CUDA GPU, native forward can read up to 1.5 GiB of FFN weights from pinned
+host RAM when VRAM is tight. The budget follows available RAM and the configured RAM limit.
+If native forward cannot load, hybrid matrix offload keeps recurrence, attention and
+independently compressed KV on CPU.
 It supports one sequence, without RPC or speculative decoding.
 
 Validation: the CPU reference test compares true TQ1_0 matrices with independently unfolded

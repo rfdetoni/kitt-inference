@@ -298,7 +298,8 @@ impl<'a> Model<'a> {
         if tokens.len() < 2 || !self.batched_prefill() {
             return tokens.iter().map(|&t| { let l = self.step(st, t); done(1); l }).last().unwrap_or_default();
         }
-        let chunk = std::env::var("STRATA_CPU_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(32);
+        let chunk = std::env::var("STRATA_CPU_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0)
+            .unwrap_or_else(|| self.matrix_offload.lock().ok().and_then(|device| device.as_ref().and_then(|o| o.prefill_chunk())).unwrap_or(32));
         if self.cfg.hc_n > 0 { return self.prefill_hc(st, tokens, chunk, done); }
         let mut last = Vec::new();
         for ts in tokens.chunks(chunk) {
@@ -1576,8 +1577,7 @@ impl<'a> Model<'a> {
         vc.write(at, v);
         let scale = 1.0 / (hd as f32).sqrt();
         let mut out = vec![0f32; nh * hd];
-        let mut sc = vec![0f32; cells.len()];
-        for i in 0..nh {
+        let mix_head = |i: usize, oh: &mut [f32], sc: &mut [f32]| {
             let g = i / (nh / nkv);
             let qh = &q[i * hd..(i + 1) * hd];
             for (&t, s) in cells.iter().zip(sc.iter_mut()) {
@@ -1586,9 +1586,8 @@ impl<'a> Model<'a> {
                 kc.for_head((t * nkv + g) * hd, hd, |i, x| dot += qh[i] * x);
                 *s = dot * scale;
             }
-            ops::softmax_sink(&mut sc, sinks.get(i).copied());
-            let oh = &mut out[i * hd..(i + 1) * hd];
-            for (&t, p) in cells.iter().zip(&sc) {
+            ops::softmax_sink(sc, sinks.get(i).copied());
+            for (&t, p) in cells.iter().zip(sc.iter()) {
                 let t = slot(t);
                 vc.for_head((t * nkv + g) * hd, hd, |i, x| oh[i] += p * x);
             }
@@ -1596,6 +1595,15 @@ impl<'a> Model<'a> {
                 let gate = &qg[i * qs + hd..(i + 1) * qs];
                 for (o, gg) in oh.iter_mut().zip(gate) { *o *= ops::sigmoid(*gg); }
             }
+        };
+        if c.is_muse() && cells.len() >= 128 {
+            out.par_chunks_mut(hd).enumerate().for_each_init(
+                || vec![0.0; cells.len()],
+                |sc, (i, oh)| mix_head(i, oh, sc),
+            );
+        } else {
+            let mut sc = vec![0.0; cells.len()];
+            for (i, oh) in out.chunks_exact_mut(hd).enumerate() { mix_head(i, oh, &mut sc); }
         }
         out
     }

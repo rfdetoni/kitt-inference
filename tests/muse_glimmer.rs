@@ -87,7 +87,8 @@ fn muse_quantized_kv_matches_batch_and_rolls_over() {
     write_fixture(&path, false);
     let g = Gguf::open(&path).unwrap();
     let m = Model::load(&g).unwrap();
-    let ids = [1,2,3,4,5,6,7];
+    // Exercise parallel global attention while the local cache keeps rolling over.
+    let ids = [1,2,3,4,5,6,7].repeat(19);
     let mut reference = State::new(&m.cfg);
     let expected = m.prefill(&mut reference, &ids, &mut |_|{});
     for (kt, vt, tolerance) in [(CpuKvType::F16, CpuKvType::F16, 0.002), (CpuKvType::Q8, CpuKvType::Q8, 0.01), (CpuKvType::Q4, CpuKvType::Q8, 0.08)] {

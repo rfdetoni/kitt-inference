@@ -948,7 +948,7 @@ impl Engine {
         if m.cfg.supports_matrix_offload() {
             let muse = m.cfg.is_muse();
             let label = if muse { "Muse Glimmer" } else { "Loyal-style dense GGUF" };
-            anyhow::ensure!(self.parallel == 1 && self.rpc.is_empty() && !self.ngram_config()?.is_enabled(),
+            anyhow::ensure!(self.parallel <= 1 && self.rpc.is_empty() && !self.ngram_config()?.is_enabled(),
                 "{label} currently supports a single sequence without RPC or n-gram drafts");
             anyhow::ensure!(!muse || self.thinking_budget == 0, "Muse Glimmer uses reasoning_effort instead of a forced thinking budget");
             let (kt, vt) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
@@ -969,20 +969,32 @@ impl Engine {
                         let available = devs.iter().zip(&margins).map(|(d,&margin)|d.mem_info().map_or(0,|(f,_)|f.saturating_sub(margin))).sum::<usize>();
                         let full = (!muse || devs.iter().all(|d| d.name() == "cuda")) && (k == 0 || devs.len() == 1)
                             && available >= weights.saturating_add(draft_bytes);
-                        if full {
+                        let host_budget = cap_room_mb.unwrap_or(usize::MAX)
+                            .min(memory::available_ram().map_or(0, |bytes| ((bytes >> 20) as usize).saturating_sub(self.ram_margin)))
+                            .min(kitt_inference::gpu_model::MAX_MAPPED_DENSE_BYTES >> 20) << 20;
+                        let mapped = !muse && devs.len() == 1 && devs[0].name() == "cuda" && host_budget > 0
+                            && available.saturating_add(host_budget) >= weights;
+                        let native = full || mapped;
+                        if native {
                             let chunk = self.chunk().min(self.ctx).clamp(1, 256);
                             let split = split_arg(self.split.as_deref(), devs.len())?;
-                            match GpuModel::load_split_margins(m, devs, self.ctx, chunk, &margins, split.as_deref(), k, 1) {
+                            let load = if mapped {
+                                GpuModel::load_dense_cuda(m, devs.into_iter().next().unwrap(), self.ctx, chunk, margins[0], host_budget)
+                            } else {
+                                GpuModel::load_split_margins(m, devs, self.ctx, chunk, &margins, split.as_deref(), k, 1)
+                            };
+                            match load {
                                 Ok(mut g) => {
                                     self.mtp = Some(g.k);
                                     self.chunk = Some(ChunkArg::Fixed(chunk));
+                                    let cap_room_mb = cap_room_mb.map(|room| room.saturating_sub(g.mapped_weight_bytes.div_ceil(1 << 20)));
                                     g.cache_ram = resolve_cache_ram_mb(self.cache_ram, cap_room_mb, memory::available_ram(), self.ram_margin, false) << 20;
                                     g.short = self.short.unwrap_or(32);
                                     say!("{label}: native GPU forward, KV {kt}/{vt}, draft length {}", g.k);
                                     return Ok(Runner::Gpu(Box::new(g)));
                                 }
                                 Err(e) if k > 0 && !self.mtp_auto => return Err(e).context("Muse DFlash-2 requires enough CUDA VRAM for the target and draft"),
-                                Err(e) => say!("{label} full GPU load unavailable ({e:#}); trying hybrid matrix offload"),
+                                Err(e) => say!("{label} native GPU load unavailable ({e:#}); trying hybrid matrix offload"),
                             }
                         } else {
                             anyhow::ensure!(k == 0 || self.mtp_auto, "Muse DFlash-2 requires a single CUDA GPU with enough VRAM");
@@ -996,7 +1008,7 @@ impl Engine {
                                 Err(err) => return Err(err),
                             }
                         }
-                        if full {
+                        if native {
                             let hybrid = backend::open_all(self.backend.as_deref(), &self.device).and_then(|devs| m.enable_matrix_offload(devs, &margins));
                             match hybrid {
                                 Ok(bytes) => say!("{label}: {} MiB of matrix weights resident on GPU; remaining forward on CPU", bytes >> 20),

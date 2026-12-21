@@ -25,6 +25,8 @@ fn lazy_scratch(c: &crate::config::ModelConfig, chunk_rows: usize) -> usize {
 
 /// Positions a slot's attention KV starts with when it grows on demand (`GpuModel::kv_need`).
 const KV_START: usize = 512;
+/// Bound pinned weights so models far outside VRAM retain the CPU/GPU fallback.
+pub const MAX_MAPPED_DENSE_BYTES: usize = 1536 << 20;
 /// The start when the slots do not all fit at `KV_START`.
 const KV_MIN: usize = 256;
 /// Growth attempts at smaller sizes after a slot's K/V found no VRAM for the size it wanted (`GpuModel::kv_reserve`):
@@ -852,6 +854,7 @@ pub struct GpuModel<'a> {
     sys_owner: u64,
     /// Host memory for `parked`, in bytes (0 = keep none).
     pub cache_ram: usize,
+    pub mapped_weight_bytes: usize,
     /// Optional disk path for persisting `parked` / `saved` conversation states across restarts (Warm Start).
     pub prompt_cache_path: Option<std::path::PathBuf>,
     ctx: usize,
@@ -1134,12 +1137,19 @@ impl<'a> GpuModel<'a> {
     }
 
     fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>) -> anyhow::Result<GpuModel<'a>> {
-        Self::load_part_snap(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, std::env::var_os("STRATA_SPEC_SNAP").is_some())
+        Self::load_part_snap(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, std::env::var_os("STRATA_SPEC_SNAP").is_some(), 0)
     }
 
-    /// `load_part` with the verify snapshots of n-gram drafts on or off (`snap`) instead of `STRATA_SPEC_SNAP`.
+    /// Keep the dense CUDA forward when a bounded set of FFN weights fits in pinned host RAM.
+    pub fn load_dense_cuda(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, margin: usize, host_budget: usize) -> anyhow::Result<Self> {
+        ensure!(gpu.name() == "cuda" && m.cfg.is_explicit_post_dense() && !m.cfg.is_moe(),
+            "mapped dense weights require an explicit-post dense CUDA model");
+        Self::load_part_snap(m, gpu, ctx, chunk, margin, 0, 0..m.cfg.n_layer, 1, None, false, host_budget)
+    }
+
+    /// `load_part` with explicit verify snapshots and a mapped host-weight budget.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn load_part_snap(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool) -> anyhow::Result<GpuModel<'a>> {
+    pub(crate) fn load_part_snap(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool, host_budget: usize) -> anyhow::Result<GpuModel<'a>> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         if m.cfg.is_muse() {
             ensure!(gpu.name() == "cuda" && ns == 1, "Muse native GPU forward currently requires CUDA and one sequence");
@@ -1181,6 +1191,25 @@ impl<'a> GpuModel<'a> {
             }
             _ => chunk,
         };
+        let (free0, _) = gpu.mem_info()?;
+        let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
+        let channels = c.ssm_d_inner + 2 * nk * dk;
+        let kv = c.n_head_kv * c.head_dim;
+        let mapped_bytes = std::cell::Cell::new(0usize);
+        let spill_bytes = if host_budget > 0 {
+            let state: usize = c.layers.iter().enumerate().map(|(il, kind)| match kind {
+                // Reserve both the live recurrent state and the saved copy used for prompt reuse.
+                LayerKind::Delta => 8 * ((c.ssm_conv - 1) * channels + nv * c.ssm_dv() * dk),
+                LayerKind::Attn if crate::host_attn::on_host(il) => 0,
+                LayerKind::Attn => 2 * (gpu.kv_words(ctx * kv, c.head_dim) + gpu.kv_words_v(ctx * kv, c.head_dim)),
+            }).sum();
+            // Include prefill buffers and room for decode buffers and lazy CUDA scratch.
+            let scratch = prefill::Scratch::bytes_for(m, chunk.min(ctx)) + (128 << 20);
+            let needed = (part_weight_bytes(m, range.clone(), last) + state + scratch)
+                .saturating_sub(free0.saturating_sub(vram_margin));
+            ensure!(needed <= host_budget, "native GPU forward would need {} MiB of mapped weights", needed.div_ceil(1 << 20));
+            needed
+        } else { 0 };
         let lt_cache = std::cell::RefCell::new(HashMap::<(usize, String), GpuTensor>::new());
         let lt = |il: usize, s: &str| -> anyhow::Result<GpuTensor> {
             let p = c.phys_layer.get(il).copied().unwrap_or(il);
@@ -1189,7 +1218,19 @@ impl<'a> GpuModel<'a> {
                     return Ok(cached.clone());
                 }
             }
-            let gt = arena.upload(&*gpu, &m.w.layer(il, s)?)?;
+            let t = m.w.layer(il, s)?;
+            let gt = if mapped_bytes.get() < spill_bytes
+                && matches!(s, "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight")
+                && t.ty != GgmlType::F16 && t.data.len().next_multiple_of(4) <= host_budget - mapped_bytes.get()
+            {
+                let (buf, host) = gpu.host_mailbox(t.data.len().div_ceil(4))?;
+                // The mapped allocation owns this pointer and no GPU work uses it until upload completes.
+                unsafe { std::ptr::copy_nonoverlapping(t.data.as_ptr(), host.cast(), t.data.len()); }
+                mapped_bytes.set(mapped_bytes.get() + buf.len());
+                GpuTensor::new(t.ty, t.rows, t.cols, buf).with_scale(t.scale)
+            } else {
+                arena.upload(&*gpu, &t)?
+            };
             lt_cache.borrow_mut().insert((p, s.to_string()), gt.clone());
             Ok(gt)
         };
@@ -1217,10 +1258,6 @@ impl<'a> GpuModel<'a> {
         };
         let hcn = c.hc_n.max(1);
         if c.hc_n > 0 && !c.is_moe() { bail!("hyper-connections without MoE are not supported on the GPU"); }
-        let (free0, _) = gpu.mem_info()?;
-        let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
-        let channels = c.ssm_d_inner + 2 * nk * dk;
-        let kv = c.n_head_kv * c.head_dim;
         // Several slots of a model without experts: each slot's attention KV starts at KV_START positions and doubles
         // when a request needs more (`kv_need`), up to `ctx`, so that short requests do not each hold `ctx` of VRAM.
         // A host-RAM KV layer (STRATA_KV_HOST) keeps its `ctx`: growing allocates in VRAM.
@@ -1347,6 +1384,7 @@ impl<'a> GpuModel<'a> {
         let ple_ring = if c.n_embd_ple > 0 {
             Some((0..ns).map(|_| Ok((gpu.zeros::<f32>(16 * hcn * c.n_embd)?, gpu.zeros::<f32>(16 * hcn * c.n_embd)?))).collect::<anyhow::Result<Vec<_>>>()?)
         } else { None };
+        ensure!(mapped_bytes.get() >= spill_bytes, "insufficient eligible FFN weights for the native GPU memory budget");
         let output = if last { Some(up("output.weight").or_else(|_| up("token_embd.weight"))?) } else { None };
         let dflash = if k > 0 && last && ns == 1 {
             if let Some(dc) = c.dflash.clone() {
@@ -1977,8 +2015,11 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
+        if mapped_bytes.get() > 0 {
+            crate::say!("CUDA dense weights: {} MiB mapped from host RAM", mapped_bytes.get() >> 20);
+        }
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, mapped_weight_bytes: mapped_bytes.get(), cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
