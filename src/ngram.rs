@@ -917,6 +917,76 @@ pub fn ngram_cache_filter_vocab(cache: &mut NgramCacheMap, n_vocab: usize) -> us
 // Unified Drafter (`NgramDrafter`) owned by `GpuModel`
 // ---------------------------------------------------------------------------
 
+/// Constant-space online controller for speculative lookup. It starts at the calibrated
+/// ceiling, backs off after misses/expensive verification, and probes again after a
+/// bounded cooldown. The verifier, not this controller, remains responsible for tokens.
+#[derive(Default)]
+struct LookupGate {
+    depth: Option<usize>,
+    cooldown: u8,
+    plain_ns: Option<u64>,
+    sample_clock: u8,
+    misses: u8,
+}
+
+impl LookupGate {
+    /// Periodically time a real scalar round; a failed lookup would include search overhead.
+    fn scalar_probe(&mut self) -> bool {
+        let probe = self.sample_clock == 0;
+        self.sample_clock = (self.sample_clock + 1) % 32;
+        probe
+    }
+
+    fn limit(&mut self, cap: usize) -> usize {
+        if cap == 0 { return 0; }
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return 0;
+        }
+        self.depth.unwrap_or(cap).min(cap)
+    }
+
+    fn lookup_result(&mut self, matched: bool) {
+        if matched {
+            self.misses = 0;
+        } else {
+            self.misses += 1;
+            if self.misses >= 3 {
+                self.misses = 0;
+                self.cooldown = 8;
+            }
+        }
+    }
+
+    fn feedback(&mut self, drafted: usize, accepted: usize, expensive: bool) {
+        if drafted == 0 { return; }
+        let accepted = accepted.min(drafted);
+        if accepted == 0 || expensive {
+            self.depth = Some((drafted / 2).max(1));
+            if drafted == 1 || expensive { self.cooldown = 8; }
+        } else if accepted == drafted {
+            self.depth = Some(drafted.saturating_add(1));
+        } else {
+            self.depth = Some(accepted.saturating_add(1).min(drafted));
+        }
+    }
+
+    /// Compare elapsed time per committed token against a smoothed scalar round.
+    /// Only standalone lookup reports costs; hybrid backends are not comparable.
+    fn observe(&mut self, elapsed_ns: u64, drafted: usize, accepted: usize) -> bool {
+        if elapsed_ns == 0 { return false; }
+        if drafted == 0 {
+            self.plain_ns = Some(self.plain_ns.map_or(elapsed_ns, |old|
+                (old - old / 8).saturating_add(elapsed_ns / 8)));
+            return false;
+        }
+        self.plain_ns.is_some_and(|plain| {
+            // Require a meaningful loss before interrupting speculative decode.
+            u128::from(elapsed_ns) * 10 > u128::from(plain) * 11 * (accepted.min(drafted) as u128 + 1)
+        })
+    }
+}
+
 pub struct NgramDrafter {
     pub cfg: NgramConfig,
     pub history: Vec<u32>,
@@ -932,6 +1002,10 @@ pub struct NgramDrafter {
     last_draft_len: usize,
     last_matched_n: usize,
     short_cooldown: usize,
+    adaptive: bool,
+    gate: LookupGate,
+    expensive_round: bool,
+    sample_scalar: bool,
 }
 
 impl NgramDrafter {
@@ -981,6 +1055,10 @@ impl NgramDrafter {
             last_draft_len: 0,
             last_matched_n: 0,
             short_cooldown: 0,
+            adaptive: std::env::var_os("STRATA_NGRAM_ADAPT").is_none_or(|v| v != "0"),
+            gate: LookupGate::default(),
+            expensive_round: false,
+            sample_scalar: false,
         })
     }
 
@@ -1006,6 +1084,9 @@ impl NgramDrafter {
         self.last_draft_len = 0;
         self.last_matched_n = 0;
         self.short_cooldown = 0;
+        self.gate = LookupGate::default();
+        self.expensive_round = false;
+        self.sample_scalar = false;
         if let Some(m) = &mut self.map_k {
             m.begin(&[]);
         }
@@ -1027,6 +1108,9 @@ impl NgramDrafter {
         self.last_draft_len = 0;
         self.last_matched_n = 0;
         self.short_cooldown = 0;
+        self.gate = LookupGate::default();
+        self.expensive_round = false;
+        self.sample_scalar = false;
         if let Some(m) = &mut self.map_k {
             m.begin(&self.history);
         }
@@ -1038,19 +1122,42 @@ impl NgramDrafter {
         }
     }
 
-    /// Like `draft`, also returning the matched prefix order (`0` for non-suffix drafters).
+    /// A full-width lookup for the DFlash hybrid's high-order/full-block threshold;
+    /// shortening its candidate before selection would suppress valid hybrid bursts.
     pub fn draft_with_order(&mut self, sampled: u32, max_draft: usize) -> (Vec<u32>, usize) {
-        let d = self.draft(sampled, max_draft);
+        let d = self.draft_inner(sampled, max_draft, false);
         let n = if d.is_empty() { 0 } else { self.last_matched_n };
         (d, n)
     }
 
     /// Propose up to `max_draft` tokens following `sampled` (which is not yet in `self.history`).
     pub fn draft(&mut self, sampled: u32, max_draft: usize) -> Vec<u32> {
+        self.draft_inner(sampled, max_draft, self.adaptive)
+    }
+
+    /// Standalone lookup can take periodic scalar samples without involving another
+    /// drafter. Hybrid controllers already have backend-specific fallback policies.
+    pub fn draft_standalone(&mut self, sampled: u32, max_draft: usize) -> Vec<u32> {
+        let probe = self.adaptive && self.gate.scalar_probe();
+        if probe {
+            self.discard_proposal();
+            self.sample_scalar = true;
+            return Vec::new();
+        }
+        let cooling = self.adaptive && self.gate.cooldown > 0;
+        let draft = self.draft(sampled, max_draft);
+        self.sample_scalar = cooling;
+        draft
+    }
+
+    fn draft_inner(&mut self, sampled: u32, max_draft: usize, adaptive: bool) -> Vec<u32> {
         let cap = max_draft.min(self.cfg.draft_max);
+        let cap = if adaptive { self.gate.limit(cap) } else { cap };
         self.last_used = None;
         self.last_draft_len = 0;
         self.last_matched_n = 0;
+        self.expensive_round = false;
+        self.sample_scalar = false;
         if cap == 0 {
             return Vec::new();
         }
@@ -1150,12 +1257,33 @@ impl NgramDrafter {
             }
         }
         self.last_draft_len = out.len();
+        if adaptive { self.gate.lookup_result(!out.is_empty()); }
         out
+    }
+
+    /// A candidate discarded for another drafter is not a verified lookup observation.
+    pub fn discard_proposal(&mut self) {
+        self.last_used = None;
+        self.last_draft_len = 0;
+        self.last_matched_n = 0;
+        self.expensive_round = false;
+        self.sample_scalar = false;
+    }
+
+    /// Optional cost feedback, using only actual standalone lookup/scalar round durations.
+    pub fn observe_round(&mut self, elapsed: std::time::Duration, accepted: usize) {
+        if self.adaptive && (self.last_draft_len > 0 || self.sample_scalar) {
+            let elapsed_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+            self.expensive_round = self.gate.observe(elapsed_ns, self.last_draft_len, accepted);
+        }
     }
 
     /// Record the tokens accepted in this step (`[sampled, accepted_drafts..]`) and notify the active drafter.
     pub fn accept(&mut self, accepted_tokens: &[u32]) {
-        let n_accepted_drafts = accepted_tokens.len().saturating_sub(1);
+        let n_accepted_drafts = accepted_tokens.len().saturating_sub(1).min(self.last_draft_len);
+        if self.adaptive {
+            self.gate.feedback(self.last_draft_len, n_accepted_drafts, self.expensive_round);
+        }
         if self.short_cooldown > 0 {
             self.short_cooldown -= 1;
         }
@@ -1181,6 +1309,7 @@ impl NgramDrafter {
             _ => {}
         }
         self.history.extend_from_slice(accepted_tokens);
+        self.discard_proposal();
     }
 
     /// Persist the dynamic lookup cache to disk if configured.
@@ -1263,6 +1392,73 @@ mod tests {
         ngram_cache_update(&mut c, 1, 4, &[], 1);
         ngram_cache_update(&mut c, 1, 4, &[42], 1);
         assert!(c.is_empty());
+    }
+
+    #[test]
+    fn lookup_gate_backs_off_and_reprobes() {
+        let mut gate = LookupGate::default();
+        assert_eq!(gate.limit(8), 8);
+        gate.feedback(8, 0, false);
+        assert_eq!(gate.limit(8), 4);
+        gate.feedback(4, 0, false);
+        gate.feedback(2, 0, false);
+        assert_eq!(gate.limit(8), 1);
+        gate.feedback(1, 0, false);
+        assert!((0..8).all(|_| gate.limit(8) == 0));
+        assert_eq!(gate.limit(8), 1);
+        gate.feedback(1, 1, false);
+        assert_eq!(gate.limit(8), 2);
+        assert_eq!(gate.limit(1), 1);
+    }
+
+    #[test]
+    fn lookup_gate_accounts_for_cost_per_committed_token() {
+        let mut gate = LookupGate::default();
+        assert!(!gate.observe(1000, 0, 0));
+        assert!(!gate.observe(3000, 4, 3));
+        assert!(gate.observe(5000, 4, 2));
+        gate.feedback(4, 2, true);
+        assert_eq!(gate.limit(8), 0);
+    }
+
+    #[test]
+    fn lookup_standalone_samples_scalar_without_search() {
+        let mut gate = LookupGate::default();
+        assert!(gate.scalar_probe());
+        assert!((0..31).all(|_| !gate.scalar_probe()));
+        assert!(gate.scalar_probe());
+    }
+
+    #[test]
+    fn lookup_repeated_search_misses_pause_expensive_history_scans() {
+        let mut gate = LookupGate::default();
+        for _ in 0..3 {
+            assert_eq!(gate.limit(8), 8);
+            gate.lookup_result(false);
+        }
+        assert!((0..8).all(|_| gate.limit(8) == 0));
+        assert_eq!(gate.limit(8), 8);
+        gate.lookup_result(true);
+        assert_eq!(gate.misses, 0);
+    }
+
+    #[test]
+    fn discarded_lookup_is_not_credited_to_other_drafter() {
+        let cfg = NgramConfig {
+            types: vec![SpecType::NgramSimple],
+            size_n: 2,
+            size_m: 8,
+            draft_max: 8,
+            ..Default::default()
+        };
+        let mut drafter = NgramDrafter::new(cfg, None).unwrap();
+        drafter.adaptive = true;
+        drafter.begin(&[9, 1, 2, 3, 4, 5, 1]);
+        assert!(!drafter.draft(2, 8).is_empty());
+        drafter.discard_proposal();
+        drafter.accept(&[2, 3, 4, 5]);
+        assert_eq!(drafter.gate.depth, None);
+        assert_eq!(drafter.history, &[9, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5]);
     }
 
     #[test]

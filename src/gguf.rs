@@ -177,6 +177,17 @@ impl Gguf {
         }
     }
 
+    /// Full byte identity for explicitly persisted state. Header-only identities
+    /// do not distinguish checkpoints with identical metadata but different weights.
+    pub fn hash_checkpoint(&self, h: &mut crate::identity::Sha256) {
+        h.update(&(self.files.len() as u64).to_le_bytes());
+        for (map, _) in &self.files {
+            let bytes: &[u8] = &map.0;
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+        }
+    }
+
     /// Open a GGUF; for a split model (`split.count` > 1), pass the `-00001-of-0000N` shard and the others are
     /// opened from the same directory.
     pub fn open(path: &Path) -> anyhow::Result<Gguf> {
@@ -1635,5 +1646,33 @@ mod tests {
         ).unwrap();
         drop(g2);
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_identity_tests {
+    use super::*;
+
+    #[test]
+    fn same_header_different_weights_have_distinct_checkpoint_identities() {
+        let base = std::env::temp_dir().join(format!("kitt-checkpoint-{}", std::process::id()));
+        let a = base.with_extension("a.gguf");
+        let b = base.with_extension("b.gguf");
+        crate::testutil::make_qwen3(&a, 1);
+        crate::testutil::make_qwen3(&b, 2);
+        let header = |g: &Gguf| {
+            let mut h = crate::identity::Sha256::new();
+            g.hash_identity(&mut h); h.finish_hex()
+        };
+        let checkpoint = |g: &Gguf| {
+            let mut h = crate::identity::Sha256::new();
+            g.hash_checkpoint(&mut h); h.finish_hex()
+        };
+        let (ga, gb) = (Gguf::open(&a).unwrap(), Gguf::open(&b).unwrap());
+        assert_eq!(header(&ga), header(&gb));
+        assert_ne!(checkpoint(&ga), checkpoint(&gb));
+        drop((ga, gb));
+        std::fs::remove_file(a).unwrap();
+        std::fs::remove_file(b).unwrap();
     }
 }

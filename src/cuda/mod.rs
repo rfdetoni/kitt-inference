@@ -1595,6 +1595,7 @@ impl DeviceTimer for CudaTimer {
 
 impl Backend for Gpu {
     fn name(&self) -> &'static str { "cuda" }
+    fn cache_layout_modes(&self) -> Option<(u32, u32)> { Some((self.kv_k_mode, self.kv_v_mode)) }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
     fn share(&self) -> anyhow::Result<Box<dyn Backend>> {
         let q8 = std::sync::Mutex::new((self.stream.alloc_zeros::<u8>(1)?, None));

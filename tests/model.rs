@@ -216,13 +216,23 @@ fn qwen4exp_batched_prefill_matches_steps() {
     fn same_bits(xs: &[f32], ys: &[f32]) -> bool {
         xs.iter().map(|x| x.to_bits()).eq(ys.iter().map(|y| y.to_bits()))
     }
+    fn same_kv(xs: &kitt_inference::model::CpuKv, ys: &kitt_inference::model::CpuKv) -> bool {
+        use kitt_inference::model::CpuKv::*;
+        match (xs, ys) {
+            (Float(a), Float(b)) => same_bits(a, b),
+            (Half(a), Half(b)) => a.iter().map(|v| v.to_bits()).eq(b.iter().map(|v| v.to_bits())),
+            (Quant { bytes: a, scales: sa, hd: ha, bits: ba }, Quant { bytes: b, scales: sb, hd: hb, bits: bb }) =>
+                ha == hb && ba == bb && a == b && same_bits(sa, sb),
+            _ => false,
+        }
+    }
     assert!(same_bits(&want, &got), "prefill logits differ from the steps'");
     assert!(same_bits(&a.ple_hist, &b.ple_hist), "PLE history differs");
     use kitt_inference::model::LayerState::*;
     for (il, (one, batch)) in a.layers.iter().zip(&b.layers).enumerate() {
         let equal = match (one, batch) {
             (Recurrent { conv, s }, Recurrent { conv: bc, s: bs }) => same_bits(conv, bc) && same_bits(s, bs),
-            (Attn { k, v, ik }, Attn { k: bk, v: bv, ik: bik }) => same_bits(k, bk) && same_bits(v, bv) && same_bits(ik, bik),
+            (Attn { k, v, ik }, Attn { k: bk, v: bv, ik: bik }) => same_kv(k, bk) && same_kv(v, bv) && same_bits(ik, bik),
             _ => false,
         };
         assert!(equal, "prefill state differs at layer {il}");

@@ -7,6 +7,7 @@ use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
 pub mod sessions;
+pub mod oecp;
 
 pub struct Request {
     pub session: Option<sessions::Ticket>,
@@ -51,7 +52,7 @@ pub fn model_name_matches(want: &str, alias: Option<&str>) -> bool {
 pub fn inference_route(method: &str, path: &str) -> bool {
     let path = path.split('?').next().unwrap_or_default();
     if sessions::route(method, path).is_some() || (method == "OPTIONS" && ["POST", "DELETE"].iter().any(|m| sessions::route(m, path).is_some())) { return true; }
-    let get = matches!(path, "/health" | "/props" | "/v1/status" | "/v1/models" | "/metrics")
+    let get = matches!(path, "/health" | "/props" | "/v1/status" | "/v1/models" | "/metrics" | "/.well-known/oecp" | "/v1/oecp/capabilities" | "/v1/oecp/stats")
         || path.strip_prefix("/v1/models/").is_some_and(|id| !id.is_empty() && !id.contains('/'));
     let post = matches!(path, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses" | "/v1/completions" | "/tokenize" | "/detokenize");
     match method { "GET" => get, "POST" => post, "OPTIONS" => get || post, _ => false }
@@ -1013,6 +1014,12 @@ pub struct Stats {
     pub session_epoch: Option<String>,
     #[serde(skip)]
     pub model_fingerprint: Option<String>,
+    #[serde(skip)]
+    pub oecp_arch: Option<String>,
+    #[serde(skip)]
+    pub oecp_tokenizer: Option<Value>,
+    #[serde(skip)]
+    pub oecp_prefix_hits: u64,
     /// The loaded model's name, or the one loading.
     pub model: Option<String>,
     /// The file name of `model` without `.gguf`, which `--alias` hides.
@@ -1311,7 +1318,7 @@ impl Default for Stats {
     fn default() -> Self {
         Stats {
             model: None, file: String::new(), loading: false, unloaded: false, backend: String::new(),
-            session_epoch: None, model_fingerprint: None, device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
+            session_epoch: None, model_fingerprint: None, oecp_arch: None, oecp_tokenizer: None, oecp_prefix_hits: 0, device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
             vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
             slot_list: Vec::new(),
             state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
@@ -1374,6 +1381,7 @@ impl Stats {
         self.cached_tokens += l.cached_tokens as u64;
         self.completion_tokens += l.completion_tokens as u64;
         self.cache_source_counts[l.cache_source.idx()] += 1;
+        self.oecp_prefix_hits += u64::from(l.cached_tokens > 0);
         self.retokenized_tokens_total += l.retokenized_tokens as u64;
         self.draft_discarded_total += l.draft_discarded as u64;
         if let Some(reason) = l.fallback_reason {
@@ -1444,7 +1452,7 @@ impl Stats {
         let fallback_reason_counts = std::mem::take(&mut self.fallback_reason_counts);
         *self = Stats { loading: model.is_some(), state: if model.is_some() { "loading" } else { "idle" }, model,
             requests: self.requests, prompt_tokens: self.prompt_tokens, cached_tokens: self.cached_tokens,
-            completion_tokens: self.completion_tokens, cache_source_counts: self.cache_source_counts,
+            completion_tokens: self.completion_tokens, oecp_prefix_hits: self.oecp_prefix_hits, cache_source_counts: self.cache_source_counts,
             retokenized_tokens_total: self.retokenized_tokens_total, draft_discarded_total: self.draft_discarded_total,
             fallback_reason_counts, recent, ..Default::default() };
     }

@@ -707,7 +707,16 @@ mod tests {
         for f in [hidden.clone(), hidden.join("sub")] { assert!(why(&f).contains("hidden"), "{}", f.display()); }
         // System folders and folders inside them.
         for f in ["/etc", "/usr", "/usr/lib", "/bin", "/var", "/var/tmp", "/proc/self", "/sys", "/dev", "/boot", "/run", "/opt"] {
-            if Path::new(f).is_dir() { assert!(!why(Path::new(f)).is_empty(), "{f}"); }
+            if Path::new(f).is_dir() {
+                // Some managed Linux hosts symlink /var/tmp to /tmp. The
+                // policy evaluates the canonical path, which is the explicitly
+                // permitted temporary directory in this case.
+                if f == "/var/tmp" && std::fs::canonicalize(f).ok() == std::fs::canonicalize(std::env::temp_dir()).ok() {
+                    assert!(why(Path::new(f)).is_empty(), "{f}");
+                } else {
+                    assert!(!why(Path::new(f)).is_empty(), "{f}");
+                }
+            }
         }
         // A normal folder under home, a scratch folder and /tmp itself are fine.
         for f in [&ok, &scratch, &std::env::temp_dir()] { assert_eq!(real_folder(&root, &f.to_string_lossy()).ok(), std::fs::canonicalize(f).ok(), "{}", f.display()); }

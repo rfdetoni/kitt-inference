@@ -583,6 +583,61 @@ fn hybrid_spec_matches_greedy() {
     }
 }
 
+/// Real hardware qualification for the optional constrained n-gram route.
+#[test]
+fn constrained_ngram_matches_serial_greedy() {
+    use kitt_inference::grammar::{Constraint, Grammar};
+    use kitt_inference::ngram::{NgramConfig, NgramDrafter, SpecType};
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let piece = " alpha beta gamma delta epsilon zeta eta theta";
+    let expected = piece.repeat(6);
+    let grammar = std::sync::Arc::new(Grammar::parse(&format!("root ::= {}", serde_json::to_string(&expected).unwrap())).unwrap());
+    let ids = tok.encode(&format!("Repeat exactly:{}{}", expected, expected)).unwrap();
+    let eos = tok.eos_ids();
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&m, gpu, 512, 0, 512 << 20, 0).unwrap();
+        gm.adapt_every = 0;
+        gm.ngram = Some(NgramDrafter::new(NgramConfig {
+            types: vec![SpecType::NgramSimple],
+            draft_max: 3, size_n: 2, size_m: 8, n_vocab: m.cfg.n_vocab,
+            ..NgramConfig::default()
+        }, Some(&tok)).unwrap());
+        if !gm.supports_constrained_ngram() || gm.tmax() < 2 {
+            eprintln!("SKIP: verification state unsupported on {bk}");
+            continue;
+        }
+        let mut run = |spec: bool| {
+            gm.reset().unwrap();
+            let mut smp = ops::Sampler::greedy();
+            smp.limit = Constraint::of(&[], Some(grammar.clone()), &tok).unwrap();
+            let mut t = smp.pick(&gm.prefill(&ids).unwrap()).unwrap() as u32;
+            let mut out = vec![];
+            while !eos.contains(&t) && out.len() < 128 {
+                if spec {
+                    let (tokens, next) = gm.constrained_ngram_step(t, &mut smp, 127 - out.len(), &eos).unwrap();
+                    gm.finish_constrained_ngram(&tokens, tokens.len()).unwrap();
+                    out.extend(tokens);
+                    t = next;
+                } else {
+                    out.push(t);
+                    t = smp.pick(&gm.step(t).unwrap()).unwrap() as u32;
+                }
+            }
+            assert!(eos.contains(&t), "grammar must complete on {bk}");
+            out
+        };
+        let plain = run(false);
+        let spec = run(true);
+        assert_eq!(spec, plain, "constrained speculative token parity ({bk})");
+        assert_eq!(tok.decode(&spec).unwrap(), expected);
+        assert!(gm.drafts.0 > 0, "qualification must exercise drafting on {bk}");
+    }
+}
+
 /// `rollback` to the first token of a 2-token verify leaves the same state as stepping that token alone.
 #[test]
 fn rollback_matches_step() {

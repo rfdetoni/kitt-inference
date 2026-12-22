@@ -195,6 +195,8 @@ pub fn check_margin(bytes: usize, free: usize, margin: usize) -> anyhow::Result<
 pub trait Backend: Send {
     /// "cuda", "vulkan" or "hip".
     fn name(&self) -> &'static str;
+    /// Physical key/value encoding of persisted state, if the backend certifies it.
+    fn cache_layout_modes(&self) -> Option<(u32, u32)> { None }
     /// The GPU's name as the driver reports it.
     fn device(&self) -> String;
     /// Create a lightweight handle sharing the same underlying GPU device/context for an auxiliary draft model.

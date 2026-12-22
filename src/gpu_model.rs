@@ -854,9 +854,12 @@ pub struct GpuModel<'a> {
     sys_owner: u64,
     /// Host memory for `parked`, in bytes (0 = keep none).
     pub cache_ram: usize,
+    /// Keep this much host headroom before allocating an optional parked snapshot.
+    pub cache_ram_margin: usize,
     pub mapped_weight_bytes: usize,
     /// Optional disk path for persisting `parked` / `saved` conversation states across restarts (Warm Start).
     pub prompt_cache_path: Option<std::path::PathBuf>,
+    checkpoint_identity: std::sync::OnceLock<String>,
     ctx: usize,
     pub pos: usize,
     pub cache: Option<ExpertCache>,
@@ -970,6 +973,84 @@ pub struct GpuModel<'a> {
     /// Pinned host buffers the part before this one hands its prefill rows over in (`prefill_pipelined`), reused.
     /// Declared after `gpu`, so they are freed after it.
     hand: Vec<Box<dyn crate::backend::SharedHost>>,
+}
+
+/// Hash streaming cache bytes without a second tensor-sized allocation.
+struct CacheWriter<W> { inner: W, hash: crate::identity::Sha256 }
+impl<W> CacheWriter<W> {
+    fn new(inner: W) -> Self { Self { inner, hash: crate::identity::Sha256::new() } }
+    fn finish(self) -> (W, String) { (self.inner, self.hash.finish_hex()) }
+}
+impl<W: std::io::Write> std::io::Write for CacheWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(bytes)?;
+        self.hash.update(&bytes[..n]); Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> { self.inner.flush() }
+}
+struct CacheReader<R> { inner: R, hash: crate::identity::Sha256 }
+impl<R> CacheReader<R> {
+    fn new(inner: R) -> Self { Self { inner, hash: crate::identity::Sha256::new() } }
+    fn finish(self) -> (R, String) { (self.inner, self.hash.finish_hex()) }
+}
+impl<R: std::io::Read> std::io::Read for CacheReader<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(bytes)?;
+        self.hash.update(&bytes[..n]); Ok(n)
+    }
+}
+struct CacheTemp(std::path::PathBuf);
+impl Drop for CacheTemp { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+fn read_cache_u32(r: &mut impl std::io::Read) -> std::io::Result<u32> {
+    let mut bytes = [0; 4]; r.read_exact(&mut bytes)?; Ok(u32::from_le_bytes(bytes))
+}
+fn read_cache_u64(r: &mut impl std::io::Read) -> std::io::Result<u64> {
+    let mut bytes = [0; 8]; r.read_exact(&mut bytes)?; Ok(u64::from_le_bytes(bytes))
+}
+fn read_cache_buffers(r: &mut impl std::io::Read, sizes: &[usize], remaining: &mut usize) -> anyhow::Result<Vec<Vec<u8>>> {
+    ensure!(read_cache_u32(r)? as usize == sizes.len(), "cache buffer count mismatch");
+    sizes.iter().map(|&size| {
+        ensure!(read_cache_u64(r)? == size as u64, "cache buffer length mismatch");
+        *remaining = remaining.checked_sub(size).context("cache states exceed configured RAM budget")?;
+        let mut bytes = vec![0; size]; r.read_exact(&mut bytes)?; Ok(bytes)
+    }).collect()
+}
+
+#[cfg(test)]
+mod cache_format_tests {
+    use super::*;
+    use std::io::{Cursor, Read, Write};
+
+    #[test]
+    fn cache_integrity_stream_is_independent_of_chunk_boundaries() {
+        let mut w = CacheWriter::new(Vec::new());
+        w.write_all(b"complete ").unwrap();
+        w.write_all(b"state").unwrap();
+        let (bytes, digest) = w.finish();
+        let mut r = CacheReader::new(Cursor::new(bytes));
+        let mut found = Vec::new();
+        r.read_to_end(&mut found).unwrap();
+        assert_eq!(found, b"complete state");
+        assert_eq!(r.finish().1, digest);
+        let mut corrupt = CacheReader::new(Cursor::new(b"corrupt state"));
+        corrupt.read_to_end(&mut Vec::new()).unwrap();
+        assert_ne!(corrupt.finish().1, digest);
+    }
+
+    #[test]
+    fn cache_buffer_lengths_and_budget_are_validated_before_allocation() {
+        let encode = |count: u32, length: u64, bytes: &[u8]| {
+            [count.to_le_bytes().as_slice(), length.to_le_bytes().as_slice(), bytes].concat()
+        };
+        let mut remaining = 4;
+        let exact = read_cache_buffers(&mut Cursor::new(encode(1, 4, b"test")), &[4], &mut remaining).unwrap();
+        assert_eq!(exact, vec![b"test".to_vec()]);
+        assert_eq!(remaining, 0);
+        assert!(read_cache_buffers(&mut Cursor::new(encode(1, 4, b"test")), &[4], &mut remaining).is_err());
+        assert!(read_cache_buffers(&mut Cursor::new(encode(u32::MAX, 4, b"test")), &[4], &mut 100).is_err());
+        assert!(read_cache_buffers(&mut Cursor::new(encode(1, u64::MAX, b"test")), &[4], &mut 100).is_err());
+        assert!(read_cache_buffers(&mut Cursor::new(encode(1, 4, b"te")), &[4], &mut 100).is_err());
+    }
 }
 
 /// Layer shares of `--split`: one positive number per device, such as `60,40`.
@@ -2019,7 +2100,7 @@ impl<'a> GpuModel<'a> {
             crate::say!("CUDA dense weights: {} MiB mapped from host RAM", mapped_bytes.get() >> 20);
         }
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, mapped_weight_bytes: mapped_bytes.get(), cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache_ram_margin: 0, mapped_weight_bytes: mapped_bytes.get(), cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, checkpoint_identity: Default::default(), bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -3297,7 +3378,7 @@ impl<'a> GpuModel<'a> {
         }
         // Also keep it among the parked states: the per-slot stash holds one system prompt, a caller that alternates
         // two would otherwise read each from scratch.
-        if let Some(mut pk) = self.snapshot_saved(self.cache_ram)? {
+        if let Some(mut pk) = self.snapshot_saved(self.park_snapshot_budget())? {
             pk.sys = true;
             self.insert_parked(pk);
         }
@@ -3317,6 +3398,10 @@ impl<'a> GpuModel<'a> {
             .collect()
     }
 
+    fn park_snapshot_budget(&self) -> usize {
+        crate::host_advisor::snapshot_budget(self.cache_ram, self.cache_ram_margin)
+    }
+
     /// Snapshot the current saved GPU state into a host-memory `Parked` record if it fits in `cache_ram`.
     fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> {
         let n = self.saved_ids.len();
@@ -3325,7 +3410,7 @@ impl<'a> GpuModel<'a> {
             crate::detail!("park: nothing to park ({} saved ids at position {}, windowed {})", n, self.saved_pos, self.windowed(self.cur));
             return Ok(None)
         }
-        let mut size = 0;
+        let mut size = n.saturating_mul(4);
         let mut p = Some(self);
         while let Some(q) = p {
             size += q.kv_bufs().iter().map(|(b, r)| b.len() / r * n).sum::<usize>() + q.slot().iter().map(|b| b.len()).sum::<usize>();
@@ -3371,7 +3456,7 @@ impl<'a> GpuModel<'a> {
     /// Copy the saved state to host memory, so a later request that continues it can take it back (`unpark`); the
     /// least recently parked states go when they exceed `cache_ram`.
     fn park(&mut self) -> anyhow::Result<()> {
-        if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
+        if let Some(pk) = self.snapshot_saved(self.park_snapshot_budget())? {
             self.insert_parked(pk);
             if self.prompt_cache_path.is_some() {
                 if let Err(e) = self.save_prompt_cache() {
@@ -3392,13 +3477,14 @@ impl<'a> GpuModel<'a> {
         {
             return Ok(());
         }
-        if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
+        if let Some(pk) = self.snapshot_saved(self.park_snapshot_budget())? {
             // A kept reply supersedes the state at the end of its history (`insert_parked` drops a state the new one
             // continues), but a next turn that renders the reply differently (reasoning dropped) continues only that
             // history: in memory the stash serves it, so the file keeps it too, as `save_slot` does. Parked after
             // the reply, so the reply does not drop it. Only when `cache_ram` holds both: the stash is parked last,
             // so it would push the reply out, and the reply is the state a turn that keeps it continues.
-            let stash = self.stash_parked(&pk)?.filter(|st| st.bytes() + pk.bytes() <= self.cache_ram);
+            let stash_budget = self.park_snapshot_budget().saturating_sub(pk.bytes().saturating_add(pk.ids.len().saturating_mul(4)));
+            let stash = self.stash_parked(&pk, stash_budget)?;
             self.insert_parked(pk);
             if let Some(st) = stash { self.insert_parked(st); }
             self.save_prompt_cache()?;
@@ -3406,32 +3492,54 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
-    fn prompt_cache_fingerprint(&self) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.m.cfg.n_layer.hash(&mut h);
-        self.m.cfg.n_embd.hash(&mut h);
-        self.m.cfg.n_vocab.hash(&mut h);
-        self.m.cfg.n_head.hash(&mut h);
-        self.m.cfg.n_head_kv.hash(&mut h);
-        self.m.cfg.head_dim.hash(&mut h);
-        self.m.cfg.ssm_d_inner.hash(&mut h);
-        self.m.cfg.ssm_d_state.hash(&mut h);
-        if let Some(q) = &self.qsa { q.ring[0].len().hash(&mut h); }
-        let mut p = Some(self);
-        while let Some(q) = p {
-            q.layers.len().hash(&mut h);
-            q.kv_bufs().len().hash(&mut h);
-            for (b, r) in q.kv_bufs() { (b.len() / r).hash(&mut h); }
-            p = q.next.as_deref();
+    fn prompt_cache_fingerprint(&self) -> anyhow::Result<String> {
+        // Only state represented by Parked may be saved. External draft
+        // state, adapters and RPC worker state require an explicit portable
+        // descriptor first; matching byte counts alone are not sufficient.
+        ensure!(self.rpc.is_empty() && self.m.loras.is_empty()
+            && self.tail().dflash.is_none() && self.tail().ext_draft.is_none()
+            && self.tail().drafts_off.is_none() && self.m.draft_model.is_none(),
+            "portable prompt-cache identity is unavailable for this state configuration");
+        let checkpoint = self.checkpoint_identity.get_or_init(|| {
+            let mut h = crate::identity::Sha256::new();
+            h.update(b"kitt-checkpoint/1");
+            self.m.w.g.hash_checkpoint(&mut h);
+            if let Some(aux) = self.m.w.aux_g {
+                h.update(b"aux");
+                aux.hash_checkpoint(&mut h);
+            } else { h.update(b"no-aux"); }
+            h.finish_hex()
+        });
+        let mut h = crate::identity::Sha256::new();
+        h.update(b"kitt-local-cache/2");
+        h.update(checkpoint.as_bytes());
+        h.update(format!("{}|{:?}", env!("CARGO_PKG_VERSION"), self.m.cfg).as_bytes());
+        // Use both recurrent buffer lengths and KV row lengths, including draft
+        // head state. Device-specific caches are not cross-engine checkpoints.
+        for q in self.parts() {
+            let modes = q.gpu.cache_layout_modes().context("backend has no certified local cache layout")?;
+            h.update(format!("{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}|{}",
+                q.gpu.name(), q.gpu.device(), modes, q.first, q.layers.len(),
+                q.slot_lens(), q.kv_bufs().iter().map(|(b,r)| b.len()/r).collect::<Vec<_>>(),
+                q.mtp.is_some()).as_bytes());
         }
-        h.finish()
+        Ok(h.finish_hex())
     }
 
     /// Save up to 4 most recent `Parked` states to `self.prompt_cache_path` atomically.
     pub fn save_prompt_cache(&self) -> anyhow::Result<()> {
         let Some(path) = &self.prompt_cache_path else { return Ok(()) };
         if self.parked.is_empty() { return Ok(()) }
-        self.write_states(path, &self.parked.iter().take(4).collect::<Vec<_>>())
+        let mut remaining = self.cache_ram;
+        let entries = self.parked.iter().filter(|p| {
+            if !p.ids.iter().all(|&id| (id as usize) < self.m.cfg.n_vocab) || !self.parked_fits(p) { return false }
+            let size = p.bytes().saturating_add(p.ids.len().saturating_mul(4));
+            if size > remaining { return false }
+            remaining -= size;
+            true
+        }).take(4).collect::<Vec<_>>();
+        if entries.is_empty() { return Ok(()); }
+        self.write_states(path, &entries)
     }
 
     /// Write `entries` to `path` (a temporary file renamed over it), in the format `read_states` reads.
@@ -3443,11 +3551,30 @@ impl<'a> GpuModel<'a> {
         let mut tmp = path.as_os_str().to_os_string();
         tmp.push(".tmp");
         let tmp = std::path::PathBuf::from(tmp);
-        let f = std::fs::File::create(&tmp)?;
-        let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
-        w.write_all(b"STRATAPC")?;
-        w.write_all(&1u32.to_le_bytes())?;
-        w.write_all(&self.prompt_cache_fingerprint().to_le_bytes())?;
+        let fp = self.prompt_cache_fingerprint()?;
+        ensure!((1..=4).contains(&entries.len()), "invalid cache entry count");
+        let mut size = 0usize;
+        for entry in entries {
+            ensure!(!entry.ids.is_empty() && entry.ids.len() <= self.ctx
+                && entry.ids.iter().all(|&id| (id as usize) < self.m.cfg.n_vocab)
+                && self.parked_fits(entry), "unsupported cache state");
+            size = size.checked_add(entry.bytes()).and_then(|n| n.checked_add(entry.ids.len().checked_mul(4)?)).context("cache size overflow")?;
+        }
+        ensure!(size <= self.cache_ram, "cache states exceed configured RAM budget");
+        let mut random = [0u8; 16];
+        getrandom::getrandom(&mut random).map_err(|e| anyhow::anyhow!("secure random: {e}"))?;
+        let mut name = tmp.as_os_str().to_os_string();
+        name.push(format!("-{}", u128::from_le_bytes(random)));
+        let tmp = std::path::PathBuf::from(name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
+        let f = opts.open(&tmp)?;
+        let cleanup = CacheTemp(tmp.clone());
+        let mut w = CacheWriter::new(std::io::BufWriter::with_capacity(1 << 20, f));
+        w.write_all(b"KITTPC02")?;
+        w.write_all(fp.as_bytes())?;
         w.write_all(&(entries.len() as u32).to_le_bytes())?;
         for pk in entries {
             w.write_all(&pk.owner.to_le_bytes())?;
@@ -3471,9 +3598,13 @@ impl<'a> GpuModel<'a> {
                 }
             }
         }
-        w.flush()?;
-        drop(w);
+        let (mut sink, digest) = w.finish();
+        sink.write_all(digest.as_bytes())?;
+        sink.flush()?;
+        sink.get_ref().sync_all()?;
+        drop(sink);
         std::fs::rename(&tmp, path)?;
+        drop(cleanup);
         Ok(())
     }
 
@@ -3489,6 +3620,7 @@ impl<'a> GpuModel<'a> {
         {
             bail!("{}: parent path {} is not a directory", path.display(), parent.display());
         }
+        self.prompt_cache_fingerprint()?;
         if !path.exists() {
             self.prompt_cache_path = Some(path.to_path_buf());
             return Ok(());
@@ -3520,83 +3652,90 @@ impl<'a> GpuModel<'a> {
 
     fn read_states_from(&self, path: &std::path::Path) -> anyhow::Result<Vec<Parked>> {
         use std::io::Read;
+        let metadata = std::fs::symlink_metadata(path)?;
+        ensure!(metadata.file_type().is_file(), "cache must be a regular file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(metadata.permissions().mode() & 0o077 == 0, "cache file must be private");
+        }
         let f = std::fs::File::open(path)?;
-        let file_len = f.metadata()?.len() as usize;
-        let mut r = std::io::BufReader::with_capacity(8 << 20, f);
+        let opened = f.metadata()?;
+        ensure!(opened.is_file(), "cache must be a regular file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(opened.permissions().mode() & 0o077 == 0, "cache file must be private");
+        }
+        let file_len = usize::try_from(opened.len())?;
+        // Include bounded metadata overhead for tokens and frame headers.
+        let max_file = self.cache_ram.saturating_add(self.ctx.saturating_mul(16)).saturating_add(1 << 20);
+        ensure!(file_len <= max_file && self.cache_ram > 0, "cache file exceeds configured RAM budget");
+        let mut r = CacheReader::new(std::io::BufReader::with_capacity(1 << 20, f));
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
-        ensure!(&magic == b"STRATAPC", "not a prompt cache file");
-        let mut u4 = [0u8; 4];
-        let mut u8b = [0u8; 8];
-        r.read_exact(&mut u4)?;
-        let ver = u32::from_le_bytes(u4);
-        ensure!(ver == 1, "unsupported prompt cache version {ver}");
-        r.read_exact(&mut u8b)?;
-        let fp = u64::from_le_bytes(u8b);
-        let expected_fp = self.prompt_cache_fingerprint();
-        ensure!(fp == expected_fp, "prompt cache fingerprint mismatch (model or --kv changed)");
-        r.read_exact(&mut u4)?;
-        let n_entries = u32::from_le_bytes(u4) as usize;
+        ensure!(&magic == b"KITTPC02", "unsupported cache format; use a new cache path");
+        let mut fp = [0u8; 64];
+        r.read_exact(&mut fp)?;
+        ensure!(fp.as_slice() == self.prompt_cache_fingerprint()?.as_bytes(), "cache checkpoint or layout mismatch");
+        let n_entries = read_cache_u32(&mut r)? as usize;
+        ensure!((1..=4).contains(&n_entries), "invalid cache entry count");
         let n_parts_expected = self.parts().count();
-        let mut loaded = Vec::new();
+        let mut remaining = self.park_snapshot_budget().min(file_len);
+        let mut loaded = Vec::with_capacity(n_entries);
         for _ in 0..n_entries {
-            r.read_exact(&mut u8b)?;
-            let owner = u64::from_le_bytes(u8b);
-            r.read_exact(&mut u4)?;
-            let n_ids = u32::from_le_bytes(u4) as usize;
-            if n_ids == 0 || n_ids > self.ctx {
-                bail!("cached sequence length {n_ids} is not in 1..={} (--ctx)", self.ctx);
-            }
+            let owner = read_cache_u64(&mut r)?;
+            let n_ids = read_cache_u32(&mut r)? as usize;
+            ensure!(n_ids > 0 && n_ids <= self.ctx, "invalid cached token count");
+            remaining = remaining.checked_sub(n_ids.checked_mul(4).context("token count overflow")?)
+                .context("cache states exceed configured RAM budget")?;
             let mut ids = Vec::with_capacity(n_ids);
             for _ in 0..n_ids {
-                r.read_exact(&mut u4)?;
-                ids.push(u32::from_le_bytes(u4));
+                let id = read_cache_u32(&mut r)?;
+                ensure!((id as usize) < self.m.cfg.n_vocab, "cached token outside vocabulary");
+                ids.push(id);
             }
-            r.read_exact(&mut u4)?;
-            let n_parts = u32::from_le_bytes(u4) as usize;
-            ensure!(n_parts == n_parts_expected, "prompt cache part count {n_parts} != {n_parts_expected}");
+            let n_parts = read_cache_u32(&mut r)? as usize;
+            ensure!(n_parts == n_parts_expected, "cache part count mismatch");
             let mut parts = Vec::with_capacity(n_parts);
-            for _ in 0..n_parts {
-                r.read_exact(&mut u8b)?;
-                let p0 = i64::from_le_bytes(u8b);
-                r.read_exact(&mut u8b)?;
-                let p1 = i64::from_le_bytes(u8b);
-                r.read_exact(&mut u4)?;
-                let n_slot = u32::from_le_bytes(u4) as usize;
-                let mut slot = Vec::with_capacity(n_slot);
-                for _ in 0..n_slot {
-                    r.read_exact(&mut u8b)?;
-                    let len = u64::from_le_bytes(u8b) as usize;
-                    ensure!(len <= file_len, "truncated or corrupt");
-                    let mut buf = vec![0u8; len];
-                    r.read_exact(&mut buf)?;
-                    slot.push(buf);
-                }
-                r.read_exact(&mut u4)?;
-                let n_kv = u32::from_le_bytes(u4) as usize;
-                let mut kv = Vec::with_capacity(n_kv);
-                for _ in 0..n_kv {
-                    r.read_exact(&mut u8b)?;
-                    let len = u64::from_le_bytes(u8b) as usize;
-                    ensure!(len <= file_len, "truncated or corrupt");
-                    let mut buf = vec![0u8; len];
-                    r.read_exact(&mut buf)?;
-                    kv.push(buf);
-                }
+            for m in self.parts() {
+                let p0 = read_cache_u64(&mut r)? as i64;
+                let p1 = read_cache_u64(&mut r)? as i64;
+                ensure!([p0, p1].iter().all(|&id| id == -1 || (id >= 0 && (id as usize) < self.m.cfg.n_vocab)),
+                    "invalid recurrent token state");
+                let slot_sizes = m.slot_lens();
+                let kv_sizes = m.kv_bufs().iter().map(|(b,rows)| (b.len()/rows).checked_mul(n_ids)
+                    .context("cache KV size overflow")).collect::<anyhow::Result<Vec<_>>>()?;
+                let slot = read_cache_buffers(&mut r, &slot_sizes, &mut remaining)?;
+                let kv = read_cache_buffers(&mut r, &kv_sizes, &mut remaining)?;
                 parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
             }
             loaded.push(Parked { ids, owner, parts, sys: false });
         }
+        let (mut source, digest) = r.finish();
+        let mut expected = [0u8; 64];
+        source.read_exact(&mut expected)?;
+        ensure!(expected.as_slice() == digest.as_bytes(), "cache integrity mismatch");
+        ensure!(source.read(&mut [0u8; 1])? == 0, "trailing bytes in cache file");
         Ok(loaded)
     }
 
     /// The stash that `pk` (a snapshot of the saved state) continues, the history before a kept reply, as a parked
     /// state of its own: its KV rows are `pk`'s first ones. None when the saved state does not continue the stash.
     /// ponytail: a second state with its KV rows again; a stash-only record would be smaller.
-    fn stash_parked(&self, pk: &Parked) -> anyhow::Result<Option<Parked>> {
+    fn stash_parked(&self, pk: &Parked, cap: usize) -> anyhow::Result<Option<Parked>> {
         let Some(s) = self.sys.as_ref().filter(|s| self.sys_owner == self.saved_owner && s.3.len() < pk.ids.len() && pk.ids.starts_with(&s.3))
             else { return Ok(None) };
         let n = s.3.len();
+        let mut size = n.saturating_mul(4);
+        let mut q = Some(self);
+        while let Some(part) = q {
+            let stash = part.sys.as_ref().context("stash missing in a part")?;
+            size = size.saturating_add(stash.0.iter().map(Vec::len).sum::<usize>());
+            size = size.saturating_add(part.kv_bufs().iter().map(|(b, r)| b.len() / r * n).sum::<usize>());
+            q = part.next.as_deref();
+        }
+        if size > cap { return Ok(None); }
         let (mut parts, mut p) = (vec![], Some(self));
         while let Some(q) = p {
             let s = q.sys.as_ref().context("stash missing in a part")?;
@@ -3613,10 +3752,11 @@ impl<'a> GpuModel<'a> {
         ensure!(self.rpc.is_empty(), "saving a slot does not work with --rpc");
         ensure!(s < self.slots().max(1), "no slot {s}");
         self.use_slot(s);
-        let pk = self.snapshot_saved(usize::MAX)?.context("the slot holds no cached prompt")?;
+        let pk = self.snapshot_saved(self.park_snapshot_budget())?.context("the slot holds no cached prompt within RAM budget")?;
         // The stash the saved state continues (the history before a kept reply) goes too, so a restored slot can
         // also answer that history again (a regenerate).
-        let stash = self.stash_parked(&pk)?;
+        let budget = self.park_snapshot_budget().saturating_sub(pk.bytes().saturating_add(pk.ids.len().saturating_mul(4)));
+        let stash = self.stash_parked(&pk, budget)?.filter(|st| st.bytes().saturating_add(st.ids.len().saturating_mul(4)) <= budget);
         self.write_states(path, &[Some(&pk), stash.as_ref()].into_iter().flatten().collect::<Vec<_>>())?;
         Ok((pk.ids.len(), std::fs::metadata(path)?.len()))
     }
@@ -4831,6 +4971,7 @@ impl<'a> GpuModel<'a> {
                 if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
                 return Ok((toks, next, n));
             }
+            if let Some(ng) = self.ngram.as_mut() { ng.discard_proposal(); }
             let (toks, next, rw) = self.dflash_spec_step(t, smp)?;
             if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
             return Ok((toks, next, rw));
@@ -4904,6 +5045,7 @@ impl<'a> GpuModel<'a> {
     /// with zero GPU overhead. When `m > 0` draft tokens are proposed, verifies `[t, draft..]` in a single pass and
     /// rolls back any rejected suffix via `rollback_tokens`.
     pub fn ngram_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32)> {
+        let started = std::time::Instant::now();
         let max_draft = if self.has_delta() && self.nsnap == 0 {
             0
         } else {
@@ -4911,16 +5053,19 @@ impl<'a> GpuModel<'a> {
         };
         let room = self.ctx.saturating_sub(self.pos + 1).min(max_draft);
         let draft = match self.ngram.as_mut() {
-            Some(ng) if room > 0 => ng.draft(t, room),
+            Some(ng) if room > 0 => ng.draft_standalone(t, room),
             _ => Vec::new(),
         };
         if draft.is_empty() {
-            if let Some(ng) = self.ngram.as_mut() { ng.accept(&[t]); }
             let next = if smp.temp <= 0.0 {
                 self.step_greedy(t)?
             } else {
                 self.step_sampled(t, smp)?
             };
+            if let Some(ng) = self.ngram.as_mut() {
+                ng.observe_round(started.elapsed(), 0);
+                ng.accept(&[t]);
+            }
             return Ok((vec![t], next));
         }
         let m = draft.len();
@@ -4940,9 +5085,59 @@ impl<'a> GpuModel<'a> {
         }
         toks.truncate(n + 1);
         if let Some(ng) = self.ngram.as_mut() {
+            ng.observe_round(started.elapsed(), n);
             ng.accept(&toks);
         }
         Ok((toks, next))
+    }
+
+    /// Narrow experimental scope until batched kernel parity is proven for other
+    /// state layouts. Only plain attention, one device, and no second draft head.
+    pub fn supports_constrained_ngram(&self) -> bool {
+        self.ngram.is_some() && self.next.is_none() && self.rpc.is_empty()
+            && self.mtp.is_none() && !self.has_dflash() && !self.has_ext_draft()
+            && !self.has_delta() && self.ple_ring.is_none() && self.qsa.is_none()
+            && !self.windowed(self.cur) && self.rope_offset == 0
+    }
+
+    /// Select a bounded n-gram prefix with full masked logits rather than the
+    /// unconstrained GPU argmax. The caller commits only tokens actually emitted.
+    pub fn constrained_ngram_step(&mut self, t: u32, smp: &mut Sampler, cap: usize, eos: &[u32])
+        -> anyhow::Result<(Vec<u32>, u32)>
+    {
+        anyhow::ensure!(self.supports_constrained_ngram(), "unsupported constrained speculative state");
+        let room = self.ctx.saturating_sub(self.pos + 1).min(self.tmax().saturating_sub(1)).min(cap).min(3);
+        let mut draft = self.ngram.as_mut().map_or_else(Vec::new, |ng| ng.draft(t, room));
+        // EOS is selected by the verifier, never fed as a draft.
+        if let Some(i) = draft.iter().position(|x| eos.contains(x) || *x as usize >= self.m.cfg.n_vocab) { draft.truncate(i); }
+        if draft.is_empty() {
+            let next = smp.pick_mut(&mut self.step(t)?)? as u32;
+            return Ok((vec![t], next));
+        }
+        let start = self.pos;
+        let offered = draft.len();
+        let mut toks = Vec::with_capacity(offered + 1);
+        toks.push(t);
+        toks.extend_from_slice(&draft);
+        let mut rows = self.verify_flat(&toks)?;
+        let (accepted, next) = match crate::grammar::verify_greedy_prefix(smp, &draft, &mut rows, self.m.cfg.n_vocab) {
+            Ok(x) => x,
+            Err(err) => { self.rollback_tokens(start, 1, &toks)?; return Err(err); }
+        };
+        self.drafts.0 += offered;
+        self.drafts.1 += accepted;
+        if accepted < offered { self.rollback_tokens(start, accepted + 1, &toks)?; }
+        toks.truncate(accepted + 1);
+        Ok((toks, next))
+    }
+
+    /// Stop strings may terminate before the accepted draft ends. Rewind those
+    /// unseen positions and do not train the n-gram cache on unseen output.
+    pub fn finish_constrained_ngram(&mut self, toks: &[u32], emitted: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(emitted > 0 && emitted <= toks.len() && self.pos >= toks.len(), "invalid constrained commit");
+        if emitted < toks.len() { self.rollback_tokens(self.pos - toks.len(), emitted, toks)?; }
+        if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks[..emitted]); }
+        Ok(())
     }
 
     /// Force-feed `tokens` sequentially while keeping `MtpHead` (`row` / `pend` / `pos`) and `NgramDrafter`

@@ -1755,6 +1755,7 @@ mod tests {
 
     impl Backend for StubBackend {
         fn name(&self) -> &'static str { "stub" }
+        fn cache_layout_modes(&self) -> Option<(u32, u32)> { Some((0, 0)) }
         fn device(&self) -> String { "stub".into() }
         fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
             let len = bytes.max(1);
@@ -2268,7 +2269,7 @@ mod tests {
         gm.save_reply_state(0).unwrap();
         (gm.saved_ids, gm.saved_owner, gm.reply_kept) = (vec![1, 2, 3, 4, 5], gm.owner, true);
         let reply = gm.snapshot_saved(usize::MAX).unwrap().unwrap();
-        let stash = gm.stash_parked(&reply).unwrap().unwrap();
+        let stash = gm.stash_parked(&reply, usize::MAX).unwrap().unwrap();
         gm.cache_ram = reply.bytes() + stash.bytes() - 1;
         gm.sync_saved_to_prompt_cache().unwrap();
         assert!(gm.parked.iter().any(|p| p.ids == [1, 2, 3, 4, 5]), "the kept reply's state must stay parked");

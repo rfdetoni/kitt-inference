@@ -1297,6 +1297,7 @@ impl Backend for Gpu {
     }
 
     fn name(&self) -> &'static str { "hip" }
+    fn cache_layout_modes(&self) -> Option<(u32, u32)> { Some((self.kv_k_mode, self.kv_v_mode)) }
 
     fn device(&self) -> String { self.hip.device_name(self.device as i32) }
 

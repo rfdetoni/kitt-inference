@@ -142,7 +142,7 @@ fn executable_reports_fork_identity() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim(),
-        "kitt-inference 0.1.0"
+        concat!("kitt-inference ", env!("CARGO_PKG_VERSION"))
     );
 }
 
@@ -1213,6 +1213,26 @@ fn serve_without_a_model() {
     assert_eq!(props["server_id"].as_str().unwrap().len(), 36);
     assert_eq!(props["boot_id"].as_str().unwrap().len(), 36);
     assert!(req("GET", "/metrics", "root-0123456789abcdef").1.contains("kitt_inference_up"));
+    for path in ["/.well-known/oecp", "/v1/oecp/capabilities"] {
+        assert!(req("GET", path, "wrong").0.contains("401"));
+        let (status, body) = req("GET", path, "acme-0123456789abcdef");
+        assert!(status.contains("200"));
+        let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(doc["models"], serde_json::json!([]));
+        assert_eq!(doc["supported_levels"], serde_json::json!([]));
+        assert_eq!(doc["engine"]["server_id"], props["server_id"]);
+        assert_eq!(doc["engine"]["boot_id"], props["boot_id"]);
+        assert!(req("POST", path, "root-0123456789abcdef").0.contains("404"));
+    }
+    assert!(req("GET", "/v1/oecp/stats", "wrong").0.contains("401"));
+    assert!(req("GET", "/v1/oecp/stats", "acme-0123456789abcdef").0.contains("403"));
+    let (status, body) = req("GET", "/v1/oecp/stats", "root-0123456789abcdef");
+    assert!(status.contains("200"));
+    let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc["requests_total"], 0);
+    assert!(doc["spec"]["verify_rows"].is_null());
+    assert!(req("POST", "/v1/oecp/stats", "root-0123456789abcdef").0.contains("404"));
+    assert!(req("POST", "/v1/oecp/verify_batch", "root-0123456789abcdef").0.contains("404"));
     assert!(get("GARBAGE\r\n\r\n").0.contains("400"));
     let far = dir.join("unavailable.gguf");
     std::fs::write(&far, b"GGUFjunk").unwrap();
@@ -2142,6 +2162,17 @@ fn tokenized_fixture_loads_and_sse_emits_timings_once_with_include_usage() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
+    let (status, doc) = req_http("GET", "/.well-known/oecp", None);
+    assert!(status.contains("200"), "{status} {doc}");
+    let cap: serde_json::Value = serde_json::from_str(&doc).unwrap();
+    assert_eq!(cap["models"][0]["model_id"], "tiny");
+    assert_eq!(cap["models"][0]["architecture"], "qwen3");
+    assert_eq!(cap["models"][0]["max_context"], 512);
+    assert_eq!(cap["models"][0]["tokenizer"]["vocab_size"], tok.vocab_size());
+    assert_eq!(cap["models"][0]["tokenizer"]["probe_token_ids"], serde_json::json!(
+        tok.encode_special("oecp tokenizer probe 0123456789 Αθήνα 東京 🚀\n\t", false).unwrap()));
+    assert_eq!(cap["supported_levels"], serde_json::json!([]));
+
     let body = serde_json::json!({
         "model": "tiny",
         "messages": [{"role": "user", "content": "OK"}],
@@ -2175,6 +2206,13 @@ fn tokenized_fixture_loads_and_sse_emits_timings_once_with_include_usage() {
     assert!(st_stats.contains("200"), "{st_stats}");
     let encoded = stats_body.lines().find_map(|line| line.strip_prefix("kitt_inference_retokenized_tokens_total ").and_then(|v| v.parse::<u64>().ok())).unwrap();
     assert!(encoded > 0);
+    let (status, doc) = req_http("GET", "/v1/oecp/stats", None);
+    assert!(status.contains("200"), "{status} {doc}");
+    let counts: serde_json::Value = serde_json::from_str(&doc).unwrap();
+    let prom = |name: &str| stats_body.lines()
+        .find_map(|line| line.strip_prefix(name).and_then(|v| v.parse::<u64>().ok())).unwrap();
+    assert_eq!(counts["requests_total"], prom("kitt_inference_requests_total "));
+    assert_eq!(counts["prefill_tokens_total"], prom("kitt_inference_prompt_tokens_total ").saturating_sub(prom("kitt_inference_cached_prompt_tokens_total ")));
 
     let create = serde_json::json!({"model": "tiny", "request_id": "create"}).to_string();
     let (status, response) = req_http("POST", "/v1/sessions", Some(&create));

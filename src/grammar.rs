@@ -845,6 +845,22 @@ impl Constraint {
     }
 }
 
+/// Verify a deterministic draft against the same row-by-row constrained picker as
+/// serial decode. Only the matching prefix and its first correction/bonus advance
+/// the sampler; no rejected draft token reaches the grammar or penalty history.
+pub fn verify_greedy_prefix(smp: &mut crate::ops::Sampler, draft: &[u32], rows: &mut [f32], vocab: usize)
+    -> anyhow::Result<(usize, u32)>
+{
+    anyhow::ensure!(smp.temp == 0.0 && smp.limit.is_some(), "constrained verify requires greedy constrained sampling");
+    anyhow::ensure!(vocab > 0 && draft.len().checked_add(1).and_then(|n| n.checked_mul(vocab)) == Some(rows.len()),
+        "invalid constrained verify shape");
+    for (i, row) in rows.chunks_exact_mut(vocab).enumerate() {
+        let picked = smp.pick_mut(row)? as u32;
+        if draft.get(i).copied() != Some(picked) { return Ok((i, picked)); }
+    }
+    unreachable!("the final row has no proposal")
+}
+
 /// The greedy choice of the separate model forwards: their argmax (the last of equal logits) unchanged without a
 /// constraint, else after it, and the constraint follows the token.
 pub fn greedy(lim: &mut Option<Constraint>, logits: &mut [f32]) -> u32 {
@@ -860,6 +876,58 @@ pub fn greedy(lim: &mut Option<Constraint>, logits: &mut [f32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn greedy_verify_masks_illegal_draft_and_does_not_advance_rejected_suffix() {
+        let g = Arc::new(Grammar::parse("root ::= \"{}\"").unwrap());
+        let bytes = Arc::new(vec![b"{".to_vec(), b"}".to_vec(), b"x".to_vec(), vec![]]);
+        let mut smp = crate::ops::Sampler::greedy();
+        smp.limit = Some(Constraint { bias: vec![], gram: Some(Matcher { stacks: g.start(), g, part: vec![], bytes }), eos: vec![3], wait: None });
+        // Anchor already picked, grammar now needs a closing brace. The first
+        // proposal is illegal and highest-scoring; row 1 must never be sampled.
+        smp.note(0);
+        let mut logits = [0., 1., 9., 0., 0., 0., 0., 10., 0., 0., 0., 10.];
+        assert_eq!(verify_greedy_prefix(&mut smp, &[2, 3], &mut logits, 4).unwrap(), (0, 1));
+        assert_eq!(smp.hist, [0, 1]);
+        assert!(smp.limit.as_ref().unwrap().allows(3));
+        assert!(!smp.limit.as_ref().unwrap().allows(2));
+    }
+
+    #[test]
+    fn greedy_verify_matches_valid_prefix_and_bonus() {
+        let g = Arc::new(Grammar::parse("root ::= \"{}\"").unwrap());
+        let bytes = Arc::new(vec![b"{".to_vec(), b"}".to_vec(), b"x".to_vec(), vec![]]);
+        let mut smp = crate::ops::Sampler::greedy();
+        smp.limit = Some(Constraint { bias: vec![], gram: Some(Matcher { stacks: g.start(), g, part: vec![], bytes }), eos: vec![3], wait: None });
+        smp.note(0);
+        let mut logits = [0., 1., 9., 0., 0., 0., 5., 10.];
+        assert_eq!(verify_greedy_prefix(&mut smp, &[1], &mut logits, 4).unwrap(), (1, 3));
+        assert_eq!(smp.hist, [0, 1, 3]);
+        assert!(verify_greedy_prefix(&mut smp, &[], &mut [], 4).is_err());
+    }
+
+    #[test]
+    fn greedy_verify_respects_bias_and_penalties_like_serial_picker() {
+        let constraint = || Constraint { bias: vec![(1, 2.0)], gram: None, eos: vec![], wait: None };
+        let sampler = || {
+            let mut smp = crate::ops::Sampler::greedy();
+            smp.limit = Some(constraint());
+            smp.presence = 2.0;
+            smp.note(0);
+            smp
+        };
+        let mut serial = sampler();
+        let rows = [5., 4., 1., 0., 3., 5.];
+        let mut speculative = sampler();
+        let mut actual = rows;
+        let a = serial.pick(&rows[..3]).unwrap();
+        let b = serial.pick(&rows[3..]).unwrap();
+        assert_eq!((a, b), (1, 2));
+        assert_eq!(verify_greedy_prefix(&mut speculative, &[a as u32], &mut actual, 3).unwrap(), (1, b as u32));
+        assert_eq!(speculative.hist, serial.hist);
+        speculative.temp = 0.5;
+        assert!(verify_greedy_prefix(&mut speculative, &[], &mut [0., 1., 2.], 3).is_err());
+    }
 
     /// `after_think`: inside the think block every token goes; from `</think>` on the grammar holds.
     #[test]

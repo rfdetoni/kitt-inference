@@ -988,7 +988,10 @@ impl Engine {
                                     self.mtp = Some(g.k);
                                     self.chunk = Some(ChunkArg::Fixed(chunk));
                                     let cap_room_mb = cap_room_mb.map(|room| room.saturating_sub(g.mapped_weight_bytes.div_ceil(1 << 20)));
-                                    g.cache_ram = resolve_cache_ram_mb(self.cache_ram, cap_room_mb, memory::available_ram(), self.ram_margin, false) << 20;
+                                    let avail = memory::available_ram();
+                                    g.cache_ram = resolve_cache_ram_mb(self.cache_ram, cap_room_mb, avail, self.ram_margin, false) << 20;
+                                    g.cache_ram_margin = self.ram_margin.saturating_mul(1 << 20);
+                                    if g.cache_ram > 0 { kitt_inference::host_advisor::start(avail); }
                                     g.short = self.short.unwrap_or(32);
                                     say!("{label}: native GPU forward, KV {kt}/{vt}, draft length {}", g.k);
                                     return Ok(Runner::Gpu(Box::new(g)));
@@ -1219,16 +1222,19 @@ impl Engine {
         settings(self, self.chunk(), mtp, cache_mb);
         g.short = short;
         g.cache_ram = cache_mb << 20;
+        g.cache_ram_margin = self.ram_margin.saturating_mul(1 << 20);
         if let Some(p) = &self.prompt_cache {
             if g.cache_ram == 0 {
                 let cap_mb = resolve_cache_ram_mb(None, cap_room_mb, avail, self.ram_margin, false);
                 g.cache_ram = cap_mb << 20;
             }
+            if g.cache_ram > 0 { kitt_inference::host_advisor::start(avail); }
             let path = prompt_cache_path(p, model);
             if let Err(e) = g.load_prompt_cache(&path) {
                 say!("warning: could not load prompt cache {}: {e:#}", path.display());
             }
         }
+        if g.cache_ram > 0 { kitt_inference::host_advisor::start(avail); }
         Ok(Runner::Gpu(Box::new(g)))
     }
     /// Connect to the `--rpc` workers and load the first layers on them, split with the local devices `bk` by
@@ -3935,6 +3941,21 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         }
                         Ok(_) if who.is_none() =>
                             return reply(json!({"error": {"message": "missing or wrong API key", "type": "invalid_api_key"}}), "401 Unauthorized"),
+                        Ok(r) if r.method == "GET" && matches!(r.path.split('?').next(), Some("/.well-known/oecp" | "/v1/oecp/capabilities" | "/v1/oecp/stats")) => {
+                            if !k.read().unwrap().any() && !serve::host_ok(&r.host, &a, &allowed) {
+                                return reply(json!({"error": {"code": 2, "name": "OECP_ERR_INVALID_ARG", "message": "host is not allowed"}}), "403 Forbidden");
+                            }
+                            let stats = r.path.split('?').next() == Some("/v1/oecp/stats");
+                            if stats && !who.as_ref().is_some_and(|who| who.admin) {
+                                return reply(json!({"error": {"code": 2, "name": "OECP_ERR_INVALID_ARG", "message": "admin authorization required"}}), "403 Forbidden");
+                            }
+                            let body = {
+                                let st = st.lock().unwrap();
+                                if stats { serve::oecp::stats(&st) }
+                                else { serve::oecp::capabilities(&st, &identity.server_id, &identity.boot_id) }
+                            };
+                            return reply(body, "200 OK");
+                        }
                         Ok(r) if r.method == "GET" && r.path == "/v1/status" && (k.read().ok().is_some_and(|keys| keys.any()) || serve::host_ok(&r.host, &a, &allowed)) => {
                             let (state, active, capacity) = {
                                 let Ok(g) = st.lock() else {
@@ -5454,8 +5475,10 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     let result = (|| -> anyhow::Result<(Vec<u32>, bool)> {
     let track_think = budget > 0 || smp.think_temp.is_some() || smp.answer_temp.is_some();
     smp.temp = smp.phase_temp(in_think, base_temp);
-    // With a logit_bias or grammar every token is picked from the logits here: no speculation, no argmax on the GPU.
+    // Constraints must use the host picker; experimental n-gram verification uses full rows.
     let free = smp.limit.is_none();
+    let constrained_spec = !free && !track_think && !mtp && smp.temp == 0.0
+        && std::env::var("KITT_INFERENCE_EXPERIMENTAL_CONSTRAINED_SPEC").is_ok_and(|v| v == "1");
     // A token's text out (once it ends on a whole character), tracking the think block for the budget; true: stop.
     macro_rules! out_text { () => {{
         let s = tok.decode(&out[start..])?;
@@ -5497,7 +5520,15 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             && !tok.decode(&fed[fed.len().saturating_sub(4)..])?.ends_with(char::is_whitespace) {
             g.mark_reply(fed.len(), row)?;
         }
+        let mut constrained_batch = false;
         let toks = match r {
+            Runner::Gpu(g) if constrained_spec && g.supports_constrained_ngram() => {
+                let cap = n - out.len() - usize::from(!first);
+                let (toks, nx) = g.constrained_ngram_step(next, smp, cap, &eos)?;
+                ahead = Some(nx);
+                constrained_batch = true;
+                toks
+            }
             Runner::Gpu(g) if free && mtp && g.ngram.is_some() && n - out.len() > g.k + 1 => {
                 let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;
                 (ahead, row) = (Some(nx), rw);
@@ -5534,17 +5565,29 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             Runner::Slot(_) => { feed = true; vec![next] }
             _ => { logits = r.step(next)?; vec![next] }
         };
-        fed.extend_from_slice(&toks);
+        let mut emitted = usize::from(first);
+        if !constrained_batch { fed.extend_from_slice(&toks); }
         macro_rules! feed { () => { if std::mem::take(&mut feed) { match r {
             Runner::Slot(c) if free && smp.temp <= 0.0 => ahead = Some(c.step(next, false)?.0),
             _ => logits = r.step(next)?,
         } } } }
-        for t in toks.into_iter().skip(first as usize) {
+        for &t in toks.iter().skip(first as usize) {
             if out.len() == n { break; }
             if eos.contains(&t) { fed_eos = true; stopped = true; break 'outer; }
             out.push(t);
+            emitted += 1;
             term::decoded(1);
-            if out_text!() { stopped = true; if feed { r.step(next)?; } break 'outer; }
+            if out_text!() {
+                stopped = true;
+                if feed { r.step(next)?; }
+                if constrained_batch { break; }
+                break 'outer;
+            }
+        }
+        if constrained_batch {
+            if let Runner::Gpu(g) = r { g.finish_constrained_ngram(&toks, emitted)?; }
+            fed.extend_from_slice(&toks[..emitted]);
+            if stopped { break 'outer; }
         }
         feed!();
         if budget > 0 && in_think && !saw_close && out.len() >= budget && out.len() < n {
@@ -6439,6 +6482,8 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
             _ => ("cpu".into(), String::new(), engine.ctx, 1),
         };
         st.own = matches!(r, Runner::Own(_));
+        st.oecp_arch = Some(arch.to_owned());
+        st.oecp_tokenizer = serve::oecp::tokenizer_descriptor(&tok);
         st.model_fingerprint = Some(semantic_model_fingerprint(&g, aux_g.as_ref(), if st.own { Template::Xml } else { tpl }, jinja.is_some(), &engine, st.ctx, st.slots, st.own));
         if !st.own && st.ctx > 0 && engine.prompt_cache.is_none() && s.slot_dir.is_none() {
             let mut epoch = [0; 24];

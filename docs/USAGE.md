@@ -273,7 +273,13 @@ flags work with the Qwen-family models only.
 - Drafts pay only when most experts are in VRAM. With CPU experts on most tokens, `--mtp 1` decodes slower than no
   drafts.
 - Drafts keep the sampling distribution. Greedy output can differ at a near tie. A request with a grammar or a logit
-  bias runs without drafts.
+  bias runs without drafts by default.
+- Experimental `KITT_INFERENCE_EXPERIMENTAL_CONSTRAINED_SPEC=1`: with `--spec-type` and greedy sampling,
+  the general single-GPU text model can verify up to three n-gram candidates using the full logits, applying the
+  same grammar, bias and penalty picker as serial generation. It commits only emitted tokens and rewinds rejected
+  positions. MTP, external draft heads, recurrent or special cache states, split devices, sampled generation and
+  phase-dependent reasoning stay on the existing constrained path. Backend token parity and throughput require
+  measurement on real hardware; this path is intentionally not enabled by default.
 - `--draft-model` takes a DFlash or DFlash2 draft made for this target, or a smaller model with the same vocabulary. It
   replaces the target's own MTP head. A DFlash file that does not fit the target is refused. `--mtp N` caps the drafts
   per step (default 4, or the block size minus one for DFlash).
@@ -464,6 +470,18 @@ in [MODELS.md](MODELS.md).
 - The slot endpoints and `/v1/vram` answer 501. `calibrate` measures their prefill chunk only.
 
 ## Prompt caching
+
+Optional disk prompt caching uses the KITT-local `KITTPC02` format. It binds
+the snapshot to all mapped checkpoint bytes (including PLE and auxiliary files),
+actual K/V encoding, backend/device, recurrent-state layout and engine version.
+The first opt-in disk-cache initialization hashes the checkpoint; it can take
+time on large files. In-memory caching has no such cost. Old cache files are
+not upgraded automatically; choose a new cache path to avoid overwriting them.
+Files contain private token history, must be private on Unix and have bounded,
+integrity-checked payloads. LoRA, external draft engines, DFlash, RPC and vision
+state without an exact portable descriptor do not qualify for disk restore.
+This is a local-format checkpoint, not OECP L2 or a cross-engine state transfer:
+no remote transfer or cross-device numerical parity is claimed.
 
 When a request repeats the previous request's messages and adds new ones, only the new part is prefilled. The reply
 reports it as `usage.prompt_tokens_details.cached_tokens`.
