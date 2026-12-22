@@ -927,6 +927,7 @@ struct LookupGate {
     plain_ns: Option<u64>,
     sample_clock: u8,
     misses: u8,
+    loss_streak: u8,
 }
 
 impl LookupGate {
@@ -971,19 +972,32 @@ impl LookupGate {
         }
     }
 
-    /// Compare elapsed time per committed token against a smoothed scalar round.
+    /// Compare elapsed time per committed token against measured scalar rounds.
     /// Only standalone lookup reports costs; hybrid backends are not comparable.
     fn observe(&mut self, elapsed_ns: u64, drafted: usize, accepted: usize) -> bool {
         if elapsed_ns == 0 { return false; }
         if drafted == 0 {
-            self.plain_ns = Some(self.plain_ns.map_or(elapsed_ns, |old|
-                (old - old / 8).saturating_add(elapsed_ns / 8)));
+            self.plain_ns = Some(self.plain_ns.map_or(elapsed_ns, |old| {
+                // A paused or preempted scalar sample must not hide expensive
+                // drafts for the rest of this response.
+                let sample = elapsed_ns.clamp((old / 2).max(1), old.saturating_mul(2));
+                ((u128::from(old) * 7 + u128::from(sample)) / 8) as u64
+            }));
             return false;
         }
-        self.plain_ns.is_some_and(|plain| {
-            // Require a meaningful loss before interrupting speculative decode.
-            u128::from(elapsed_ns) * 10 > u128::from(plain) * 11 * (accepted.min(drafted) as u128 + 1)
-        })
+        let Some(plain) = self.plain_ns else { return false };
+        let cost = u128::from(elapsed_ns);
+        let comparable = u128::from(plain) * (accepted.min(drafted) as u128 + 1);
+        if cost * 10 <= comparable.saturating_mul(11) {
+            self.loss_streak = 0;
+            return false;
+        }
+        // Tolerate one modest timing outlier; an unmistakable 50%+ loss
+        // or two moderate losses still reduce the speculative depth.
+        self.loss_streak += 1;
+        let expensive = self.loss_streak >= 2 || cost * 2 > comparable.saturating_mul(3);
+        if expensive { self.loss_streak = 0; }
+        expensive
     }
 }
 
@@ -1422,6 +1436,19 @@ mod tests {
         assert!(gate.observe(5000, 4, 2));
         gate.feedback(4, 2, true);
         assert_eq!(gate.limit(8), 0);
+    }
+
+    #[test]
+    fn lookup_gate_resists_noise_but_backs_off_repeated_real_losses() {
+        let mut gate = LookupGate::default();
+        assert!(!gate.observe(1000, 0, 0));
+        assert!(!gate.observe(1_000_000, 0, 0)); // preempted scalar sample
+        assert_eq!(gate.plain_ns, Some(1125));
+        assert!(!gate.observe(2_600, 3, 1)); // 15.6% loss: one outlier
+        assert!(!gate.observe(2_000, 3, 1)); // recovery resets evidence
+        assert!(!gate.observe(2_600, 3, 1));
+        assert!(gate.observe(2_600, 3, 1)); // sustained degradation
+        assert_eq!(gate.loss_streak, 0);
     }
 
     #[test]

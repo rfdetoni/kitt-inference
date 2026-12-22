@@ -91,12 +91,14 @@ fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else 
 
 mod arena;
 mod host_share;
+mod parked_kv;
 mod prefill;
 pub mod pf_prof;
 pub mod rpc;
 mod xkv;
 
 use host_share::{HOST_BLOCKS, HostShare};
+use parked_kv::KvCopy;
 
 /// A tensor `GpuModel::load_part` never uploads: the PLE table stays on the CPU.
 fn cpu_only(name: &str) -> bool { name == "per_layer_token_embd.weight" }
@@ -271,10 +273,38 @@ struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy>, sys: bool }
 
 /// One part's share of a parked state: its history ring position, saved slot buffers and KV rows.
 #[derive(Clone)]
-struct PartCopy { ple_prev: [i64; 2], slot: Vec<Vec<u8>>, kv: Vec<Vec<u8>> }
+struct PartCopy { ple_prev: [i64; 2], slot: Vec<Vec<u8>>, kv: Vec<KvCopy> }
 
 impl Parked {
-    fn bytes(&self) -> usize { self.parts.iter().flat_map(|p| p.slot.iter().chain(&p.kv)).map(Vec::len).sum() }
+    fn bytes(&self) -> usize {
+        self.parts.iter().map(|p| p.slot.iter().map(Vec::len).sum::<usize>()
+            + p.kv.iter().map(KvCopy::len).sum::<usize>()).sum()
+    }
+
+    fn memory_bytes(&self, pages: &mut std::collections::HashSet<*const [u8]>) -> usize {
+        use std::mem::size_of;
+        let metadata = size_of::<Self>() + self.ids.capacity() * size_of::<u32>()
+            + self.parts.capacity() * size_of::<PartCopy>();
+        self.parts.iter().fold(metadata, |n, p| {
+            n.saturating_add(p.slot.capacity() * size_of::<Vec<u8>>())
+                .saturating_add(p.kv.capacity() * size_of::<KvCopy>())
+                .saturating_add(p.slot.iter().map(Vec::capacity).sum::<usize>())
+                .saturating_add(p.kv.iter().map(|k| k.memory_bytes(pages)).sum::<usize>())
+        })
+    }
+
+    fn common_prefix(&self, other: &Parked) -> usize {
+        if self.owner != other.owner || !self.same_shape(other) { return 0; }
+        self.ids.iter().zip(&other.ids).take_while(|(a,b)| a == b).count()
+    }
+
+    fn share_prefix(&mut self, other: &mut Parked) -> usize {
+        let rows = self.common_prefix(other);
+        if rows == 0 { return 0; }
+        let n = self.ids.len();
+        self.parts.iter_mut().zip(&mut other.parts).flat_map(|(a,b)| a.kv.iter_mut().zip(&mut b.kv))
+            .map(|(a,b)| { let bytes = (a.len() / n) * rows; a.share_prefix(b, bytes) }).sum()
+    }
 
     /// Whether two states hold the same buffers. A draft head present or set aside changes which the model has, so a
     /// state parked with one must not replace or shadow a state parked without it. Slot buffers are whole copies and
@@ -292,6 +322,22 @@ impl Parked {
                         && m.len() / self.ids.len() == n.len() / other.ids.len())
             })
     }
+}
+
+// Limit metadata and lookup cost even if snapshots are extremely small.
+const MAX_PARKED_STATES: usize = 64;
+
+fn trim_parked(states: &mut Vec<Parked>, budget: usize) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    let mut resident = 0usize;
+    let keep = states.iter().take(MAX_PARKED_STATES).take_while(|p| {
+        let next = resident.saturating_add(p.memory_bytes(&mut seen));
+        if next > budget { return false }
+        resident = next;
+        true
+    }).count();
+    states.truncate(keep);
+    resident
 }
 
 /// Standalone EAGLE3 1-layer GPU weights and scratch buffers.
@@ -3466,26 +3512,36 @@ impl<'a> GpuModel<'a> {
         while let Some(q) = p {
             let g = &q.gpu;
             let slot = q.slot().iter().map(|b| g.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
-            let kv = q.kv_bufs().iter().map(|(b, r)| g.get::<u8>(b, 0, b.len() / r * n)).collect::<anyhow::Result<_>>()?;
+            let kv = q.kv_bufs().iter().map(|(b, r)| g.get::<u8>(b, 0, b.len() / r * n).map(KvCopy::from)).collect::<anyhow::Result<_>>()?;
             parts.push(PartCopy { ple_prev: q.saved_ple_prev, slot, kv });
             p = q.next.as_deref();
         }
         Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts, sys: false }))
     }
 
-    fn insert_parked(&mut self, mut pk: Parked) {
+    fn insert_parked(&mut self, mut pk: Parked) -> bool {
+        if pk.memory_bytes(&mut std::collections::HashSet::new()) > self.cache_ram {
+            return false;
+        }
         // A system-prompt state stays when a longer conversation that starts with it is parked. Only a state of the
         // same shape is replaced or shadowed: a state parked with the draft head aside must not drop the one parked
         // with it, which a later text prompt can still use.
         pk.sys |= self.parked.iter().any(|old| old.sys && old.same_shape(&pk) && old.owner == pk.owner && old.ids == pk.ids);
         self.parked.retain(|old| !(old.same_shape(&pk) && old.owner == pk.owner
             && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
+        // Each arena is local to this loaded model. Compare at most one
+        // candidate, and only for a text prefix belonging to the same owner.
+        let shared = if pk.ids.iter().all(|&id| (id as usize) < self.m.cfg.n_vocab) {
+            self.parked.iter_mut().filter(|old| old.owner == pk.owner)
+                .max_by_key(|old| pk.common_prefix(old))
+                .map_or(0, |old| pk.share_prefix(old))
+        } else { 0 };
         self.parked.insert(0, pk);
-        let (mut dropped, mut total) = (0, self.parked.iter().map(Parked::bytes).sum::<usize>());
-        while total > self.cache_ram {
-            match self.parked.pop() { Some(p) => { total -= p.bytes(); dropped += 1; } None => break }
-        }
-        crate::detail!("park: {} states, {total} of {} B, {dropped} evicted", self.parked.len(), self.cache_ram);
+        let before = self.parked.len();
+        let total = trim_parked(&mut self.parked, self.cache_ram);
+        crate::detail!("park: {} states, {total} of {} resident bytes, {shared} shared, {} evicted",
+            self.parked.len(), self.cache_ram, before - self.parked.len());
+        !self.parked.is_empty()
     }
 
     /// The saved state is a kept reply and the stash holds the history before it (as `save_slot` tests).
@@ -3654,7 +3710,7 @@ impl<'a> GpuModel<'a> {
                 w.write_all(&(part.kv.len() as u32).to_le_bytes())?;
                 for k in &part.kv {
                     w.write_all(&(k.len() as u64).to_le_bytes())?;
-                    w.write_all(k)?;
+                    for bytes in k.chunks() { w.write_all(bytes)?; }
                 }
             }
         }
@@ -3771,7 +3827,7 @@ impl<'a> GpuModel<'a> {
                 let kv_sizes = m.kv_bufs().iter().map(|(b,rows)| (b.len()/rows).checked_mul(n_ids)
                     .context("cache KV size overflow")).collect::<anyhow::Result<Vec<_>>>()?;
                 let slot = read_cache_buffers(&mut r, &slot_sizes, &mut remaining)?;
-                let kv = read_cache_buffers(&mut r, &kv_sizes, &mut remaining)?;
+                let kv = read_cache_buffers(&mut r, &kv_sizes, &mut remaining)?.into_iter().map(KvCopy::from).collect();
                 parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
             }
             loaded.push(Parked { ids, owner, parts, sys: false });
@@ -3861,7 +3917,7 @@ impl<'a> GpuModel<'a> {
             && !(self.saved_owner == owner && self.saved_ids.starts_with(&pk.ids)),
             "equal or better local prefix already exists");
         let n = pk.ids.len();
-        self.insert_parked(pk);
+        ensure!(self.insert_parked(pk), "handoff state exceeds resident cache budget");
         Ok(n)
     }
 
@@ -3884,7 +3940,7 @@ impl<'a> GpuModel<'a> {
         let (mut parts, mut p) = (vec![], Some(self));
         while let Some(q) = p {
             let s = q.sys.as_ref().context("stash missing in a part")?;
-            let kv = pk.parts[parts.len()].kv.iter().zip(q.kv_bufs()).map(|(d, (b, r))| d[..b.len() / r * n].to_vec()).collect();
+            let kv = pk.parts[parts.len()].kv.iter().zip(q.kv_bufs()).map(|(d, (b, r))| d.prefix(b.len() / r * n)).collect();
             parts.push(PartCopy { ple_prev: s.2, slot: s.0.clone(), kv });
             p = q.next.as_deref();
         }
@@ -3957,7 +4013,13 @@ impl<'a> GpuModel<'a> {
         for c in p.parts {
             let Some(m) = q else { break };
             for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
-            for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
+            for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) {
+                let mut offset = 0;
+                for bytes in d.chunks() {
+                    m.gpu.put(bytes, b, offset)?;
+                    offset += bytes.len();
+                }
+            }
             (m.saved_pos, m.saved_ple_prev, m.saved_ids, m.saved_owner) = (p.ids.len(), c.ple_prev, p.ids.clone(), p.owner);
             q = m.next.as_deref_mut();
         }
@@ -4581,6 +4643,14 @@ impl<'a> GpuModel<'a> {
     /// over `6` DFlash layers, verifies all `b_len` tokens `[t, d_1..]` on the target model in parallel, and
     /// preserves lossless output (`--temp 0` greedy / `--temp > 0` Leviathan residual rejection sampling).
     pub fn dflash_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
+        self.dflash_spec_step_bounded(t, smp, usize::MAX)
+    }
+
+    fn dflash_spec_step_bounded(&mut self, t: u32, smp: &mut Sampler, max_drafts: usize) -> anyhow::Result<(Vec<u32>, u32, usize)> {
+        if max_drafts == 0 {
+            let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
+            return Ok((vec![t], next, 0));
+        }
         let cap_delta = if self.has_delta() { self.nsnap } else { self.tmax() - 1 };
         let ov = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse::<usize>().ok());
         // Acceptance-following draft length (the #154 controller): `STRATA_DFLASH_GATE` replaces the fixed
@@ -4609,7 +4679,7 @@ impl<'a> GpuModel<'a> {
                 blk.clamp(2, df.cfg.block_size) - 1
             }
         }).min(cap_delta).min(self.tmax() - 1);
-        let k_eff = self.ctx.saturating_sub(self.pos + 1).min(max_k);
+        let k_eff = self.ctx.saturating_sub(self.pos + 1).min(max_k).min(max_drafts);
         if k_eff == 0 || self.rope_offset != 0 || self.tail().dflash.is_none() {
             let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
             return Ok((vec![t], next, 0));
@@ -4908,10 +4978,17 @@ impl<'a> GpuModel<'a> {
     /// e.g. `nvidia/Qwen3.5-4B-Qwen3.8-27B-Draft`). Preserves exact lossless output for both `--temp 0` (greedy)
     /// and `--temp > 0` (Leviathan residual rejection sampling).
     pub fn ext_draft_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
+        self.ext_draft_spec_step_bounded(t, smp, usize::MAX)
+    }
+
+    fn ext_draft_spec_step_bounded(&mut self, t: u32, smp: &mut Sampler, max_drafts: usize) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         let cap_delta = if self.has_delta() { self.nsnap } else { self.tmax() - 1 };
-        let k_eff = self.ctx.saturating_sub(self.pos + 1).min(self.k).min(cap_delta).min(self.tmax() - 1);
+        let k_eff = self.ctx.saturating_sub(self.pos + 1).min(self.k).min(cap_delta).min(self.tmax() - 1).min(max_drafts);
         if k_eff == 0 || self.rope_offset != 0 || self.tail().ext_draft.is_none() {
             let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
+            if max_drafts == 0 && self.rope_offset == 0 && self.tail().ext_draft.is_some() {
+                self.tail_mut().ext_draft_pend.push(t);
+            }
             return Ok((vec![t], next, 0));
         }
         let greedy = smp.temp <= 0.0;
@@ -5009,13 +5086,19 @@ impl<'a> GpuModel<'a> {
     /// main model rejects (`rollback`). Greedy picks the target's argmax of the verify forward, which can differ from plain
     /// `step` decoding at a near tie (other kernels, adaptive draft length); sampling keeps the exact target distribution.
     pub fn spec_step(&mut self, t: u32, row: usize, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
+        self.spec_step_bounded(t, row, smp, usize::MAX)
+    }
+
+    /// Never verify a draft beyond the request's remaining output budget, even
+    /// when the backend would normally draft a larger calibrated block.
+    pub fn spec_step_bounded(&mut self, t: u32, row: usize, smp: &mut Sampler, max_drafts: usize) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         if self.tail().dflash.is_some() {
-            return self.dflash_spec_step(t, smp);
+            return self.dflash_spec_step_bounded(t, smp, max_drafts);
         }
         if self.tail().ext_draft.is_some() {
-            return self.ext_draft_spec_step(t, smp);
+            return self.ext_draft_spec_step_bounded(t, smp, max_drafts);
         }
-        let k = self.k;
+        let k = self.k.min(max_drafts);
         // No draft head (an image prompt dropped it, see `prefill_image`): plain steps.
         if self.pos + k + 1 > self.ctx || self.tail().mtp.is_none() {
             let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { self.step_sampled(t, smp)? };
@@ -5084,12 +5167,16 @@ impl<'a> GpuModel<'a> {
     /// uses zero-cost high-confidence suffix bursts when matched, falls back to `dflash_spec_step` / `spec_step` on misses,
     /// keeps DFlash KV / `MtpHead` synchronized across N-gram steps, and feeds verified tokens back into `NgramDrafter`.
     pub fn hybrid_spec_step(&mut self, t: u32, row: usize, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
+        self.hybrid_spec_step_bounded(t, row, smp, usize::MAX)
+    }
+
+    pub fn hybrid_spec_step_bounded(&mut self, t: u32, row: usize, smp: &mut Sampler, max_drafts: usize) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         let max_draft = if self.has_delta() {
             self.nsnap
         } else {
             self.ngram.as_ref().map_or(self.k, |ng| ng.cfg.draft_max).min(self.tmax() - 1)
         };
-        let room = self.ctx.saturating_sub(self.pos + 1).min(max_draft);
+        let room = self.ctx.saturating_sub(self.pos + 1).min(max_draft).min(max_drafts);
         if self.tail().dflash.is_some() {
             let (draft, order) = match self.ngram.as_mut() {
                 Some(ng) if room > 0 => ng.draft_with_order(t, room),
@@ -5117,7 +5204,7 @@ impl<'a> GpuModel<'a> {
                 return Ok((toks, next, n));
             }
             if let Some(ng) = self.ngram.as_mut() { ng.discard_proposal(); }
-            let (toks, next, rw) = self.dflash_spec_step(t, smp)?;
+            let (toks, next, rw) = self.dflash_spec_step_bounded(t, smp, max_drafts)?;
             if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
             return Ok((toks, next, rw));
         }
@@ -5126,7 +5213,7 @@ impl<'a> GpuModel<'a> {
             _ => Vec::new(),
         };
         if draft.is_empty() {
-            let (toks, next, rw) = self.spec_step(t, row, smp)?;
+            let (toks, next, rw) = self.spec_step_bounded(t, row, smp, max_drafts)?;
             if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
             return Ok((toks, next, rw));
         }
@@ -5149,7 +5236,10 @@ impl<'a> GpuModel<'a> {
             if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
             return Ok((toks, next, n));
         }
-        if self.tail().mtp.is_none() { let (toks, next) = self.ngram_spec_step(t, smp)?; return Ok((toks, next, 0)); }
+        if self.tail().mtp.is_none() {
+            let (toks, next) = self.ngram_spec_step_bounded(t, smp, max_drafts)?;
+            return Ok((toks, next, 0));
+        }
         // Advance the draft head over [pend.., t] using previous main hidden states before `verify` overwrites them.
         let h = self.tail_mut().mtp.as_mut().unwrap();
         let mut first = std::mem::take(&mut h.pend);
@@ -5190,13 +5280,17 @@ impl<'a> GpuModel<'a> {
     /// with zero GPU overhead. When `m > 0` draft tokens are proposed, verifies `[t, draft..]` in a single pass and
     /// rolls back any rejected suffix via `rollback_tokens`.
     pub fn ngram_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32)> {
+        self.ngram_spec_step_bounded(t, smp, usize::MAX)
+    }
+
+    pub fn ngram_spec_step_bounded(&mut self, t: u32, smp: &mut Sampler, max_drafts: usize) -> anyhow::Result<(Vec<u32>, u32)> {
         let started = std::time::Instant::now();
         let max_draft = if self.has_delta() && self.nsnap == 0 {
             0
         } else {
             self.ngram.as_ref().map_or(self.k, |ng| ng.cfg.draft_max.max(self.k)).min(self.tmax() - 1)
         };
-        let room = self.ctx.saturating_sub(self.pos + 1).min(max_draft);
+        let room = self.ctx.saturating_sub(self.pos + 1).min(max_draft).min(max_drafts);
         let draft = match self.ngram.as_mut() {
             Some(ng) if room > 0 => ng.draft_standalone(t, room),
             _ => Vec::new(),
@@ -5285,26 +5379,26 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
-    /// Force-feed `tokens` sequentially while keeping `MtpHead` (`row` / `pend` / `pos`) and `NgramDrafter`
-    /// synchronized with the KV cache. Used to inject `</think>\n\n` when `--thinking-budget` expires.
+    /// Feed tokens without choosing the next token early, keeping the draft
+    /// heads and lookup history synchronized across sampler phase changes.
     pub fn force_tokens(&mut self, tokens: &[u32], row: &mut usize) -> anyhow::Result<Vec<f32>> {
         let mut logits = Vec::new();
         for &t in tokens {
-            if self.mtp.is_some() {
-                let mut first = std::mem::take(&mut self.mtp.as_mut().unwrap().pend);
+            if self.pos > 0 && let Some(head) = self.tail_mut().mtp.as_mut() {
+                let mut first = std::mem::take(&mut head.pend);
                 if first.len() != *row { first.clear(); }
+                let pos = head.pos + first.len() + 1;
                 first.push(t);
                 let nf = first.len();
-                let hp = self.mtp.as_ref().unwrap().pos + nf - 1;
                 let hid = self.row_ptr(*row + 1 - nf);
                 self.mtp_run(&first, hid, false)?;
-                self.mtp.as_mut().unwrap().pos = hp + 1;
-                *row = 0;
+                self.tail_mut().mtp.as_mut().unwrap().pos = pos;
             }
             if self.tail().ext_draft.is_some() {
                 self.tail_mut().ext_draft_pend.push(t);
             }
             logits = self.step(t)?;
+            *row = 0;
         }
         if let Some(ng) = self.ngram.as_mut() { ng.accept(tokens); }
         Ok(logits)
@@ -6221,7 +6315,7 @@ mod tests {
         // `kv` is each copy's length in bytes, as `snapshot_saved` writes it (`one row per token`).
         let parked = |ids: usize, slot: &[usize], kv: &[usize]| super::Parked { ids: vec![0; ids], owner: 0, sys: false,
             parts: vec![super::PartCopy { ple_prev: [0, 0], slot: slot.iter().map(|&n| vec![0u8; n]).collect(),
-                kv: kv.iter().map(|&n| vec![0u8; n]).collect() }] };
+                kv: kv.iter().map(|&n| vec![0u8; n].into()).collect() }] };
         let base = parked(10, &[4], &[80]);
         assert!(base.same_shape(&parked(20, &[4], &[160])), "the same row width at twice the tokens is one shape");
         assert!(!base.same_shape(&parked(10, &[4], &[80, 80])), "a KV buffer the head set aside changes the shape");
@@ -6233,6 +6327,50 @@ mod tests {
         // The widths are compared by dividing, so no product of two lengths can wrap into a false equality. Both
         // lengths are real allocations, so a wrap would need an allocation no machine has; the division is what keeps
         // that from being the reason the check holds.
+    }
+
+    #[test]
+    fn parked_prefix_pages_reduce_residency_and_do_not_share_across_owners() {
+        use super::{Parked, PartCopy, trim_parked};
+        const ROW: usize = 8192;
+        const PREFIX: usize = 96;
+        const TAIL: usize = 16;
+        let build = |owner: u64, branch: u32| {
+            let mut ids = vec![1; PREFIX];
+            ids.extend(vec![branch; TAIL]);
+            let tensor = (0..4).map(|_| {
+                let mut buf = vec![36; (PREFIX + TAIL) * ROW];
+                buf[PREFIX * ROW..].fill(branch as u8);
+                buf.into()
+            }).collect();
+            Parked { ids, owner, sys: false, parts: vec![PartCopy {
+                ple_prev: [-1; 2], slot: vec![vec![branch as u8; 256]], kv: tensor,
+            }] }
+        };
+        let mut states: Vec<_> = (2..10).map(|branch| build(3, branch)).collect();
+        let baseline = states.iter().map(|p| p.memory_bytes(&mut std::collections::HashSet::new())).sum::<usize>();
+        let mut other = build(9, 2);
+        assert_eq!(states[0].share_prefix(&mut other), 0);
+        let (first, rest) = states.split_at_mut(1);
+        for p in rest {
+            assert_eq!(p.share_prefix(&mut first[0]), 4 * PREFIX * ROW);
+        }
+        let after = trim_parked(&mut states, baseline);
+        assert_eq!(states.len(), 8);
+        assert!(after < baseline / 3, "resident {after}, unshared {baseline}");
+        let private = other.memory_bytes(&mut std::collections::HashSet::new());
+        states.push(other);
+        assert_eq!(trim_parked(&mut states, baseline), after + private);
+        assert_eq!(trim_parked(&mut states, after), after);
+        assert_eq!(states.len(), 8, "evict the nonshared LRU as a whole");
+        let one = states[0].memory_bytes(&mut std::collections::HashSet::new());
+        assert_eq!(trim_parked(&mut states, one), one);
+        assert_eq!(states.len(), 1);
+        let stored = &states[0].parts[0].kv[0];
+        assert_eq!(stored.len(), (PREFIX + TAIL) * ROW);
+        assert!(stored.chunks().flatten().take(PREFIX * ROW).all(|&b| b == 36));
+        assert!(stored.chunks().flatten().skip(PREFIX * ROW).all(|&b| b == 2));
+        eprintln!("host KV resident bytes: unshared {baseline}, shared {after}");
     }
 
     #[test]

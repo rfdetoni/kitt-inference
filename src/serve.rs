@@ -886,15 +886,15 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
     let grammar = match &v["grammar"] {
         Value::Null => None,
         Value::String(s) if s.trim().is_empty() => None,
-        Value::String(s) => Some(std::sync::Arc::new(crate::grammar::Grammar::parse(s)?)),
+        Value::String(s) => Some(crate::grammar::Grammar::parse_shared(s)?),
         _ => bail!("grammar must be a string"),
     };
-    let grammar = match crate::grammar::response_format(&{
+    let grammar = match crate::grammar::response_format_shared(&{
         #[derive(serde::Deserialize)]
         struct R { #[serde(default)] response_format: Option<crate::grammar::Json> }
         serde_json::from_slice::<R>(body)?.response_format.unwrap_or(crate::grammar::Json::Leaf(Value::Null))
     })? {
-        Some(g) if grammar.is_none() => Some(std::sync::Arc::new(g)),
+        Some(g) if grammar.is_none() => Some(g),
         Some(_) => bail!("grammar and response_format do not go together"),
         None => grammar,
     };
@@ -1898,7 +1898,7 @@ pub fn completion_request(body: &[u8]) -> anyhow::Result<CompletionRequest> {
     let grammar = match &v["grammar"] {
         Value::Null => None,
         Value::String(s) if s.trim().is_empty() => None,
-        Value::String(s) => Some(std::sync::Arc::new(crate::grammar::Grammar::parse(s)?)),
+        Value::String(s) => Some(crate::grammar::Grammar::parse_shared(s)?),
         _ => bail!("grammar must be a string"),
     };
     Ok(CompletionRequest {

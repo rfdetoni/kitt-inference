@@ -85,3 +85,20 @@ queue cost. A 7.5 GB state alone has a theoretical lower bound of 60 s on a
 is often cheaper. Validate on the actual pair before deploying; support for
 the full cross-engine XKV1 contract, other NPU backends and GPU parity is not certified.
 See [experimental offline XKV1](XKV.md) for the bounded dense-f16 Qwen3 reader, writer and explicitly verified import path.
+
+## Follow-on performance work
+
+- [Host KV block sharing](PARKED_KV.md) deduplicates byte-equal, same-owner
+  prefix blocks between parked histories, preserving the native wire format.
+  This is host RAM optimization, not GPU PagedAttention.
+- [Structured grammar memoization](GRAMMAR_CACHE.md) reuses exact repeated
+  parser checks under the existing work budget and keeps user schemas private.
+- [XKV layer pipeline](XKV.md) inspects or stages layers with bounded wire
+  memory, and reuses the native attention layout only after complete validation.
+- The scheduler and lookup-controller changes retain measured calibration;
+  they do not assume an unrelated draft model can accelerate a checkpoint.
+
+All benchmark inputs and scopes are described in the linked documents. Real
+GPU/LAN throughput, prefill-over-wire overlap, hybrid/recurrent and mixed or
+quantized cross-engine state execution are separate qualification work. A
+successful tiny CPU wire roundtrip does not establish those speedups.

@@ -128,6 +128,39 @@ A request alone on a `--parallel 4` server decodes at 105 tok/s (106 with `--par
 - `--parallel 4` gives the most total speed. More slots let more users stream at once, each at a lower speed.
 - A free slot goes to the waiting request whose key holds the fewest slots, oldest first.
 - MTP drafting is off (`--mtp` is ignored). Without `--gpu`, `--parallel` is ignored.
+
+### Latency and cache scheduling
+
+- A request waiting at least 250 ms stops being bypassed by the least-held-slot
+  rule. It still needs a free slot and does not preempt an in-flight GPU forward.
+- Slot choice credits only an exact prefix owned by that request. On equal
+  scores, it tries not to overwrite a saved state needed by one of the next
+  eight queued text prompts. This does not make cached data visible across keys.
+- Prefill batching groups comparable estimated uncached work instead of tying
+  a nearly cached prompt to an arbitrarily long cold prompt. Decode steps
+  left over from a full batch keep their place ahead of newer steps; a ready
+  decode batch is served before starting a new prefill.
+- The decode gather window is inferred from completions of real batches and
+  unproductive singleton waits, bounded to 0.2–2 ms, with full-window probes
+  every 16 observations. Set `KITT_INFERENCE_SCHEDULER_ADAPT=0` to use the old
+  fixed 2 ms gather window. Admission and cache ownership rules still apply.
+
+On one-slot serving, request output budgets also bound speculative proposals
+from n-gram, MTP/EAGLE, DFlash or an external draft. Requests using per-phase
+temperatures or a forced thinking close pick from scalar logits so the next
+token uses the new phase's sampler. Standalone n-gram compares elapsed time
+per committed token with observed scalar steps: a noisy sample cannot increase
+the baseline without bound, and moderate losses need repeated evidence.
+`STRATA_NGRAM_ADAPT=0` still disables the lookup adaptation.
+
+For an A/B check, replay the same prompts with the same model, devices,
+parallelism, prompt lengths and output limits. Include overlapped short/long
+prompts, continuously active keys, and warm prefixes. Compare p50/p95 time to
+first token and time between streamed tokens, aggregate output tokens/s,
+observed cache reuse, output parity and errors. Use the fixed/adaptive gather
+toggle for that comparison; use the baseline commit when comparing admission
+rules. The older figures in this section predate these scheduler changes. Unit tests validate
+bounded scheduling and output-budget decisions, not physical GPU speedup.
 - `--ctx` is per slot. N slots take N times the KV memory, so fewer experts fit in VRAM. The `GPU memory:` line at start
   shows the split. `--kv q8` gets much of it back.
 

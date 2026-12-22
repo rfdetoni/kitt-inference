@@ -1,4 +1,4 @@
-//! Bounded XKV1 framing for full-prefix, dense, unscaled f16 KV.
+//! Bounded XKV1 framing for full-prefix dense f16/bf16/f32 KV.
 //!
 //! This is the xkv-bridge binary format, not the OECP control plane. A decoded
 //! sequence is staged data; its presence does not authorize loading it into an
@@ -116,21 +116,24 @@ impl TensorFormat {
         }
     }
 
-    fn validate(&self, head_dim: u32) -> Result<(), Error> {
-        if self.encoding != "f16"
-            || self.hadamard != 0
+    fn element_bytes(&self, head_dim: u32) -> Result<usize, Error> {
+        if self.hadamard != 0
             || self.group_size != 0
             || self.bits != 0
             || !self.scale_dtype.is_empty()
         {
-            return Err(Error::Unsupported(
-                "only unrotated f16 storage is implemented",
-            ));
+            return Err(Error::Unsupported("quantized or Hadamard-rotated KV"));
         }
         if self.dim_order == DimOrder::GgmlLlamaPermuted && !head_dim.is_multiple_of(2) {
             return Err(Error::Format("a permuted head dimension must be even"));
         }
-        Ok(())
+        match self.encoding.as_str() {
+            "f16" | "bf16" => Ok(2),
+            "f32" => Ok(4),
+            _ => Err(Error::Unsupported(
+                "only f16, bf16 and f32 wire encodings are implemented",
+            )),
+        }
     }
 }
 
@@ -327,8 +330,8 @@ impl Descriptor {
                 "only full-prefix contiguous dense layers are implemented",
             ));
         }
-        self.k.validate(self.head_dim)?;
-        self.v.validate(self.head_dim_v)?;
+        let k_elem = self.k.element_bytes(self.head_dim)?;
+        let v_elem = self.v.element_bytes(self.head_dim_v)?;
         if self.extra.annotations.len()
             > 64 - usize::from(self.extra.kitt_identity.is_some())
                 - usize::from(self.extra.prefix_hit.is_some())
@@ -366,8 +369,9 @@ impl Descriptor {
         if tokens > limits.max_tokens || layers > limits.max_layers {
             return Err(Error::Capacity("descriptor tokens or layers"));
         }
-        let row = |dim: u32| (dim as usize).checked_mul(2);
-        let (Some(k_row), Some(v_row)) = (row(self.head_dim), row(self.head_dim_v)) else {
+        let row = |dim: u32, elem| (dim as usize).checked_mul(elem);
+        let (Some(k_row), Some(v_row)) = (row(self.head_dim, k_elem), row(self.head_dim_v, v_elem))
+        else {
             return Err(Error::Capacity("head width"));
         };
         let row_bytes = [k_row, v_row];
@@ -428,9 +432,9 @@ impl Shape {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Layer {
-    /// Little-endian f16 bytes, in [head, token, dim] order.
+    /// Little-endian bytes in the descriptor's [head, token, dim] encoding.
     pub k: Vec<u8>,
-    /// Little-endian f16 bytes, in [head, token, dim] order.
+    /// Little-endian bytes in the descriptor's [head, token, dim] encoding.
     pub v: Vec<u8>,
 }
 
@@ -511,36 +515,87 @@ fn read_payload(
 #[derive(Default)]
 struct Slot {
     tensor: Vec<u8>,
-    covered: Vec<bool>,
+    covered: Vec<u64>,
     count: usize,
 }
 
 impl Slot {
-    fn put(&mut self, chunk: &Chunk, shape: Shape, bytes: &[u8]) -> Result<(), Error> {
-        if self.covered.is_empty() {
+    fn cover(&mut self, chunk: &Chunk, tokens: usize) -> Result<(), Error> {
+        if self.count == tokens {
+            return Err(Error::Integrity("overlapping token chunks"));
+        }
+        if self.covered.is_empty() && chunk.count() != tokens {
+            let words = tokens.div_ceil(64);
+            self.covered
+                .try_reserve_exact(words)
+                .map_err(|_| Error::Capacity("coverage allocation"))?;
+            self.covered.resize(words, 0);
+        }
+        if !self.covered.is_empty() {
+            let (first, last) = (chunk.start / 64, (chunk.end - 1) / 64);
+            for i in first..=last {
+                let left = if i == first { chunk.start % 64 } else { 0 };
+                let right = if i == last { (chunk.end - 1) % 64 } else { 63 };
+                let mask = (u64::MAX << left) & (u64::MAX >> (63 - right));
+                if self.covered[i] & mask != 0 {
+                    return Err(Error::Integrity("overlapping token chunks"));
+                }
+                self.covered[i] |= mask;
+            }
+        }
+        self.count += chunk.count();
+        if self.count == tokens {
+            self.covered = Vec::new();
+        }
+        Ok(())
+    }
+
+    // Read straight into a disposable staged tensor. The CRC passes before
+    // the full layer can be delivered; a failed stream cannot commit anything.
+    fn read_values(
+        &mut self,
+        input: &mut impl Read,
+        chunk: &Chunk,
+        shape: Shape,
+        crc: &mut crc32fast::Hasher,
+    ) -> Result<(), Error> {
+        if self.tensor.is_empty() {
             let sz = shape.tensor_bytes(chunk.which);
             self.tensor
                 .try_reserve_exact(sz)
                 .map_err(|_| Error::Capacity("tensor allocation"))?;
             self.tensor.resize(sz, 0);
-            self.covered
-                .try_reserve_exact(shape.tokens)
-                .map_err(|_| Error::Capacity("coverage allocation"))?;
-            self.covered.resize(shape.tokens, false);
         }
-        let range = chunk.start..chunk.end;
-        if self.covered[range.clone()].iter().any(|&filled| filled) {
-            return Err(Error::Integrity("overlapping token chunks"));
-        }
-        self.covered[range].fill(true);
         let row = shape.row_bytes[chunk.which];
-        for (head, src) in bytes.chunks_exact(chunk.count() * row).enumerate() {
-            let offset = (head * shape.tokens + chunk.start) * row;
-            self.tensor[offset..offset + src.len()].copy_from_slice(src);
+        if chunk.count() == shape.tokens {
+            // The common whole-layer frame is already one contiguous tensor.
+            read_exact(input, &mut self.tensor)?;
+            crc.update(&self.tensor);
+            return Ok(());
         }
-        self.count += chunk.count();
+        for head in 0..shape.heads {
+            let offset = (head * shape.tokens + chunk.start) * row;
+            let dest = &mut self.tensor[offset..offset + chunk.count() * row];
+            read_exact(input, dest)?;
+            crc.update(dest);
+        }
         Ok(())
     }
+}
+
+fn drain(
+    input: &mut impl Read,
+    scratch: &mut [u8],
+    mut bytes: usize,
+    crc: &mut crc32fast::Hasher,
+) -> Result<(), Error> {
+    while bytes > 0 {
+        let n = bytes.min(scratch.len());
+        read_exact(input, &mut scratch[..n])?;
+        crc.update(&scratch[..n]);
+        bytes -= n;
+    }
+    Ok(())
 }
 
 struct Chunk {
@@ -582,7 +637,7 @@ impl Chunk {
     }
 }
 
-/// Parse a complete, EOF-delimited/bounded stream for inspection only.
+/// Validate a complete, EOF-delimited/bounded stream and retain all layers.
 /// Socket clients should pass a content-length-limited body, not a persistent
 /// connection; one extra byte after END is an integrity failure.
 pub fn read(input: impl Read, limits: Limits) -> Result<Sequence, Error> {
@@ -590,13 +645,82 @@ pub fn read(input: impl Read, limits: Limits) -> Result<Sequence, Error> {
 }
 
 /// Run a caller's identity/layout guard before any KV tensor allocation.
-/// The caller must still validate external prompt IDs and next-token semantics
-/// before committing to an engine. No state is exposed before a complete END.
+/// No state is exposed before a complete END.
 pub fn read_checked(
-    mut input: impl Read,
+    input: impl Read,
     limits: Limits,
     guard: impl FnOnce(&Descriptor) -> Result<(), Error>,
 ) -> Result<Sequence, Error> {
+    let mut layers = Vec::new();
+    let metadata = read_layers(input, limits, limits.max_layers, None, guard, |i, layer| {
+        layers.push((i, layer));
+        Ok(())
+    })?;
+    layers.sort_unstable_by_key(|(i, _)| *i);
+    Ok(Sequence {
+        descriptor: metadata.descriptor,
+        tokens: metadata.tokens,
+        layers: layers.into_iter().map(|(_, layer)| layer).collect(),
+    })
+}
+
+pub struct StreamMetadata {
+    pub descriptor: Descriptor,
+    pub tokens: Option<Vec<u32>>,
+}
+
+pub struct Inspection {
+    pub descriptor: Descriptor,
+    pub tokens_present: bool,
+}
+
+/// Verify CRC and complete token coverage without retaining any KV or prompt IDs.
+/// The payload uses a 64 KiB scratch window irrespective of the state size.
+pub fn inspect(input: impl Read, limits: Limits) -> Result<Inspection, Error> {
+    let metadata = read_body(input, limits, 0, None, |_| Ok(()), |_, _| Ok(()))?;
+    Ok(Inspection {
+        descriptor: metadata.descriptor,
+        tokens_present: metadata.tokens.is_some(),
+    })
+}
+
+/// Deliver completed layers to private staging as soon as their last CRC
+/// passes. Layer order may differ from model order. A later frame can still
+/// fail: callers MUST NOT publish any staged layer before successful return
+/// (END plus EOF), exact token IDs and engine admission checks. The receiving
+/// codec holds at most `max_pending_layers` unfinished layers. Out-of-order
+/// streams exceeding that allowance are rejected before allocating another.
+/// `expected_tokens` requires the TOKENS frame and exact IDs before any
+/// tensor allocation; use it when the caller supplies a known prompt.
+pub fn read_layers(
+    input: impl Read,
+    limits: Limits,
+    max_pending_layers: usize,
+    expected_tokens: Option<&[u32]>,
+    guard: impl FnOnce(&Descriptor) -> Result<(), Error>,
+    on_layer: impl FnMut(usize, Layer) -> Result<(), Error>,
+) -> Result<StreamMetadata, Error> {
+    if max_pending_layers == 0 {
+        return Err(Error::Capacity("pending layers"));
+    }
+    read_body(
+        input,
+        limits,
+        max_pending_layers,
+        expected_tokens,
+        guard,
+        on_layer,
+    )
+}
+
+fn read_body(
+    mut input: impl Read,
+    limits: Limits,
+    max_pending_layers: usize,
+    expected_tokens: Option<&[u32]>,
+    guard: impl FnOnce(&Descriptor) -> Result<(), Error>,
+    mut on_layer: impl FnMut(usize, Layer) -> Result<(), Error>,
+) -> Result<StreamMetadata, Error> {
     if limits.max_frames < 2 {
         return Err(Error::Capacity("frame count"));
     }
@@ -609,12 +733,16 @@ pub fn read_checked(
     let descriptor: Descriptor =
         serde_json::from_slice(&payload).map_err(|_| Error::Format("descriptor JSON"))?;
     let shape = descriptor.shape(limits)?;
+    if expected_tokens.is_some_and(|expected| expected.len() != shape.tokens) {
+        return Err(Error::Mismatch("prompt length"));
+    }
     guard(&descriptor)?;
     let mut slots = Vec::new();
     slots
         .try_reserve_exact(shape.layers)
         .map_err(|_| Error::Capacity("layer table"))?;
     slots.resize_with(shape.layers, || [Slot::default(), Slot::default()]);
+    let retain = max_pending_layers != 0;
     let token_bytes = shape
         .tokens
         .checked_mul(4)
@@ -624,6 +752,8 @@ pub fn read_checked(
         .max(shape.tensor_bytes(1))
         .saturating_add(CHUNK_HEADER);
     let mut tokens = None;
+    let mut pending = 0;
+    let mut complete = 0;
     for seq in 1..limits.max_frames {
         let frame = read_frame(
             &mut input,
@@ -634,10 +764,15 @@ pub fn read_checked(
             TOKENS if seq == 1 && frame.bytes == token_bytes => {
                 read_payload(&mut input, &frame, &[], &mut payload)?;
                 let mut ids = Vec::new();
-                ids.try_reserve_exact(shape.tokens)
-                    .map_err(|_| Error::Capacity("token allocation"))?;
-                for bytes in payload.chunks_exact(4) {
+                if retain {
+                    ids.try_reserve_exact(shape.tokens)
+                        .map_err(|_| Error::Capacity("token allocation"))?;
+                }
+                for (i, bytes) in payload.chunks_exact(4).enumerate() {
                     let id = u32_at(bytes, 0);
+                    if expected_tokens.is_some_and(|expected| id != expected[i]) {
+                        return Err(Error::Mismatch("prompt token IDs"));
+                    }
                     if descriptor
                         .extra
                         .kitt_identity
@@ -646,23 +781,61 @@ pub fn read_checked(
                     {
                         return Err(Error::Format("token outside declared vocabulary"));
                     }
-                    ids.push(id);
+                    if retain {
+                        ids.push(id);
+                    }
                 }
                 tokens = Some(ids);
             }
             CHUNK if frame.bytes >= CHUNK_HEADER => {
+                if expected_tokens.is_some() && tokens.is_none() {
+                    return Err(Error::Mismatch("required TOKENS frame is missing"));
+                }
                 let mut header = [0; CHUNK_HEADER];
                 read_exact(&mut input, &mut header)?;
                 let chunk = Chunk::read(header, shape, frame.bytes)?;
-                read_payload(&mut input, &frame, &header, &mut payload)?;
-                slots[chunk.layer][chunk.which].put(&chunk, shape, &payload)?;
+                let layer = &mut slots[chunk.layer];
+                if retain && layer.iter().all(|slot| slot.count == 0) {
+                    if pending >= max_pending_layers {
+                        return Err(Error::Capacity("pending layers"));
+                    }
+                    pending += 1;
+                }
+                let slot = &mut layer[chunk.which];
+                slot.cover(&chunk, shape.tokens)?;
+                let mut crc = crc32fast::Hasher::new();
+                crc.update(&header);
+                if retain {
+                    slot.read_values(&mut input, &chunk, shape, &mut crc)?;
+                } else {
+                    payload.resize(64 << 10, 0);
+                    drain(
+                        &mut input,
+                        &mut payload,
+                        frame.bytes - CHUNK_HEADER,
+                        &mut crc,
+                    )?;
+                }
+                if crc.finalize() != frame.crc {
+                    return Err(Error::Integrity("CRC-32 mismatch"));
+                }
+                if layer.iter().all(|slot| slot.count == shape.tokens) {
+                    complete += 1;
+                    if retain {
+                        pending -= 1;
+                        let [k, v] = layer;
+                        on_layer(
+                            chunk.layer,
+                            Layer {
+                                k: std::mem::take(&mut k.tensor),
+                                v: std::mem::take(&mut v.tensor),
+                            },
+                        )?;
+                    }
+                }
             }
             END if frame.bytes == 0 && frame.crc == 0 => {
-                if slots
-                    .iter()
-                    .flatten()
-                    .any(|slot| slot.count != shape.tokens)
-                {
+                if complete != shape.layers {
                     return Err(Error::Integrity("incomplete K/V token coverage"));
                 }
                 let mut trailing = [0];
@@ -671,18 +844,7 @@ pub fn read_checked(
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
                     Err(e) => return Err(Error::Io(e)),
                 }
-                let layers = slots
-                    .into_iter()
-                    .map(|[k, v]| Layer {
-                        k: k.tensor,
-                        v: v.tensor,
-                    })
-                    .collect();
-                return Ok(Sequence {
-                    descriptor,
-                    tokens,
-                    layers,
-                });
+                return Ok(StreamMetadata { descriptor, tokens });
             }
             STATE => return Err(Error::Unsupported("recurrent STATE frames")),
             _ => return Err(Error::Format("frame order, kind, or payload length")),
@@ -720,22 +882,41 @@ fn write_frame<'a>(
 
 /// Encode full coverage with bounded token chunks. Prefer a buffered writer
 /// for files/sockets: each head of a chunk is emitted without copying its KV.
-pub fn write(mut out: impl Write, state: &Sequence, limits: Limits) -> Result<(), Error> {
-    let d = &state.descriptor;
-    let shape = d.shape(limits)?;
+pub fn write(out: impl Write, state: &Sequence, limits: Limits) -> Result<(), Error> {
+    let shape = state.descriptor.shape(limits)?;
     if state.layers.len() != shape.layers
-        || state
-            .layers
-            .iter()
-            .any(|l| l.k.len() != shape.tensor_bytes(0) || l.v.len() != shape.tensor_bytes(1))
+        || state.layers.iter().any(|layer| !valid_layer(layer, shape))
     {
         return Err(Error::Format("K/V tensor size or layer count"));
     }
+    write_layers(
+        out,
+        &state.descriptor,
+        state.tokens.as_deref(),
+        limits,
+        |i| Ok(&state.layers[i]),
+    )
+}
+
+fn valid_layer(layer: &Layer, shape: Shape) -> bool {
+    layer.k.len() == shape.tensor_bytes(0) && layer.v.len() == shape.tensor_bytes(1)
+}
+
+/// Obtain one layer at a time. A producer or write error stops immediately
+/// and no END is emitted; a receiver must discard the incomplete transfer.
+pub fn write_layers<L: std::borrow::Borrow<Layer>, E: From<Error>>(
+    mut out: impl Write,
+    d: &Descriptor,
+    tokens: Option<&[u32]>,
+    limits: Limits,
+    mut produce: impl FnMut(usize) -> Result<L, E>,
+) -> Result<(), E> {
+    let shape = d.shape(limits)?;
     let mut json = serde_json::to_value(d).map_err(|_| Error::Format("descriptor JSON"))?;
     json.sort_all_objects();
     let json = serde_json::to_vec(&json).map_err(|_| Error::Format("descriptor JSON"))?;
     if json.len() > MAX_DESCRIPTOR.min(limits.max_frame_bytes) {
-        return Err(Error::Capacity("descriptor frame"));
+        return Err(Error::Capacity("descriptor frame").into());
     }
     let max_payload = limits
         .max_frame_bytes
@@ -743,27 +924,27 @@ pub fn write(mut out: impl Write, state: &Sequence, limits: Limits) -> Result<()
         .ok_or(Error::Capacity("chunk frame"))?;
     let counts = shape.row_bytes.map(|row| max_payload / (row * shape.heads));
     if counts.contains(&0) {
-        return Err(Error::Capacity("single token chunk"));
+        return Err(Error::Capacity("single token chunk").into());
     }
     let frame_count = shape
         .tokens
         .div_ceil(counts[0])
         .checked_add(shape.tokens.div_ceil(counts[1]))
         .and_then(|n| n.checked_mul(shape.layers))
-        .and_then(|n| n.checked_add(2 + usize::from(state.tokens.is_some())))
+        .and_then(|n| n.checked_add(2 + usize::from(tokens.is_some())))
         .ok_or(Error::Capacity("frame count"))?;
     if frame_count > limits.max_frames as usize {
-        return Err(Error::Capacity("frame count"));
+        return Err(Error::Capacity("frame count").into());
     }
     let mut token_payload = Vec::new();
-    if let Some(ids) = &state.tokens {
+    if let Some(ids) = tokens {
         if ids.len() != shape.tokens
             || d.extra
                 .kitt_identity
                 .as_ref()
                 .is_some_and(|i| ids.iter().any(|&t| t >= i.vocab_size))
         {
-            return Err(Error::Format("TOKENS count or vocabulary"));
+            return Err(Error::Format("TOKENS count or vocabulary").into());
         }
         let bytes = ids
             .len()
@@ -779,7 +960,7 @@ pub fn write(mut out: impl Write, state: &Sequence, limits: Limits) -> Result<()
     }
     write_frame(&mut out, DESCRIPTOR, 0, std::iter::once(json.as_slice()))?;
     let mut seq = 1;
-    if state.tokens.is_some() {
+    if tokens.is_some() {
         write_frame(
             &mut out,
             TOKENS,
@@ -788,7 +969,12 @@ pub fn write(mut out: impl Write, state: &Sequence, limits: Limits) -> Result<()
         )?;
         seq += 1;
     }
-    for (layer, l) in state.layers.iter().enumerate() {
+    for layer in 0..shape.layers {
+        let values = produce(layer)?;
+        let l = values.borrow();
+        if !valid_layer(l, shape) {
+            return Err(Error::Format("K/V tensor size").into());
+        }
         for (which, tensor) in [&l.k, &l.v].into_iter().enumerate() {
             let row = shape.row_bytes[which];
             for start in (0..shape.tokens).step_by(counts[which]) {
@@ -807,7 +993,7 @@ pub fn write(mut out: impl Write, state: &Sequence, limits: Limits) -> Result<()
             }
         }
     }
-    write_frame(&mut out, END, seq, std::iter::empty())
+    Ok(write_frame(&mut out, END, seq, std::iter::empty())?)
 }
 
 #[cfg(test)]
@@ -873,6 +1059,173 @@ mod tests {
         let mut encoded = Vec::new();
         write(&mut encoded, &state, Limits::default()).unwrap();
         assert_eq!(read(encoded.as_slice(), Limits::default()).unwrap(), state);
+    }
+
+    #[test]
+    fn inspect_validates_all_bytes_without_retaining_layers_or_prompt() {
+        let inspected = inspect(UPSTREAM, Limits::default()).unwrap();
+        assert!(inspected.tokens_present);
+        assert_eq!(inspected.descriptor, decoded().descriptor);
+        let mut damaged = UPSTREAM.to_vec();
+        let last_chunk = bounds(&damaged, 9);
+        damaged[last_chunk.end - 1] ^= 1;
+        assert!(matches!(
+            inspect(damaged.as_slice(), Limits::default()),
+            Err(Error::Integrity("CRC-32 mismatch"))
+        ));
+        assert!(matches!(
+            inspect(&UPSTREAM[..UPSTREAM.len() - 1], Limits::default()),
+            Err(Error::Integrity(_))
+        ));
+    }
+
+    #[test]
+    fn staged_layers_are_bounded_and_no_success_is_reported_before_eof() {
+        let limits = Limits::default();
+        let mut staged = Vec::new();
+        let result = read_layers(
+            UPSTREAM,
+            limits,
+            1,
+            None,
+            |_| Ok(()),
+            |i, layer| {
+                staged.push((i, layer));
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(Error::Capacity("pending layers"))));
+        assert!(staged.is_empty());
+        let mut bytes = UPSTREAM.to_vec();
+        bytes.push(0);
+        let result = read_layers(
+            bytes.as_slice(),
+            limits,
+            2,
+            None,
+            |_| Ok(()),
+            |i, layer| {
+                staged.push((i, layer));
+                Ok(())
+            },
+        );
+        assert_eq!(staged.len(), 2, "complete layers stayed in private staging");
+        assert!(matches!(result, Err(Error::Integrity("bytes after END"))));
+        staged.clear();
+        let result = read_layers(
+            UPSTREAM,
+            limits,
+            2,
+            None,
+            |_| Ok(()),
+            |i, layer| {
+                staged.push((i, layer));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(result.tokens.as_deref(), Some(&[2, 5, 6][..]));
+        staged.sort_unstable_by_key(|(i, _)| *i);
+        assert_eq!(
+            staged
+                .into_iter()
+                .map(|(_, layer)| layer)
+                .collect::<Vec<_>>(),
+            decoded().layers
+        );
+    }
+
+    #[test]
+    fn exact_requested_prompt_is_checked_before_any_layer() {
+        let limit = Limits::default();
+        let truncated_before_kv = &UPSTREAM[..bounds(UPSTREAM, 1).end];
+        let bad = read_layers(
+            truncated_before_kv,
+            limit,
+            2,
+            Some(&[2, 5, 7]),
+            |_| Ok(()),
+            |_, _| panic!("never accept a layer for mismatched tokens"),
+        );
+        assert!(matches!(bad, Err(Error::Mismatch("prompt token IDs"))));
+        let mut no_tokens = decoded();
+        no_tokens.tokens = None;
+        let mut wire = Vec::new();
+        write(&mut wire, &no_tokens, limit).unwrap();
+        assert!(matches!(
+            read_layers(
+                wire.as_slice(),
+                limit,
+                2,
+                Some(&[2, 5, 6]),
+                |_| Ok(()),
+                |_, _| { panic!("require exact TOKENS before any layer") }
+            ),
+            Err(Error::Mismatch("required TOKENS frame is missing"))
+        ));
+    }
+
+    #[test]
+    fn producer_stops_on_consumer_cancellation_and_never_sends_end() {
+        struct Cut {
+            remaining: usize,
+            out: Vec<u8>,
+        }
+        impl Write for Cut {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.remaining == 0 {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                let n = bytes.len().min(self.remaining);
+                self.remaining -= n;
+                self.out.extend_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let limits = Limits::default();
+        let state = decoded();
+        let mut out = Cut {
+            remaining: bounds(UPSTREAM, 1).end + 26,
+            out: Vec::new(),
+        };
+        let mut produced = Vec::new();
+        let result: Result<(), Error> = write_layers(
+            &mut out,
+            &state.descriptor,
+            state.tokens.as_deref(),
+            limits,
+            |i| {
+                produced.push(i);
+                Ok(&state.layers[i])
+            },
+        );
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe));
+        assert_eq!(produced, vec![0]);
+        assert!(matches!(
+            inspect(out.out.as_slice(), limits),
+            Err(Error::Integrity(_))
+        ));
+    }
+
+    #[test]
+    fn upstream_f32_and_bf16_pass_through_bit_exactly() {
+        // Produced by the upstream Python Writer, intentionally nonsymmetric
+        // bytes, -0 and a BF16 NaN payload. No casts are made by the codec.
+        let fixture = include_bytes!("../tests/fixtures/xkv_dense_mixed_float.xkv");
+        let limits = Limits::default();
+        let parsed = read(fixture.as_slice(), limits).unwrap();
+        assert_eq!(parsed.descriptor.k.dim_order, DimOrder::GgmlLlamaPermuted);
+        assert_eq!(parsed.descriptor.k.encoding, "f32");
+        assert_eq!(parsed.descriptor.v.encoding, "bf16");
+        assert_eq!(parsed.descriptor.validate(limits).unwrap(), 56);
+        assert_eq!(&parsed.layers[0].k[24..28], &(-0.0f32).to_le_bytes());
+        assert_eq!(&parsed.layers[0].v[22..24], &0x7fc5u16.to_le_bytes());
+        let mut written = Vec::new();
+        write(&mut written, &parsed, limits).unwrap();
+        assert_eq!(read(written.as_slice(), limits).unwrap(), parsed);
     }
 
     #[test]

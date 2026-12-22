@@ -1,9 +1,11 @@
 # Experimental offline XKV1 interoperation
 
-KITT implements the dense full-prefix, unrotated **f16 storage** subset of the
+KITT implements the dense full-prefix **f16, bf16 and f32 wire** subset of the
 [NeuralSplice XKV1 specification](https://github.com/joshuaswarren/neuralsplice/blob/main/xkv-bridge/SPEC.md).
-K is already rotated by ordinary split-half RoPE; “unrotated storage” means no
-additional Hadamard rotation. The wire order is `[KV head, token, head dim]`.
+The wire codec preserves each declared encoding and head-dimension order
+exactly, without requantizing or casting. The local runtime still imports
+and exports **f16 only**. Its K is already rotated by ordinary split-half RoPE
+and has no additional Hadamard rotation. Wire order is `[KV head, token, head dim]`.
 The engine adapter currently admits only explicitly validated dense Qwen3
 checkpoints, no recurrent/sparse/windowed attention, adapters, draft models,
 RoPE scaling, mixed formats, or quantized KV. A lossless byte transpose alone
@@ -41,13 +43,20 @@ it for qualification rather than the performance path. Without `--verify`,
 transferred first token already completes the requested output (no state
 continuation occurs).
 
-Default maximum logical state is 32 MiB; `--max-state-mib` may be 1–512, limited
-further by available host RAM. Request and decode size are checked before
-prefill. The decoder verifies descriptor compatibility before allocating whole
-state, then exact IDs, coverage, frame sequence, checksums and END before
-loading any cache state. The existing file size/individual frame limits are
-also enforced. Whole-state staging is used; large cross-engine layer-streaming
-is a future optimization, not a current performance claim.
+Default maximum logical state is 32 MiB; `--max-state-mib` may be 1–512.
+Export and decode are further limited by available host RAM. Inspection
+checks the entire stream with a 64 KiB tensor-read buffer and does not retain
+KV or return raw IDs. It can inspect supported f32/bf16 files even though this
+runtime refuses to import them.
+
+After prefill, export converts and writes one layer at a time. Decode checks
+the descriptor before allocating state, then reads frames directly into
+private layers and converts complete layers into the eventual runtime state.
+There are at most four unfinished wire layers at a time; send layers
+sequentially when possible. Interleaving more than four incomplete layers
+fails closed. An input is not adopted unless frame order, CRC, exact coverage,
+END, EOF and the independently supplied token IDs all pass. Physical runtime
+state must still fit in memory; this is not a memory-mapped GPU cache.
 
 ## Identity and external adapters
 
@@ -80,8 +89,9 @@ KITT CPU continuation against independent cold generation. It is a concrete
 wire interop test, **not** proof that an unrelated MLX/llama.cpp/vLLM engine
 can produce identical logits or state. For physical CUDA/Vulkan/HIP and an
 actual external engine, validate exact token IDs with the target checkpoint
-before deployment. Q4/Q8/BF16, rotated and recurrent/hybrid formats, external
-engine execution parity and prefill/transfer overlap remain uncertified.
+before deployment. Q4/Q8, extra Hadamard rotation, recurrent/hybrid state,
+runtime BF16/F32 import, external-engine execution parity and actual overlap
+with prefill remain unsupported or unverified.
 
 For the native GPU adapter's focused qualification, run explicitly on a
 supported physical CUDA/HIP machine in F16 mode (missing hardware fails this

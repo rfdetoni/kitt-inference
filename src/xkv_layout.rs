@@ -8,7 +8,7 @@ use crate::gpu_model::handoff_prefix_sha256;
 use crate::identity::Sha256;
 use crate::model::{CpuKv, CpuKvType, LayerState, Model, State};
 use crate::xkv::{
-    Descriptor, DimOrder, Identity, Layer, Limits, RopeStyle, Sequence, TensorFormat,
+    self, Descriptor, DimOrder, Identity, Layer, Limits, RopeStyle, Sequence, TensorFormat,
 };
 use anyhow::{Context, ensure};
 use half::f16;
@@ -390,18 +390,47 @@ fn reserved<T: Clone>(size: usize, value: T) -> anyhow::Result<Vec<T>> {
     Ok(out)
 }
 
-/// Export a fresh, text-only F16 CPU state created from precisely `tokens`.
-/// Caller supplies the sampled next token, not a token already in the state.
-/// An empty model ID uses the local content-addressed default.
-pub fn export_cpu_xkv(
+/// A validated source with enough metadata to serialize each layer independently.
+pub struct XkvSource<'a, F> {
+    pub(crate) descriptor: Descriptor,
+    pub(crate) tokens: &'a [u32],
+    pub(crate) produce: F,
+}
+
+impl<F: FnMut(usize) -> anyhow::Result<Layer>> XkvSource<'_, F> {
+    pub fn write(self, out: impl std::io::Write, limits: Limits) -> anyhow::Result<()> {
+        xkv::write_layers(
+            out,
+            &self.descriptor,
+            Some(self.tokens),
+            limits,
+            self.produce,
+        )
+    }
+
+    pub(crate) fn collect(self) -> anyhow::Result<Sequence> {
+        let layers = (0..self.descriptor.n_layer as usize)
+            .map(self.produce)
+            .collect::<anyhow::Result<_>>()?;
+        Ok(Sequence {
+            descriptor: self.descriptor,
+            tokens: Some(self.tokens.to_vec()),
+            layers,
+        })
+    }
+}
+
+/// Stream a fresh, text-only F16 CPU state created from precisely `tokens`.
+/// The caller supplies the sampled next token, not a token already in the state.
+pub fn cpu_xkv_source<'a>(
     model: &Model<'_>,
-    state: &State,
+    state: &'a State,
     model_id: &str,
     vocab_fingerprint: &str,
-    tokens: &[u32],
+    tokens: &'a [u32],
     next_token: u32,
     cap: usize,
-) -> anyhow::Result<Sequence> {
+) -> anyhow::Result<XkvSource<'a, impl FnMut(usize) -> anyhow::Result<Layer> + 'a>> {
     let profile = XkvProfile::for_model(model)?;
     let layout = profile.layout(tokens.len(), i32::MAX as usize, cap)?;
     let descriptor = profile.descriptor(model_id, vocab_fingerprint, tokens, next_token)?;
@@ -414,25 +443,140 @@ pub fn export_cpu_xkv(
             && state.ple_prev == [-1; 2],
         "CPU state is not the exact contiguous F16 text prefix"
     );
-    let layers = state
-        .layers
-        .iter()
-        .map(|layer| {
-            let LayerState::Attn { k, v, ik } = layer else {
-                anyhow::bail!("non-attention CPU layer");
-            };
-            ensure!(ik.is_empty(), "CPU XKV cannot transfer a sparse index");
-            Ok(Layer {
-                k: layout.export_cpu(k)?,
-                v: layout.export_cpu(v)?,
-            })
+    let produce = move |i: usize| {
+        let Some(LayerState::Attn { k, v, ik }) = state.layers.get(i) else {
+            anyhow::bail!("non-attention CPU layer");
+        };
+        ensure!(ik.is_empty(), "CPU XKV cannot transfer a sparse index");
+        Ok(Layer {
+            k: layout.export_cpu(k)?,
+            v: layout.export_cpu(v)?,
         })
-        .collect::<anyhow::Result<_>>()?;
-    Ok(Sequence {
+    };
+    Ok(XkvSource {
         descriptor,
-        tokens: Some(tokens.to_vec()),
-        layers,
+        tokens,
+        produce,
     })
+}
+
+pub fn export_cpu_xkv(
+    model: &Model<'_>,
+    state: &State,
+    model_id: &str,
+    vocab_fingerprint: &str,
+    tokens: &[u32],
+    next_token: u32,
+    cap: usize,
+) -> anyhow::Result<Sequence> {
+    cpu_xkv_source(
+        model,
+        state,
+        model_id,
+        vocab_fingerprint,
+        tokens,
+        next_token,
+        cap,
+    )?
+    .collect()
+}
+
+// Stages a complete runtime image with at most four unfinished wire layers.
+// Consumers do not see the staged image unless the descriptor, every frame,
+// terminal END, EOF and the exact caller-supplied token IDs are valid.
+impl XkvProfile {
+    pub(crate) fn read_staged<T>(
+        &self,
+        input: impl std::io::Read,
+        model_id: &str,
+        vocab_fingerprint: &str,
+        expected_ids: &[u32],
+        max_ctx: usize,
+        limits: Limits,
+        mut convert: impl FnMut(Layout, Layer) -> anyhow::Result<T>,
+    ) -> anyhow::Result<(Vec<T>, Vec<u32>, XkvImported)> {
+        let layout = self.layout(expected_ids.len(), max_ctx, limits.max_state_bytes)?;
+        let mut staged = Vec::new();
+        staged
+            .try_reserve_exact(self.n_layer)
+            .context("cannot reserve XKV runtime layer table")?;
+        let received = xkv::read_layers(
+            input,
+            limits,
+            4,
+            Some(expected_ids),
+            |d| {
+                self.validate_descriptor(
+                    model_id,
+                    vocab_fingerprint,
+                    d,
+                    max_ctx,
+                    limits.max_state_bytes,
+                )
+                .map_err(|_| xkv::Error::Mismatch("checkpoint, geometry or tokenizer"))
+            },
+            |index, layer| {
+                let layer = convert(layout, layer)
+                    .map_err(|_| xkv::Error::Capacity("runtime layer staging"))?;
+                staged.push((index, layer));
+                Ok(())
+            },
+        )?;
+        let ids = received
+            .tokens
+            .context("XKV requires exact TOKENS for runtime import")?;
+        let next_token = u32::try_from(received.descriptor.next_token)?;
+        staged.sort_unstable_by_key(|(index, _)| *index);
+        Ok((
+            staged.into_iter().map(|(_, layer)| layer).collect(),
+            ids,
+            XkvImported {
+                tokens: expected_ids.len(),
+                next_token,
+            },
+        ))
+    }
+}
+
+pub fn import_cpu_xkv_stream(
+    model: &Model<'_>,
+    model_id: &str,
+    vocab_fingerprint: &str,
+    expected_ids: &[u32],
+    input: impl std::io::Read,
+    max_ctx: usize,
+    limits: Limits,
+) -> anyhow::Result<(State, XkvImported)> {
+    let profile = XkvProfile::for_model(model)?;
+    let (layers, _, info) = profile.read_staged(
+        input,
+        model_id,
+        vocab_fingerprint,
+        expected_ids,
+        max_ctx.min(i32::MAX as usize),
+        limits,
+        cpu_layer,
+    )?;
+    Ok((cpu_state(layers, info.tokens), info))
+}
+
+fn cpu_layer(layout: Layout, layer: Layer) -> anyhow::Result<LayerState> {
+    Ok(LayerState::Attn {
+        k: layout.import_cpu(&layer.k)?,
+        v: layout.import_cpu(&layer.v)?,
+        ik: Vec::new(),
+    })
+}
+
+fn cpu_state(layers: Vec<LayerState>, tokens: usize) -> State {
+    State {
+        layers,
+        pos: tokens,
+        kv_types: (CpuKvType::F16, CpuKvType::F16),
+        rope_pos: [tokens as i32; 4],
+        ple_hist: Vec::new(),
+        ple_prev: [-1; 2],
+    }
 }
 
 /// Build a new CPU state without modifying a live sequence. The next call to
@@ -458,23 +602,9 @@ pub fn import_cpu_xkv(
     let layers = sequence
         .layers
         .into_iter()
-        .map(|layer| {
-            Ok(LayerState::Attn {
-                k: layout.import_cpu(&layer.k)?,
-                v: layout.import_cpu(&layer.v)?,
-                ik: Vec::new(),
-            })
-        })
+        .map(|layer| cpu_layer(layout, layer))
         .collect::<anyhow::Result<_>>()?;
-    let state = State {
-        layers,
-        pos: info.tokens,
-        kv_types: (CpuKvType::F16, CpuKvType::F16),
-        rope_pos: [info.tokens as i32; 4],
-        ple_hist: Vec::new(),
-        ple_prev: [-1; 2],
-    };
-    Ok((state, info))
+    Ok((cpu_state(layers, info.tokens), info))
 }
 
 #[cfg(test)]

@@ -3,9 +3,9 @@
 //! per-position contiguous rows. Model-level checks independently require
 //! Qwen3's unscaled split-half RoPE and checkpoint head-dimension order.
 
-use super::{GpuModel, Parked, PartCopy, handoff_prefix_sha256};
-use crate::xkv::{Layer, Sequence};
-use crate::xkv_layout::{XkvImported, XkvProfile};
+use super::{GpuModel, KvCopy, Parked, PartCopy, handoff_prefix_sha256};
+use crate::xkv::{Layer, Limits, Sequence};
+use crate::xkv_layout::{XkvImported, XkvProfile, XkvSource};
 use anyhow::{Context, ensure};
 
 impl GpuModel<'_> {
@@ -76,14 +76,14 @@ impl GpuModel<'_> {
 
     /// Copy only the administrator's unshifted saved text state. An external
     /// caller must bind the next ID to the logits from the same prefix.
-    pub fn export_xkv(
+    pub fn xkv_source(
         &self,
         model_id: &str,
         vocab_fingerprint: &str,
         expected_prefix: &str,
         next_token: u32,
         cap: usize,
-    ) -> anyhow::Result<Sequence> {
+    ) -> anyhow::Result<XkvSource<'_, impl FnMut(usize) -> anyhow::Result<Layer> + '_>> {
         let profile = self.xkv_profile()?;
         let tokens = &self.saved_ids;
         let layout = profile.layout(tokens.len(), self.ctx, self.handoff_max_bytes(cap))?;
@@ -97,17 +97,68 @@ impl GpuModel<'_> {
         );
         let descriptor = profile.descriptor(model_id, vocab_fingerprint, tokens, next_token)?;
         let buffers = self.kv_bufs();
-        let mut layers = Vec::with_capacity(profile.n_layer);
-        for pair in buffers.chunks_exact(2) {
-            let k = layout.transpose(self.gpu.get::<u8>(pair[0].0, 0, layout.bytes)?, true)?;
-            let v = layout.transpose(self.gpu.get::<u8>(pair[1].0, 0, layout.bytes)?, true)?;
-            layers.push(Layer { k, v });
-        }
-        Ok(Sequence {
+        let produce = move |i: usize| {
+            let (k, v) = (buffers[2 * i].0, buffers[2 * i + 1].0);
+            Ok(Layer {
+                k: layout.transpose(self.gpu.get::<u8>(k, 0, layout.bytes)?, true)?,
+                v: layout.transpose(self.gpu.get::<u8>(v, 0, layout.bytes)?, true)?,
+            })
+        };
+        Ok(XkvSource {
             descriptor,
-            tokens: Some(tokens.clone()),
-            layers,
+            tokens,
+            produce,
         })
+    }
+
+    pub fn export_xkv(
+        &self,
+        model_id: &str,
+        vocab_fingerprint: &str,
+        expected_prefix: &str,
+        next_token: u32,
+        cap: usize,
+    ) -> anyhow::Result<Sequence> {
+        self.xkv_source(
+            model_id,
+            vocab_fingerprint,
+            expected_prefix,
+            next_token,
+            cap,
+        )?
+        .collect()
+    }
+
+    pub fn import_xkv_stream(
+        &mut self,
+        model_id: &str,
+        vocab_fingerprint: &str,
+        expected_ids: &[u32],
+        input: impl std::io::Read,
+        mut limits: Limits,
+    ) -> anyhow::Result<XkvImported> {
+        let profile = self.xkv_profile()?;
+        ensure!(
+            !self.slot_shifted(0),
+            "XKV target is an image or windowed slot"
+        );
+        limits.max_state_bytes = self.handoff_max_bytes(limits.max_state_bytes);
+        let (layers, ids, imported) = profile.read_staged(
+            input,
+            model_id,
+            vocab_fingerprint,
+            expected_ids,
+            self.ctx,
+            limits,
+            |layout, layer| {
+                Ok([
+                    layout.transpose(layer.k, false)?.into(),
+                    layout.transpose(layer.v, false)?.into(),
+                ])
+            },
+        )?;
+        self.publish_xkv(ids, layers.into_iter().flatten().collect())?;
+        Ok(imported)
     }
 
     /// Validate compatibility, all dimensions, exact IDs and budget before
@@ -137,10 +188,15 @@ impl GpuModel<'_> {
         let ids = sequence.tokens.context("XKV requires exact token IDs")?;
         let mut kv = Vec::with_capacity(profile.n_layer * 2);
         for layer in sequence.layers {
-            kv.push(layout.transpose(layer.k, false)?);
-            kv.push(layout.transpose(layer.v, false)?);
+            kv.push(layout.transpose(layer.k, false)?.into());
+            kv.push(layout.transpose(layer.v, false)?.into());
         }
-        let parked = Parked {
+        self.publish_xkv(ids, kv)?;
+        Ok(info)
+    }
+
+    fn publish_xkv(&mut self, ids: Vec<u32>, kv: Vec<KvCopy>) -> anyhow::Result<()> {
+        self.publish_handoff(Parked {
             ids,
             owner: 0,
             parts: vec![PartCopy {
@@ -149,8 +205,7 @@ impl GpuModel<'_> {
                 kv,
             }],
             sys: false,
-        };
-        self.publish_handoff(parked)?;
-        Ok(info)
+        })?;
+        Ok(())
     }
 }

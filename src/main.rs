@@ -1,4 +1,5 @@
 mod xkv_cli;
+mod slot_sched;
 use clap::{Args, Parser, Subcommand};
 use anyhow::Context;
 use kitt_inference::memory;
@@ -5567,6 +5568,10 @@ fn think_close_str(close_nl: bool, tail: &str) -> &'static str {
     if !close_nl { "</think>" } else if tail.ends_with('\n') { "</think>\n\n" } else { "\n</think>\n\n" }
 }
 
+fn speculative_room(remaining: usize, anchor_emitted: bool, stable_sampler: bool) -> Option<usize> {
+    stable_sampler.then(|| remaining.saturating_sub(usize::from(!anchor_emitted)))
+}
+
 /// Decoding of up to `n` tokens after `logits`; `emit` gets each new complete piece of text and returns true to stop.
 /// When `think_cap` is `Some((start_open, budget, close_nl))` with `budget > 0`, forces `</think>\n\n` (when `close_nl`)
 /// or bare `</think>` (Qwen4, where `render_qwen4` omits newlines around `</think>`) once `out.len() >= budget`
@@ -5635,6 +5640,10 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             g.mark_reply(fed.len(), row)?;
         }
         let mut constrained_batch = false;
+        // A phase temperature or forced think close can change the sampler
+        // after any emitted token. Keep future logits, not pre-picked tokens, in
+        // those requests; even greedy look-ahead could use the wrong phase.
+        let room = speculative_room(n - out.len(), first, free && !track_think);
         let toks = match r {
             Runner::Gpu(g) if constrained_spec && g.supports_constrained_ngram() => {
                 let cap = n - out.len() - usize::from(!first);
@@ -5643,16 +5652,14 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 constrained_batch = true;
                 toks
             }
-            Runner::Gpu(g) if free && mtp && g.ngram.is_some() && n - out.len() > g.k + 1 => {
-                let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;
+            Runner::Gpu(g) if mtp && g.ngram.is_some() && let Some(room) = room.filter(|&n| n >= g.k && n > 0) => {
+                let (toks, nx, rw) = g.hybrid_spec_step_bounded(next, row, smp, room)?;
                 (ahead, row) = (Some(nx), rw);
                 toks
             }
-            Runner::Gpu(g) if free && mtp => {
-                // The first token is already in out. Every later step still needs room for next.
-                let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n - out.len() - usize::from(!first)) };
+            Runner::Gpu(g) if mtp && let Some(room) = room => {
                 // The last token, whitespace: the next history trims it, so the state kept for it stays before it.
-                if cap == 0 && !g.has_dflash() && !g.has_ext_draft() && tok.decode(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty()) {
+                if g.k.min(room) == 0 && !g.has_dflash() && !g.has_ext_draft() && tok.decode(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty()) {
                     if !first {
                         out.push(next);
                         term::decoded(1);
@@ -5660,20 +5667,20 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                     }
                     break 'outer;
                 }
-                let k = std::mem::replace(&mut g.k, cap);
-                let r = g.spec_step(next, row, smp);
-                g.k = k;
-                let (toks, nx, rw) = r?;
+                let (toks, nx, rw) = g.spec_step_bounded(next, row, smp, room)?;
                 (ahead, row) = (Some(nx), rw);
                 toks
             }
-            Runner::Gpu(g) if free && g.ngram.is_some() => {
-                let (toks, nx) = g.ngram_spec_step(next, smp)?;
+            Runner::Gpu(g) if g.ngram.is_some() && let Some(room) = room => {
+                let (toks, nx) = g.ngram_spec_step_bounded(next, smp, room)?;
                 ahead = Some(nx);
                 toks
             }
             // Greedy without MTP: the argmax on the GPU, so only the token id is copied back, not the logits.
-            Runner::Gpu(g) if free && smp.temp <= 0.0 => { ahead = Some(g.step_greedy(next)?); vec![next] }
+            Runner::Gpu(g) if room.is_some() && smp.temp <= 0.0 => { ahead = Some(g.step_greedy(next)?); vec![next] }
+            // Keep the draft and prompt cache synchronized even though the
+            // phase-sensitive sampler must pick from full logits next time.
+            Runner::Gpu(g) if free && track_think => { logits = g.force_tokens(&[next], &mut row)?; vec![next] }
             // `--parallel`: a slot's step waits for the scheduler, which may prefill other prompts first, so the token
             // is emitted before it is fed (else every request's first token waits for all queued prefills).
             Runner::Slot(_) => { feed = true; vec![next] }
@@ -6055,9 +6062,9 @@ fn gguf_file(p: &Path) -> anyhow::Result<()> {
 enum Job {
     /// `prefill_cached` in a free slot; answers the logits, the tokens reused, the slot and when the prefill began.
     /// `gone` is set when the client leaves while the chat waits for a slot; the chat is then dropped.
-    Chat { ids: Vec<u32>, sys: usize, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
+    Chat { ids: Vec<u32>, sys: usize, keep: usize, owner: u64, queued_at: Instant, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// `prefill_image_with` in a free slot, answered as `Chat`.
-    Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64>, sys: usize, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
+    Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64>, sys: usize, keep: usize, owner: u64, queued_at: Instant, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// One decode step in a slot the request holds; answers the greedy next token and the logits if `logits`.
     Step { slot: usize, token: u32, logits: bool, back: std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>> },
     /// The request is done with its slot.
@@ -6097,11 +6104,11 @@ struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u6
 impl Client {
     fn chat(&mut self, ids: &[u32], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
         let ids = ids.to_vec();
-        self.submit(|owner, gone, back| Job::Chat { ids, sys, keep, owner, gone, back })
+        self.submit(|owner, gone, back| Job::Chat { ids, sys, keep, owner, queued_at: Instant::now(), gone, back })
     }
     fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
         let (p, embs, hashes) = (p.clone(), embs.to_vec(), hashes.to_vec());
-        self.submit(|owner, gone, back| Job::Image { p, embs, hashes, sys, keep, owner, gone, back })
+        self.submit(|owner, gone, back| Job::Image { p, embs, hashes, sys, keep, owner, queued_at: Instant::now(), gone, back })
     }
     /// Send a prompt job and wait for its slot.
     fn submit(&mut self, job: impl FnOnce(u64, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>>) -> Job)
@@ -6150,28 +6157,50 @@ struct Sched {
     chats: std::collections::VecDeque<Job>,
     steps: Vec<(usize, u32, bool, std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>>)>,
     since: Option<Instant>,
+    gather: slot_sched::GatherWindow,
+    /// An older step left over from a full batch must not pay a second gather window.
+    ready_backlog: bool,
+    big_batch_min: usize,
     /// `Job::Slot`s, run before the next prefill.
     slot_jobs: Vec<Job>,
 }
 
 impl Sched {
-    /// How long a decode step waits for the other decoding slots' steps to share its forward.
-    const GATHER: Duration = Duration::from_millis(2);
-
     fn decoding(&self) -> usize { self.held.iter().filter(|&&h| h).count() }
 
-    /// The queued chat to start next: the one whose key holds the fewest slots, the oldest among those, so that one
-    /// customer's burst of requests does not hold back the others'. With one key (or none) it is the oldest.
+    /// Favor keys with fewer live slots, but stop bypassing an overdue queue head.
     fn next_chat(&self) -> Option<usize> {
+        let now = Instant::now();
         let holds = |o: u64| self.held.iter().zip(&self.who).filter(|&(&h, &w)| h && w == o).count();
-        (0..self.chats.len()).min_by_key(|&j| (if let Job::Chat { owner, .. } | Job::Image { owner, .. } = &self.chats[j] { holds(*owner) } else { usize::MAX }, j))
+        self.chats.iter().enumerate().filter_map(|(j, request)| {
+            let (Job::Chat { owner, queued_at, .. } | Job::Image { owner, queued_at, .. }) = request else { return None };
+            Some((slot_sched::queue_rank(now.saturating_duration_since(*queued_at), holds(*owner), j), j))
+        }).min_by_key(|&(rank, _)| rank).map(|(_, j)| j)
     }
 
-    /// How long to wait for jobs: until the steps of all decoding slots are in, at most `GATHER` after the first.
+    fn next_slot<'a>(&self, j: usize, owner: u64, keys: &[u32], image: bool,
+        slot_state: impl Fn(usize) -> (&'a [u32], u64, bool)) -> Option<(usize, usize)> {
+        self.held.iter().enumerate().filter(|&(_, held)| !*held).map(|(slot, _)| {
+            let (saved, saved_owner, shifted) = slot_state(slot);
+            let reused = slot_sched::reused_prefix(keys, saved, saved_owner == owner && (image || !shifted));
+            // If our cache score ties, leave a warmed state for another soon-to-run
+            // prompt instead of indiscriminately overwriting the oldest free slot.
+            let reserved = if shifted || saved.is_empty() { 0 } else {
+                self.chats.iter().enumerate().filter(|&(i, _)| i != j).take(slot_sched::LOOKAHEAD).any(|(_, job)| {
+                    matches!(job, Job::Chat { ids, keep, owner, .. } if saved_owner == *owner
+                        && ids.get(..*keep).is_some_and(|prefix| prefix.starts_with(saved)))
+                }).then_some(saved.len()).unwrap_or(0)
+            };
+            (slot_sched::slot_rank(reused, reserved, self.freed[slot], slot), (slot, reused))
+        }).max_by_key(|&(rank, _)| rank).map(|(_, slot)| slot)
+    }
+
+    /// Gather co-arriving requests only within the bounded adaptive window.
     fn wait(&self) -> Duration {
         match self.since {
-            Some(t) if self.steps.len() < self.decoding() => Self::GATHER.saturating_sub(t.elapsed()),
+            Some(t) if !self.ready_backlog && self.steps.len() < self.decoding() => self.gather.budget().saturating_sub(t.elapsed()),
             Some(_) => Duration::ZERO,
+            None if !self.chats.is_empty() && self.held.contains(&false) => Duration::ZERO,
             None => Duration::from_millis(5),
         }
     }
@@ -6190,7 +6219,9 @@ impl Sched {
         }
     }
 
-    fn ready(&self) -> bool { self.since.is_some_and(|t| self.steps.len() >= self.decoding() || t.elapsed() >= Self::GATHER) }
+    fn ready(&self) -> bool {
+        self.since.is_some_and(|t| self.ready_backlog || self.steps.len() >= self.decoding() || t.elapsed() >= self.gather.budget())
+    }
 
     /// One forward over the oldest steps (with more than `STEP_ROWS` slots decoding, each waits its turn), in slot order
     /// (fewer graphs to capture).
@@ -6200,11 +6231,15 @@ impl Sched {
         // `STEP_ROWS` rows, whose missed experts the CPU worker runs beside the GPU, was faster (Qwen3.6-35B-A3B, RTX 3060).
         // Dense 4: at 4 rows step_batch took 15.9 ms against step_rows' 17.0 (Qwen3-4B Q4_K_M) and 29.4 against 36.9
         // (BF16), and from 5 rows step_rows needs two forwards.
-        let min = std::env::var("STRATA_BATCH_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(if g.is_moe() { 16 } else { 4 });
+        let min = self.big_batch_min;
+        if !self.ready_backlog && let Some(t) = self.since {
+            self.gather.observe(t.elapsed(), self.steps.len(), self.decoding());
+        }
         let big = g.batch_cap() > 0 && self.steps.len() >= min;
         let cap = if big { g.batch_cap() } else { kitt_inference::gpu_model::step_rows_max() };
         let batch: Vec<_> = self.steps.drain(..self.steps.len().min(cap)).collect();
-        self.since = if self.steps.is_empty() { None } else { Some(Instant::now() - Self::GATHER) };
+        self.ready_backlog = !self.steps.is_empty();
+        self.since = self.ready_backlog.then(Instant::now);
         // Shifted image slots and architectures without batched decode use the single-slot forward. The scheduler
         // may still serve multiple requests, interleaving their independent slot states.
         let (lone, mut batch): (Vec<_>, Vec<_>) = batch.into_iter().partition(|b| g.serial_decode_only() || g.slot_shifted(b.0));
@@ -6215,19 +6250,71 @@ impl Sched {
         // A slot whose KV cannot grow for its token (no VRAM left) fails alone, not the whole forward.
         batch.retain(|b| match g.kv_step(b.0) { Ok(()) => true, Err(err) => { let _ = b.3.send(Err(err)); false } });
         if batch.is_empty() { return; }
+        let big = big && batch.len() >= min;
+        if !big && batch.len() > kitt_inference::gpu_model::step_rows_max() {
+            let mut overflow = batch.split_off(kitt_inference::gpu_model::step_rows_max());
+            overflow.append(&mut self.steps);
+            self.steps = overflow;
+            self.ready_backlog = true;
+            self.since = Some(Instant::now());
+        }
         batch.sort_by_key(|s| s.0);
         // The batched forwards read the current slot's RoPE offset: make an unshifted slot current.
         g.use_slot(batch[0].0);
-        let big = big && batch.len() >= min;
-        if !big && batch.len() > kitt_inference::gpu_model::step_rows_max() {
-            self.steps.extend(batch.drain(kitt_inference::gpu_model::step_rows_max()..));
-            self.since = Some(Instant::now() - Self::GATHER);
-        }
         let rows: Vec<_> = batch.iter().map(|b| (b.0, b.1, b.2)).collect();
         match if big { g.step_batch(&rows) } else { g.step_rows(&rows) } {
             Ok(rows) => for (b, l) in batch.into_iter().zip(rows) { let _ = b.3.send(Ok(l)); },
             Err(err) => for b in batch { let _ = b.3.send(Err(serve::copy_err(&err))); },
         }
+    }
+}
+
+#[cfg(test)]
+mod slot_admission_tests {
+    use super::*;
+
+    fn chat(ids: Vec<u32>, owner: u64, age: Duration) -> Job {
+        let keep = ids.len() - 1;
+        let (back, _) = std::sync::mpsc::channel();
+        Job::Chat { ids, owner, queued_at: Instant::now() - age, sys: 0, keep,
+            gone: std::sync::Arc::new(false.into()), back }
+    }
+
+    #[test]
+    fn slot_admission_preserves_another_queued_owners_exact_warm_slot() {
+        let mut s = Sched {
+            held: vec![false, false], freed: vec![0, 5], who: vec![0, 0], ..Default::default()
+        };
+        s.chats.push_back(chat(vec![7, 8], 12, Duration::ZERO));
+        s.chats.push_back(chat(vec![1, 2, 3], 42, Duration::ZERO));
+        let view = |idx| if idx == 0 { (&[1, 2][..], 42, false) } else { (&[][..], 12, false) };
+        // Unrelated work goes to the cold slot even though it was freed later.
+        assert_eq!(s.next_slot(0, 12, &[7], false, view), Some((1, 0)));
+        assert_eq!(s.next_slot(1, 42, &[1, 2], false, view), Some((0, 2)));
+        // A foreign owner with identical IDs never gains cache credit.
+        assert_eq!(s.next_slot(0, 12, &[1, 2], false, view), Some((1, 0)));
+        s.held[1] = true;
+        assert_eq!(s.next_slot(0, 12, &[1, 2], false, view), Some((0, 0)));
+    }
+
+    #[test]
+    fn slot_admission_stops_least_held_priority_from_starving_a_ready_owner() {
+        let mut s = Sched { held: vec![true, false], who: vec![42, 0], ..Default::default() };
+        s.chats.push_back(chat(vec![1, 2], 42, Duration::ZERO));
+        s.chats.push_back(chat(vec![3, 4], 12, Duration::ZERO));
+        assert_eq!(s.wait(), Duration::ZERO);
+        assert_eq!(s.next_chat(), Some(1));
+        s.chats[0] = chat(vec![1, 2], 42, slot_sched::MAX_BYPASS);
+        assert_eq!(s.next_chat(), Some(0));
+    }
+
+    #[test]
+    fn speculative_budget_accounts_for_anchor_and_refuses_phase_lookahead() {
+        assert_eq!(speculative_room(0, true, true), Some(0));
+        assert_eq!(speculative_room(1, false, true), Some(0));
+        assert_eq!(speculative_room(7, true, true), Some(7));
+        assert_eq!(speculative_room(7, false, true), Some(6));
+        assert_eq!(speculative_room(7, false, false), None);
     }
 }
 
@@ -6248,7 +6335,10 @@ impl Serving {
         std::thread::scope(|sc| {
             // Owned here, so that a panic drops the queued jobs' reply channels and the request threads end (the
             // scope then joins them and the panic goes on).
-            let (jobs, mut s) = (jobs, Sched { held: vec![false; n], freed: vec![0; n], who: vec![0; n], ..Default::default() });
+            let gather = slot_sched::GatherWindow::new(std::env::var_os("KITT_INFERENCE_SCHEDULER_ADAPT").is_none_or(|v| v != "0"));
+            let big_batch_min = std::env::var("STRATA_BATCH_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(if g.is_moe() { 16 } else { 4 });
+            let (jobs, mut s) = (jobs, Sched { held: vec![false; n], freed: vec![0; n], who: vec![0; n],
+                gather, big_batch_min, ..Default::default() });
             let mut open = true;
             loop {
                 while open && next.lock().unwrap().is_none() {
@@ -6305,12 +6395,16 @@ impl Serving {
                         _ => unreachable!("only slot, vram and slots jobs are queued here"),
                     }
                 }
+                // Do not put an entire new prefill chunk ahead of decode
+                // work that already has a complete batch or expired wait.
+                if s.ready() { s.run(g); }
                 // Prefill between decode steps, in the free slot whose saved state the prompt extends the furthest, else
                 // the least recently used one.
                 s.chats.retain(|j| !matches!(j, Job::Chat { gone, .. } | Job::Image { gone, .. } if gone.load(Relaxed)));
                 // Models with a batched forward prefill the queued prompts together, one free slot each.
                 let lim = g.batch_cap().max(1);
                 let fits = |c: &Job| matches!(c, Job::Chat { ids, .. } if ids.len() <= g.ctx());
+                let slot_state = |slot| { let (ids, owner) = g.slot_saved(slot); (ids, owner, g.slot_shifted(slot)) };
                 let mut adm: Vec<(usize, Job)> = vec![];
                 // An image prompt runs alone, in the free slot whose saved state its cache keys extend the furthest
                 // (the keys `prefill_image_with` matches), else the least recently used one. Taking the least
@@ -6318,22 +6412,22 @@ impl Serving {
                 // than the one with its state: with several slots each turn prefilled from a stale or foreign state.
                 if let Some(j) = s.next_chat().filter(|&j| matches!(s.chats[j], Job::Image { .. })) {
                     let Job::Image { p, hashes, keep, owner, .. } = &s.chats[j] else { unreachable!() };
-                    let keep = if hashes.len() == p.images.len() { (*keep).min(p.ids.len() - 1) } else { 0 };
+                    let keep = if hashes.len() == p.images.len() { (*keep).min(p.ids.len().saturating_sub(1)) } else { 0 };
                     let keys = p.cache_keys(hashes);
-                    let pick = (0..n).filter(|&i| !s.held[i]).max_by_key(|&i| {
-                        let (sv, o) = g.slot_saved(i);
-                        (if o == *owner && keys[..keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
-                    });
-                    if let Some(sl) = pick { adm.push((sl, s.chats.remove(j).unwrap())); }
+                    if let Some((sl, _)) = s.next_slot(j, *owner, &keys[..keep], true, slot_state) {
+                        adm.push((sl, s.chats.remove(j).unwrap()));
+                    }
                 }
+                let mut work_window: Option<(usize, usize)> = None;
                 while adm.len() < lim && !matches!(adm.first(), Some((_, Job::Image { .. }))) {
                     let Some(j) = s.next_chat() else { break };
                     if !adm.is_empty() && !(fits(&s.chats[j]) && fits(&adm[0].1)) { break; }
                     let Job::Chat { ids, keep, owner, .. } = &s.chats[j] else { break };
-                    let Some(sl) = (0..n).filter(|&i| !s.held[i]).max_by_key(|&i| {
-                        let (sv, o) = g.slot_saved(i);
-                        (if o == *owner && ids[..*keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
-                    }) else { break };
+                    let Some((sl, reused)) = s.next_slot(j, *owner, &ids[..*keep], false, slot_state) else { break };
+                    let work = ids.len().saturating_sub(reused);
+                    let (lo, hi) = work_window.map_or((work, work), |(lo, hi)| (lo.min(work), hi.max(work)));
+                    if !slot_sched::comparable_work(lo, hi) { break; }
+                    work_window = Some((lo, hi));
                     // Held while the rest are chosen, so that `next_chat` counts it against its key.
                     (s.held[sl], s.who[sl]) = (true, *owner);
                     adm.push((sl, s.chats.remove(j).unwrap()));

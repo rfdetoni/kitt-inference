@@ -3,7 +3,8 @@
 
 use anyhow::{Context, bail, ensure};
 use serde_json::Value;
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// A `logit_bias` entry: a token id, or a text whose every token gets the bias (llama.cpp).
 #[derive(Clone, Debug, PartialEq)]
@@ -160,10 +161,14 @@ fn percent_decode(s: &str) -> Option<String> {
 /// The grammar of a request's `response_format`: `text` is none, `json_object` any JSON object (or, with a
 /// `schema`, that schema as llama.cpp's server takes it), `json_schema` the OpenAI form `{"json_schema": {"schema"}}`.
 pub fn response_format(v: &Json) -> anyhow::Result<Option<Grammar>> {
+    response_format_shared(v).map(|grammar| grammar.map(Arc::unwrap_or_clone))
+}
+
+pub(crate) fn response_format_shared(v: &Json) -> anyhow::Result<Option<Arc<Grammar>>> {
     let schema = match v.get("type").str() {
         _ if v.null() => return Ok(None),
         Some("text") => return Ok(None),
-        Some("json_object") if v.get("schema").null() => return Grammar::parse(JSON_GBNF).map(Some),
+        Some("json_object") if v.get("schema").null() => return Grammar::parse_shared(JSON_GBNF).map(Some),
         Some("json_object") => v.get("schema"),
         Some("json_schema") => v.get("json_schema").get("schema").opt().unwrap_or(v.get("schema")),
         _ => bail!("response_format.type must be text, json_object or json_schema"),
@@ -173,7 +178,7 @@ pub fn response_format(v: &Json) -> anyhow::Result<Option<Grammar>> {
     let root = g.rule(schema)?;
     let mut src = format!("root ::= {root}\n");
     for (i, r) in g.rules.iter().enumerate() { src += &format!("s{i} ::= {r}\n"); }
-    Grammar::parse(&(src + JSON_RULES)).map(Some)
+    Grammar::parse_shared(&(src + JSON_RULES)).map(Some)
 }
 
 /// A JSON schema written out as GBNF rules `s0`, `s1`, ...: `type` (one or a list), `properties` with `required`
@@ -431,7 +436,7 @@ enum Elem { Chars(bool, Vec<(u32, u32)>), Rule(usize) }
 
 /// A parsed GBNF grammar: each rule is a list of alternatives, each a sequence; repetitions and groups are rules of
 /// their own, as in llama.cpp.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Grammar { rules: Vec<Vec<Vec<Elem>>>, root: usize }
 
 /// Limits for a grammar that comes with a request: its length, the nesting of groups, the elements and rules the
@@ -611,6 +616,16 @@ impl Parser {
 }
 
 impl Grammar {
+    /// Reuse the engine's built-in JSON grammar across requests. Never keep
+    /// arbitrary user-provided grammar or schema source in a process-wide cache.
+    pub fn parse_shared(src: &str) -> anyhow::Result<Arc<Grammar>> {
+        static JSON: OnceLock<Arc<Grammar>> = OnceLock::new();
+        if src != JSON_GBNF { return Self::parse(src).map(Arc::new); }
+        if let Some(g) = JSON.get() { return Ok(g.clone()); }
+        let g = Arc::new(Self::parse(src)?);
+        Ok(JSON.get_or_init(|| g).clone())
+    }
+
     pub fn parse(src: &str) -> anyhow::Result<Grammar> {
         ensure!(src.chars().count() <= MAX_CHARS, "grammar: longer than {MAX_CHARS} characters");
         let mut p = Parser { c: src.chars().collect(), i: 0, names: vec![], rules: vec![], nest: 0, elems: 0 };
@@ -743,9 +758,75 @@ impl Grammar {
     }
 }
 
-/// Where a grammar is in the reply.
+// A bounded per-request memo of exact grammar states and the cost of each
+// token check. Cost matters: the original mask's global expansion budget is
+// shared across tokens, and pre-banned tokens do not consume it. Reusing only
+// complete per-token checks preserves this behavior even if logits/bias change.
+const CACHE_BYTES: usize = 2 << 20;
+const CACHE_STATES: usize = 4;
+const CACHE_STACK_FRAMES: usize = 256;
+const UNKNOWN: u32 = u32::MAX;
+const ALLOWED: u32 = 1 << 31;
+type Stack = Vec<(usize, usize, usize)>;
+
+struct MaskEntry {
+    stacks: Vec<Stack>,
+    part: Vec<u8>,
+    eos: Vec<u32>,
+    checks: Vec<u32>,
+}
+impl MaskEntry {
+    fn size(&self) -> usize {
+        std::mem::size_of::<Self>() + self.stacks.capacity() * std::mem::size_of::<Stack>()
+            + self.stacks.iter().map(|stack| stack.capacity() * std::mem::size_of::<(usize,usize,usize)>()).sum::<usize>()
+            + self.part.capacity() + self.eos.capacity() * 4 + self.checks.capacity() * 4
+    }
+}
+#[derive(Default)]
+struct MaskCache { entries: VecDeque<MaskEntry>, bytes: usize }
+impl MaskCache {
+    fn entry(&mut self, m: &Matcher, eos: &[u32], vocab: usize) -> Option<&mut MaskEntry> {
+        if let Some(pos) = self.entries.iter().position(|e| e.checks.len() == vocab && e.stacks == m.stacks && e.part == m.part && e.eos == eos) {
+            let entry = self.entries.remove(pos)?;
+            self.entries.push_front(entry);
+            return self.entries.front_mut();
+        }
+        if vocab == 0 || vocab > CACHE_BYTES / 4 || m.stacks.len() > CACHE_STACK_FRAMES
+            || m.stacks.iter().map(Vec::len).sum::<usize>() > CACHE_STACK_FRAMES || eos.len() > 128 { return None; }
+        let bytes = std::mem::size_of::<MaskEntry>() + m.stacks.len() * std::mem::size_of::<Stack>()
+            + m.stacks.iter().map(|stack| stack.len() * std::mem::size_of::<(usize,usize,usize)>()).sum::<usize>()
+            + m.part.len() + eos.len() * 4 + vocab * 4;
+        if bytes > CACHE_BYTES { return None; }
+        // Evict prior allocations before reserving a new state (not after).
+        while self.entries.len() >= CACHE_STATES || self.bytes + bytes > CACHE_BYTES {
+            let removed = self.entries.pop_back()?;
+            self.bytes -= removed.size();
+        }
+        let mut checks = Vec::new();
+        checks.try_reserve_exact(vocab).ok()?;
+        checks.resize(vocab, UNKNOWN);
+        let entry = MaskEntry { stacks: m.stacks.clone(), part: m.part.clone(), eos: eos.to_vec(), checks };
+        let bytes = entry.size();
+        if self.bytes + bytes > CACHE_BYTES { return None; }
+        self.bytes += bytes;
+        self.entries.push_front(entry);
+        self.entries.front_mut()
+    }
+}
+
+/// Where a grammar is in the reply. Clones (including speculative verification)
+/// share the memo solely inside the originating request. No mask state survives
+/// into another user's request, and the cache never contains logits.
 #[derive(Clone)]
-struct Matcher { g: Arc<Grammar>, stacks: Vec<Vec<(usize, usize, usize)>>, part: Vec<u8>, bytes: Arc<Vec<Vec<u8>>> }
+struct Matcher { g: Arc<Grammar>, stacks: Vec<Stack>, part: Vec<u8>, bytes: Arc<Vec<Vec<u8>>>, cache: Option<Arc<Mutex<MaskCache>>> }
+impl Matcher {
+    fn new(g: Arc<Grammar>, bytes: Arc<Vec<Vec<u8>>>) -> Self {
+        let stacks = g.start();
+        let cache = (std::env::var("KITT_GRAMMAR_MASK_CACHE").as_deref() != Ok("0"))
+            .then(|| Arc::new(Mutex::new(MaskCache::default())));
+        Self { g, stacks, part: vec![], bytes, cache }
+    }
+}
 
 /// The `logit_bias` and `grammar` of one request.
 #[derive(Clone)]
@@ -781,10 +862,7 @@ impl Constraint {
                 BiasKey::Text(s) => b.extend(tok.encode(s)?.into_iter().map(|id| (id, *v))),
             }
         }
-        let gram = grammar.map(|g| {
-            let stacks = g.start();
-            Matcher { g, stacks, part: vec![], bytes: tok.grammar_bytes() }
-        });
+        let gram = grammar.map(|g| Matcher::new(g, tok.grammar_bytes()));
         Ok(Some(Constraint { bias: b, gram, eos: tok.eos_ids(), wait: None }))
     }
 
@@ -812,16 +890,40 @@ impl Constraint {
         !b.is_empty() && m.g.feed(&m.stacks, &m.part, b, steps).is_some()
     }
 
-    /// Sets the logits of the tokens the grammar does not allow to -inf.
-    /// ponytail: one walk of the whole vocabulary (about 10 ms for 150K tokens); a token trie if that matters.
+    /// Sets invalid token logits to -inf. Repeated lexical states can reuse
+    /// exact checks, but the original work budget still applies in ID order.
     pub fn mask(&self, l: &mut [f32]) {
-        if self.gram.is_none() || self.wait.is_some() { return; }
-        let mut steps = MASK_STEPS;
+        let Some(m) = &self.gram else { return };
+        if self.wait.is_some() { return; }
+        if let Some(cache) = &m.cache && let Ok(mut cache) = cache.try_lock()
+            && let Some(entry) = cache.entry(m, &self.eos, l.len()) {
+            return self.mask_inner(l, Some(&mut entry.checks), MASK_STEPS);
+        }
+        self.mask_inner(l, None, MASK_STEPS);
+    }
+
+    fn mask_inner(&self, l: &mut [f32], mut checks: Option<&mut [u32]>, budget: usize) {
+        let mut steps = budget;
         for (t, x) in l.iter_mut().enumerate() {
-            // Each token gets at most its own budget, taken from what the mask has left.
+            if *x == f32::NEG_INFINITY { continue; }
             let mut mine = steps.min(STEPS);
             let left = steps - mine;
-            if *x != f32::NEG_INFINITY && !self.allows_in(t as u32, &mut mine) { *x = f32::NEG_INFINITY; }
+            // A check performed with a reduced budget is not interchangeable
+            // with a full-budget check. Never memoize it or use a full result.
+            let full = mine == STEPS;
+            let memo = if full { checks.as_deref_mut().map(|c| &mut c[t]) } else { None };
+            let allowed = match memo {
+                Some(value) if *value != UNKNOWN => {
+                    mine -= (*value & !ALLOWED) as usize;
+                    *value & ALLOWED != 0
+                }
+                memo => {
+                    let allowed = self.allows_in(t as u32, &mut mine);
+                    if let Some(value) = memo { *value = (STEPS - mine) as u32 | if allowed { ALLOWED } else { 0 }; }
+                    allowed
+                }
+            };
+            if !allowed { *x = f32::NEG_INFINITY; }
             steps = left + mine;
         }
     }
@@ -877,12 +979,79 @@ pub fn greedy(lim: &mut Option<Constraint>, logits: &mut [f32]) -> u32 {
 mod tests {
     use super::*;
 
+    fn mask_fixture(bytes: Vec<Vec<u8>>, grammar: &str) -> Constraint {
+        let g = Arc::new(Grammar::parse(grammar).unwrap());
+        let mut matcher = Matcher::new(g, Arc::new(bytes));
+        matcher.cache = Some(Arc::new(Mutex::new(MaskCache::default())));
+        Constraint { bias: vec![], gram: Some(matcher), eos: vec![0], wait: None }
+    }
+
+    #[test]
+    fn mask_memo_preserves_partial_budget_and_varying_prebans() {
+        let mut c = mask_fixture(vec![vec![], b"a".to_vec(), b"aa".to_vec(), b"b".to_vec(), b"ab".to_vec()],
+            r#"root ::= [a]*"#);
+        let mut uncached = vec![1.;5];
+        c.mask_inner(&mut uncached, None, MASK_STEPS);
+        let mut cached = vec![1.;5];
+        c.mask(&mut cached);
+        assert_eq!(cached, uncached);
+        let m = c.gram.as_ref().unwrap();
+        let cache = m.cache.as_ref().unwrap().clone();
+        let mut guard = cache.lock().unwrap();
+        let entry = guard.entry(m, &c.eos, 5).unwrap();
+        assert!(entry.checks.iter().all(|&v| v != UNKNOWN));
+        for budget in [0, 1, STEPS, STEPS + 1, MASK_STEPS] {
+            for seed in [vec![1.;5], vec![1., f32::NEG_INFINITY, 3., -1., 8.]] {
+                let mut a = seed.clone(); let mut b = seed;
+                c.mask_inner(&mut a, None, budget);
+                c.mask_inner(&mut b, Some(&mut entry.checks), budget);
+                assert_eq!(a,b,"budget {budget}");
+            }
+        }
+        drop(guard);
+        c.accept(1); // repeated grammar state is eligible only if the stack really matches.
+        c.eos = vec![3]; // the memo key includes EOS IDs, despite public mutability.
+        let mut a = vec![1.;5]; let mut b=a.clone();
+        c.mask_inner(&mut a,None,MASK_STEPS); c.mask(&mut b); assert_eq!(a,b);
+        assert!(cache.lock().unwrap().bytes <= CACHE_BYTES);
+    }
+
+    #[test]
+    fn grammar_cache_is_per_request_and_builtin_is_shared() {
+        assert!(Arc::ptr_eq(&Grammar::parse_shared(JSON_GBNF).unwrap(), &Grammar::parse_shared(JSON_GBNF).unwrap()));
+        let custom = "root ::= \"a\"";
+        assert!(!Arc::ptr_eq(&Grammar::parse_shared(custom).unwrap(), &Grammar::parse_shared(custom).unwrap()));
+        let a=mask_fixture(vec![vec![], b"a".to_vec()],custom);
+        let b=mask_fixture(vec![vec![], b"a".to_vec()],custom);
+        let cache = |c: &Constraint| c.gram.as_ref().unwrap().cache.as_ref().unwrap().clone();
+        assert!(!Arc::ptr_eq(&cache(&a), &cache(&b)));
+        assert!(Arc::ptr_eq(&cache(&a), &cache(&a.clone())));
+    }
+
+    #[test]
+    #[ignore = "explicit synthetic mask microbenchmark, not end-to-end GPU timing"]
+    fn grammar_mask_cache_benchmark() {
+        let bytes = (0..150_000usize).map(|i| if i==0 {vec![]} else {
+            [b'a'+ (i%26) as u8, b'a'+ ((i/26)%26) as u8, b'a'+ ((i/(26*26))%26) as u8].to_vec()
+        }).collect();
+        let c = mask_fixture(bytes, "root ::= [a-z]*");
+        let count=8;
+        let mut expected=vec![1.;150_000]; c.mask_inner(&mut expected,None,MASK_STEPS);
+        let started=std::time::Instant::now();
+        for _ in 0..count { let mut l=vec![1.;150_000]; c.mask_inner(&mut l,None,MASK_STEPS); assert_eq!(l,expected); }
+        let baseline=started.elapsed();
+        let started=std::time::Instant::now();
+        for _ in 0..count { let mut l=vec![1.;150_000]; c.mask(&mut l); assert_eq!(l,expected); }
+        let candidate=started.elapsed();
+        eprintln!("{count} masks of 150k tokens: uncached {baseline:?}, cached {candidate:?}; includes cold fill and exact equality checks");
+    }
+
     #[test]
     fn greedy_verify_masks_illegal_draft_and_does_not_advance_rejected_suffix() {
         let g = Arc::new(Grammar::parse("root ::= \"{}\"").unwrap());
         let bytes = Arc::new(vec![b"{".to_vec(), b"}".to_vec(), b"x".to_vec(), vec![]]);
         let mut smp = crate::ops::Sampler::greedy();
-        smp.limit = Some(Constraint { bias: vec![], gram: Some(Matcher { stacks: g.start(), g, part: vec![], bytes }), eos: vec![3], wait: None });
+        smp.limit = Some(Constraint { bias: vec![], gram: Some(Matcher::new(g, bytes)), eos: vec![3], wait: None });
         // Anchor already picked, grammar now needs a closing brace. The first
         // proposal is illegal and highest-scoring; row 1 must never be sampled.
         smp.note(0);
@@ -898,7 +1067,7 @@ mod tests {
         let g = Arc::new(Grammar::parse("root ::= \"{}\"").unwrap());
         let bytes = Arc::new(vec![b"{".to_vec(), b"}".to_vec(), b"x".to_vec(), vec![]]);
         let mut smp = crate::ops::Sampler::greedy();
-        smp.limit = Some(Constraint { bias: vec![], gram: Some(Matcher { stacks: g.start(), g, part: vec![], bytes }), eos: vec![3], wait: None });
+        smp.limit = Some(Constraint { bias: vec![], gram: Some(Matcher::new(g, bytes)), eos: vec![3], wait: None });
         smp.note(0);
         let mut logits = [0., 1., 9., 0., 0., 0., 5., 10.];
         assert_eq!(verify_greedy_prefix(&mut smp, &[1], &mut logits, 4).unwrap(), (1, 3));
@@ -935,7 +1104,7 @@ mod tests {
         let g = Arc::new(Grammar::parse(JSON_GBNF).unwrap());
         // tokens: 0 "{", 1 "}", 2 "hello", 3 `</think>` (special: no bytes), 4 end of turn
         let bytes = Arc::new(vec![b"{".to_vec(), b"}".to_vec(), b"hello".to_vec(), vec![], vec![]]);
-        let mut c = Constraint { bias: vec![], gram: Some(Matcher { stacks: g.start(), g, part: vec![], bytes }), eos: vec![4], wait: None };
+        let mut c = Constraint { bias: vec![], gram: Some(Matcher::new(g, bytes)), eos: vec![4], wait: None };
         c.after_think(3);
         assert!(c.allows(2) && c.allows(3));
         c.accept(2);
@@ -1238,7 +1407,7 @@ item ::= "- " [^\r\n\x0b\x0c\x85  ]+ "\n"
         let bytes = Arc::new(vec![
             b"{\"".to_vec(), vec![0xed], vec![0x95], vec![0x9c], vec![0xa0], vec![0xed, 0xa0], vec![0x80], vec![],
         ]);
-        let mut c = Constraint { bias: vec![], gram: Some(Matcher { stacks: g.start(), g: g.clone(), part: vec![], bytes }), eos: vec![7], wait: None };
+        let mut c = Constraint { bias: vec![], gram: Some(Matcher::new(g.clone(), bytes)), eos: vec![7], wait: None };
         c.accept(0);
         assert!(c.allows(1) && !c.allows(5));
         c.accept(1);

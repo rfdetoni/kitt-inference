@@ -2251,6 +2251,58 @@ mod tests {
     }
 
     #[test]
+    fn parked_pages_keep_native_encoding_and_restore_byte_exact() {
+        use super::super::KvCopy;
+        let dir = std::env::temp_dir().join(format!("kitt-shared-pc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 8192, 4, 0, 0).unwrap();
+        gm.cache_ram = 8 << 20;
+        const BASE: usize = 4096;
+        gm.kv_need(0, BASE + 1).unwrap();
+        let snapshot = |model: &mut GpuModel<'_>, branch: u32| {
+            model.saved_ids = vec![1; BASE];
+            model.saved_ids.push(branch);
+            model.saved_pos = model.saved_ids.len();
+            let mut state = model.snapshot_saved(8 << 20).unwrap().unwrap();
+            for buf in &mut state.parts[0].kv {
+                let row = buf.len() / (BASE + 1);
+                let mut values = vec![23; row * BASE];
+                values.resize(buf.len(), branch as u8);
+                *buf = KvCopy::from(values);
+            }
+            state
+        };
+        let mut a = snapshot(&mut gm, 2);
+        let mut b = snapshot(&mut gm, 3);
+        let unshared = gm.encode_cache_entries(Vec::new(), &[&a, &b]).unwrap();
+        assert!(b.share_prefix(&mut a) >= 256 << 10);
+        let shared = gm.encode_cache_entries(Vec::new(), &[&a, &b]).unwrap();
+        assert_eq!(unshared, shared, "the immutable storage layout must not change KITTPC02");
+        let parsed = gm.decode_cache_entries(shared.as_slice(), shared.len(), None).unwrap();
+        assert_eq!(parsed.len(), 2);
+        for (original, got) in [&a, &b].into_iter().zip(parsed) {
+            assert_eq!(original.ids, got.ids);
+            for (before, restored) in original.parts[0].kv.iter().zip(&got.parts[0].kv) {
+                assert!(before.chunks().flatten().eq(restored.chunks().flatten()));
+            }
+        }
+        gm.reset().unwrap();
+        assert!(gm.insert_parked(a));
+        assert!(gm.insert_parked(b));
+        gm.unpark(1).unwrap();
+        assert_eq!(gm.saved_ids[BASE], 2);
+        assert_eq!(gm.saved_pos, BASE + 1);
+        drop(gm);
+        drop(m);
+        drop(g);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn prompt_cache_keeps_the_history_before_a_kept_reply() {
         // A kept reply's state supersedes the state at the end of its history, but a next turn that renders the
         // reply differently (its reasoning dropped) continues only that history. In memory the stash serves it;
