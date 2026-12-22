@@ -66,6 +66,14 @@ State, cache, and data use separate KITT Inference directories. Existing Rusting
 
 See [adaptive speculation, cache, OECP discovery and performance validation](docs/NEURALSPLICE.md). Hardware-specific results require a measured reference run.
 
+### Version 0.2.0
+
+- Opt-in [CUDA paged KV](docs/CUDA_PAGED_KV.md) for supported dense Qwen3 F16 configurations, with same-owner prefix reuse and copy-on-write isolation.
+- Optional [pipelined XKV export and runtime adaptation](docs/ASYNC_RUNTIME.md), with bounded staging and pressure-aware decode scheduling.
+- [CUDA KV calibration](docs/KV_CALIBRATION.md) reports raw token/logit parity and measured latency before recommending a local profile. It does not change defaults.
+
+Native warm-start snapshots and handoff layout fingerprints include the engine version. Use a new prompt-cache file and run the same engine version on both sides of a native handoff. XKV1 framing is unchanged. No CUDA speedup is claimed without a physical benchmark.
+
 ## Development
 
 ```sh

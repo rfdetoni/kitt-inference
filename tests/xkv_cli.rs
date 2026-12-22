@@ -37,6 +37,12 @@ fn actual_xkv_cli_cold_cpu_export_decode_verify_identity_and_corruption() {
         assert_eq!(decoded["reused_tokens"],3);
     }
     let untouched=std::fs::read(&output).unwrap();
+    let pipelined=f.0.join("pipelined.xkv");
+    let pipelined_path=pipelined.to_str().unwrap();
+    doc(run(&model,"export",input,&["--output",pipelined_path,"--pipeline"]));
+    assert_eq!(std::fs::read(&pipelined).unwrap(),untouched);
+    let verified=doc(run(&model,"decode",input,&["--state",pipelined_path,"--verify"]));
+    assert_eq!(verified["token_ids"],decoded["token_ids"]);
     assert!(!run(&model,"export",input,&["--output",path]).status.success());
     assert_eq!(std::fs::read(&output).unwrap(),untouched);
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(&output).unwrap().permissions().mode()&0o077,0); }
@@ -78,4 +84,23 @@ pathlib.Path(sys.argv[2]).write_bytes(b''.join(frames))
     assert!(status.status.success(),"{}",String::from_utf8_lossy(&status.stderr));
     let decoded=doc(run(&model,"decode",input,&["--state",reframed.to_str().unwrap(),"--verify"]));
     assert_eq!(decoded["reference_parity_verified"],true);
+}
+
+/// Explicit qualification on a physical CUDA device: unavailable hardware is a failure.
+#[test]
+#[ignore = "requires a physical CUDA device"]
+fn xkv_cuda_pipeline_exports_identical_state_and_tokens() {
+    let root=std::env::temp_dir().join(format!("kitt-xkv-cuda-pipeline-{}",std::process::id()));
+    std::fs::create_dir(&root).unwrap(); let f=Fixture(root);
+    let model=f.0.join("tiny.gguf"); common::make_tokenized_qwen3(&model,0);
+    let serial=f.0.join("serial.xkv"); let stream=f.0.join("pipelined.xkv");
+    let input=br#"{"prompt":[1,2,3],"max_tokens":6}"#;
+    let a=doc(run(&model,"export",input,&["--gpu","--backend","cuda","--output",serial.to_str().unwrap()]));
+    let b=doc(run(&model,"export",input,&["--gpu","--backend","cuda","--output",stream.to_str().unwrap(),"--pipeline"]));
+    assert_eq!(a["backend"], "cuda");
+    assert_eq!(b["backend"], "cuda");
+    assert_eq!(std::fs::read(serial).unwrap(),std::fs::read(&stream).unwrap());
+    let result=doc(run(&model,"decode",input,&["--gpu","--backend","cuda","--state",stream.to_str().unwrap(),"--verify"]));
+    assert_eq!(result["backend"], "cuda");
+    assert_eq!(result["reference_parity_verified"], true);
 }

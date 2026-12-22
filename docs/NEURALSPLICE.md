@@ -102,3 +102,19 @@ All benchmark inputs and scopes are described in the linked documents. Real
 GPU/LAN throughput, prefill-over-wire overlap, hybrid/recurrent and mixed or
 quantized cross-engine state execution are separate qualification work. A
 successful tiny CPU wire roundtrip does not establish those speedups.
+
+### Further native optimization (opt-in qualification)
+
+- [CUDA VMM physical KV pages](CUDA_PAGED_KV.md) map independently allocated
+  device pages into contiguous virtual tensors, with same-owner prefix sharing
+  and copy-on-write. Existing attention kernels are retained.
+- [KV calibration](KV_CALIBRATION.md) qualifies independent K/V precision and
+  available CUDA dispatch choices against cold F16 raw IDs and logit drift.
+- [Asynchronous runtime controls](ASYNC_RUNTIME.md) describe bounded XKV
+  post-prefill staging/CRC/write overlap and measured, hysteretic host and
+  scheduler pressure handling. Neither feature claims fully overlapped
+  prefill over a LAN or universal kernel performance.
+
+These paths are deliberately opt-in; actual GPU measurements and raw parity
+qualification are required before promoting a new default. The baseline
+contiguous backend and established execution routes remain available.

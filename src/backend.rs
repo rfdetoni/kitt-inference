@@ -32,6 +32,7 @@ impl Buf {
     pub fn new(addr: u64, len: usize, owner: impl Any + Send + Sync) -> Buf { Buf { addr, len, _owner: std::sync::Arc::new(owner) } }
     pub fn addr(&self) -> u64 { self.addr }
     pub fn len(&self) -> usize { self.len }
+    pub(crate) fn owner<T: Any>(&self) -> Option<&T> { self._owner.downcast_ref() }
 }
 
 #[derive(Clone)]
@@ -159,6 +160,12 @@ pub trait PrefillRead {
     fn rows(&self) -> anyhow::Result<&[f32]>;
 }
 
+/// An optional reusable bounded device-to-host staging buffer for immutable
+/// export data. Returned bytes are ready to read and are valid until reuse.
+pub trait XkvReadback {
+    fn read_pair(&mut self, k: &Buf, v: &Buf) -> anyhow::Result<(&[u8], &[u8])>;
+}
+
 /// Page-locked host memory that every device may copy from and to directly (the prefill hand-off between the parts
 /// of a `--device` split). Freed on drop.
 pub trait SharedHost: Send {
@@ -205,6 +212,12 @@ pub trait Backend: Send {
     }
     /// Zeroed buffer of `bytes` (at least 1).
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf>;
+    /// Minimum driver mapping granularity for optional hardware-paged KV.
+    fn kv_page_bytes(&self) -> Option<usize> { None }
+    /// Physically paged memory, mapped into a contiguous virtual tensor.
+    fn alloc_paged_kv(&self, _bytes: usize, _page: usize) -> anyhow::Result<Buf> {
+        anyhow::bail!("{} has no paged KV allocation", self.name())
+    }
     /// Keep `bytes` of this device's VRAM free (`--vram-margin`): an `alloc` of 1 MiB or more that would leave less
     /// fails as out of memory, so the caller's fallback runs instead of the desktop losing its framebuffer. 0, the
     /// default, sets no floor. Backends that do not check it ignore it.
@@ -228,6 +241,7 @@ pub trait Backend: Send {
     fn begin_prefill_read(&self, _src: &Buf, _offset: usize, _count: usize) -> anyhow::Result<Option<Box<dyn PrefillRead + '_>>> {
         Ok(None)
     }
+    fn xkv_readback(&self, _tensor_bytes: usize) -> anyhow::Result<Option<Box<dyn XkvReadback>>> { Ok(None) }
     fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()>;
     /// Zero all of `dst`.
     fn memset(&self, dst: &Buf) -> anyhow::Result<()>;

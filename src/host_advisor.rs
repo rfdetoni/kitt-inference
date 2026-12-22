@@ -43,6 +43,46 @@ fn tighter(a: Option<u8>, b: Option<u8>) -> Option<u8> {
     match (a, b) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) }
 }
 
+/// Tighten immediately, then require three consecutive less restrictive samples.
+#[derive(Default)]
+struct PressureLatch {
+    limit: Option<u8>,
+    recovery: Option<u8>,
+    samples: u8,
+}
+
+impl PressureLatch {
+    fn observe(&mut self, observed: Option<u8>) -> Option<u8> {
+        if observed.unwrap_or(u8::MAX) <= self.limit.unwrap_or(u8::MAX) {
+            self.limit = observed;
+            self.samples = 0;
+            self.recovery = None;
+        } else {
+            self.recovery = tighter(self.recovery, observed);
+            self.samples += 1;
+            if self.samples == 3 {
+                self.limit = self.recovery.take();
+                self.samples = 0;
+            }
+        }
+        self.limit
+    }
+}
+
+fn ram_pressure(total: Option<u64>, available: Option<u64>) -> Option<u8> {
+    // Keep the reserve proportional on small hosts and bounded on large ones.
+    let warning = (total.filter(|&n| n > 0)? / 20).clamp(64 << 20, 512 << 20);
+    let remaining = available?;
+    if remaining <= warning / 2 { Some(1) }
+    else if remaining <= warning { Some(2) }
+    else { None }
+}
+
+/// Runtime adaptation never changes the model, KV format, or sampler quality.
+pub fn runtime_adaptive() -> bool {
+    std::env::var_os("KITT_INFERENCE_RUNTIME_ADAPT").is_some_and(|value| value == "1")
+}
+
 /// A Linux thermal limit is only inferred from a CPU/SoC zone with a measured
 /// hot/passive/critical trip threshold. Battery restriction is explicit opt-in.
 #[cfg(target_os = "linux")]
@@ -92,12 +132,17 @@ pub fn start(initial_available: Option<u64>) {
         let _ = std::thread::Builder::new().name("kitt-host-advisor".into()).spawn(move || {
             let mut helper = crate::accelerator_advisor::Helper::configured();
             COLLECT.store(helper.is_some(), Relaxed);
+            let adaptive = runtime_adaptive();
+            let total = adaptive.then(crate::memory::total_ram).flatten();
+            let mut latch = PressureLatch::default();
             loop {
                 std::thread::sleep(SAMPLE_INTERVAL);
-                let host_cap = pressure();
-                let mut cap = host_cap;
                 let sampled_at = Instant::now();
                 let available = crate::memory::available_ram();
+                let thermal = pressure();
+                let host_cap = if adaptive { latch.observe(tighter(thermal, ram_pressure(total, available))) }
+                    else { thermal };
+                let mut cap = host_cap;
                 if let Some(backend) = helper.as_mut()
                     && let Some(input) = features(host_cap) {
                     match backend.advise(input) {
@@ -175,6 +220,30 @@ mod tests {
         assert_eq!(tighter(Some(8), Some(0)), Some(0));
         assert_eq!(tighter(None, Some(4)), Some(4));
         assert_eq!(tighter(None, None), None);
+    }
+
+    #[test]
+    fn runtime_adaptation_holds_pressure_until_three_recovery_samples() {
+        let mut latch = PressureLatch::default();
+        assert_eq!(latch.observe(None), None);
+        assert_eq!(latch.observe(Some(2)), Some(2));
+        assert_eq!(latch.observe(Some(1)), Some(1));
+        assert_eq!(latch.observe(None), Some(1));
+        assert_eq!(latch.observe(Some(2)), Some(1));
+        assert_eq!(latch.observe(None), Some(2));
+        assert_eq!(latch.observe(None), Some(2));
+        assert_eq!(latch.observe(Some(1)), Some(1));
+        for expected in [Some(1), Some(1), None] { assert_eq!(latch.observe(None), expected); }
+    }
+
+    #[test]
+    fn runtime_adaptation_respects_measured_headroom_and_missing_sensors() {
+        let total = Some(8 << 30);
+        assert_eq!(ram_pressure(total, Some(1 << 30)), None);
+        assert_eq!(ram_pressure(total, Some(300 << 20)), Some(2));
+        assert_eq!(ram_pressure(total, Some(128 << 20)), Some(1));
+        assert_eq!(ram_pressure(total, None), None);
+        assert_eq!(ram_pressure(None, Some(0)), None);
     }
 
     #[test]

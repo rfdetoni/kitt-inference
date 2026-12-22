@@ -92,6 +92,7 @@ fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else 
 mod arena;
 mod host_share;
 mod parked_kv;
+mod paged_kv;
 mod prefill;
 pub mod pf_prof;
 pub mod rpc;
@@ -1000,6 +1001,11 @@ pub struct GpuModel<'a> {
     kv_cap: Vec<usize>,
     /// Positions a growing slot starts with and shrinks back to (`KV_START` or `KV_MIN`).
     kv0: usize,
+    /// CUDA driver-managed physical pages; zero for every legacy layout.
+    kv_page: usize,
+    /// High-water mark of aliased full prefix rows per slot. A conservative
+    /// mark after COW lets ordinary appends bypass all page metadata scans.
+    kv_shared: Vec<usize>,
     /// Per slot (empty when the K/V does not grow): the sliding window its attention sees, 0 for none (`kv_reserve`
     /// opens one when the slot's K/V cannot grow), and the positions the window dropped from the front of its rows.
     /// Position p of a windowed slot is K/V row p - drop; positions stay absolute everywhere else.
@@ -1432,24 +1438,51 @@ impl<'a> GpuModel<'a> {
         // `STRATA_KV_GROW_MOE=1` grows the one slot of a model with experts too (the expert slots give up what the KV
         // takes); with `--parallel` each slot of such a model keeps `ctx`.
         let grow_one = ns == 1 && std::env::var_os("STRATA_KV_GROW_MOE").is_some_and(|v| v != "0");
-        let grow = (ns > 1 && !c.is_moe() || grow_one) && ctx > KV_START
-            && !(0..c.n_layer).any(crate::host_attn::on_host);
-        let mut kv0 = if grow { KV_START } else { ctx };
-        // The slots' live state stays in VRAM; more slots than fit would end the load out of memory. A dense model's
-        // state may take the VRAM its weights leave (less 512 MB of scratch); an MoE's at most half, so that the other
-        // half holds experts. A request past the slots waits for one (`serve_slots`).
-        // ponytail: Vulkan keeps each slot's saved state in VRAM too (no `host_buf`), not counted here.
-        let ns = if ns > 1 {
-            let lay = &c.layers[range.clone()];
-            let per = |kv0: usize| lay.iter().map(|&k| if k == LayerKind::Delta { 4 * ((c.ssm_conv - 1) * channels + nv * c.ssm_dv() * dk) } else { 2 * (gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) }).sum::<usize>();
-            let w = part_weight_bytes(m, range.clone(), last);
-            let room = free0.saturating_sub(w + vram_margin + (1 << 29)) / if c.is_moe() { 2 } else { 1 };
-            // Short of VRAM for every slot (a BF16 4B on 12 GB): start at KV_MIN positions, which holds a short chat.
-            if grow && room / per(kv0).max(1) < ns { kv0 = KV_MIN; }
-            let fit = (room / per(kv0).max(1)).clamp(1, ns);
-            if fit < ns { crate::say!("--parallel {ns}: the state of {fit} slots fits in VRAM; the other requests wait for a free slot"); }
-            fit
-        } else { ns };
+        let host_cache = (0..c.n_layer).any(crate::host_attn::on_host);
+        let mut paged = paged_kv::load_page(m, &*gpu, ctx, k, &range, ns, host_cache, host_budget);
+        let requested = ns;
+        let weight_bytes = if requested > 1 { part_weight_bytes(m, range.clone(), last) } else { 0 };
+        // Short of VRAM for every slot: try the smaller initial KV capacity.
+        // Page rounding applies to each GPU tensor independently.
+        let fit_slots = |page: usize| {
+            let grow = page > 0 || (requested > 1 && !c.is_moe() || grow_one) && ctx > KV_START && !host_cache;
+            let mut kv0 = if grow { KV_START.min(ctx) } else { ctx };
+            let mut fit = requested;
+            if requested > 1 {
+                let round = |bytes: usize| if page > 0 { bytes.div_ceil(page) * page } else { bytes };
+                let per = |n: usize| c.layers[range.clone()].iter().map(|&kind| {
+                    if kind == LayerKind::Delta { 4 * ((c.ssm_conv - 1) * channels + nv * c.ssm_dv() * dk) }
+                    else { round(2 * gpu.kv_words(n * kv, c.head_dim)) + round(2 * gpu.kv_words_v(n * kv, c.head_dim)) }
+                }).sum::<usize>();
+                let room = free0.saturating_sub(weight_bytes + vram_margin + (1 << 29)) / if c.is_moe() { 2 } else { 1 };
+                if grow && room / per(kv0).max(1) < requested { kv0 = KV_MIN.min(ctx); }
+                fit = (room / per(kv0).max(1)).clamp(1, requested);
+            }
+            (fit, kv0, grow)
+        };
+        let (mut ns, mut kv0, mut grow) = fit_slots(paged);
+        // Prepare every paged K/V tensor before installing one in a layer.
+        // A rejected or unavailable mapping leaves no partial model: all
+        // temporary Buf owners release their mappings/physical allocations.
+        let prepared_paged = if paged > 0 {
+            let k_bytes = 2 * gpu.kv_words(kv0 * kv, c.head_dim);
+            let v_bytes = 2 * gpu.kv_words_v(kv0 * kv, c.head_dim);
+            let prepare = |bytes| (0..ns).map(|_| gpu.alloc_paged_kv(bytes, paged)).collect::<anyhow::Result<Vec<_>>>();
+            let prepared = range.clone().map(|_| Ok((prepare(k_bytes)?, prepare(v_bytes)?))).collect::<anyhow::Result<Vec<_>>>();
+            match prepared {
+                Ok(tensors) => {
+                    crate::say!("CUDA paged KV: enabled ({} KiB/device page, dense F16)", paged >> 10);
+                    Some(tensors)
+                }
+                Err(e) => {
+                    crate::say!("CUDA paged KV allocation unavailable; using contiguous KV: {e:#}");
+                    paged = 0;
+                    (ns, kv0, grow) = fit_slots(0);
+                    None
+                }
+            }
+        } else { None };
+        if ns < requested { crate::say!("--parallel {requested}: the state of {ns} slots fits in VRAM; the other requests wait for a free slot"); }
         let qsa_on = c.idx_top_k > 0 && (0..c.n_layer).any(|il| m.w.layer(il, "indexer.k_proj.weight").is_ok());
         if qsa_on { ensure!(c.idx_head_dim == QSA_D && c.idx_n_head == QSA_H, "QSA indexer: {} heads of {} (the GPU kernels take {QSA_H} of {QSA_D})", c.idx_n_head, c.idx_head_dim); }
 
@@ -1462,6 +1495,13 @@ impl<'a> GpuModel<'a> {
             SNAP_MAX.min(gpu.verify_rows() - 1)
         } else {
             0
+        };
+        let alloc_kv = |layer: usize, bytes: usize, head: bool, cpu_reads: bool, value: bool| {
+            if head { return (0..ns).map(|_| gpu.alloc(bytes)).collect::<anyhow::Result<Vec<_>>>(); }
+            if let Some((keys, values)) = prepared_paged.as_ref().and_then(|v| v.get(layer - range.start)) {
+                return Ok(if value { values } else { keys }.clone());
+            }
+            (0..ns).map(|_| kv_alloc(gpu.as_ref(), layer, bytes, cpu_reads)).collect::<anyhow::Result<Vec<_>>>()
         };
         let load_layer = |il: usize, kind: LayerKind| -> anyhow::Result<Layer> {
             let mixer = if kind == LayerKind::Delta {
@@ -1497,8 +1537,8 @@ impl<'a> GpuModel<'a> {
                     gate: if c.separate_attention_gate() { Some(lt(il, "attn_gate.weight")?) } else { None },
                     o: lt(il, "attn_output.weight")?,
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
-                    kc: (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
-                    vc: (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words_v(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
+                    kc: alloc_kv(il, gpu.kv_words(kv0 * kv, c.head_dim) * 2, head, cpu_reads, false)?,
+                    vc: alloc_kv(il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2, head, cpu_reads, true)?,
                     qsa: if qsa_layer {
                         Some(Qsa {
                             kp: lt(il, "indexer.k_proj.weight")?, qp: lt(il, "indexer.q_proj.weight")?,
@@ -2049,7 +2089,7 @@ impl<'a> GpuModel<'a> {
         };
         // STRATA_KV_HOST: one layer's cache-sized VRAM buffer pair. Prefill copies a host layer's cache prefix into it
         // (a DMA copy, ~10x what the attention kernel reads from mapped memory) and runs the usual kernel on it.
-        let kv_stage = match layers.iter().enumerate().filter(|(il, _)| *il < c.n_layer && crate::host_attn::on_host(*il))
+        let kv_stage = match layers.iter().enumerate().filter(|(il, _)| paged == 0 && *il < c.n_layer && crate::host_attn::on_host(*il))
             .filter_map(|(_, l)| match &l.mixer { Mixer::Attn { kc, .. } => kc.first().map(|b| b.len()), _ => None }).max() {
             Some(b) if std::env::var_os("STRATA_HA_NO_STAGE").is_none() => match (gpu.alloc(b), gpu.alloc(b)) {
                 (Ok(k), Ok(v)) => Some((k, v)),
@@ -2188,7 +2228,7 @@ impl<'a> GpuModel<'a> {
         }
         crate::weights::trim_working_set();
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache_ram_margin: 0, mapped_weight_bytes: mapped_bytes.get(), cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, checkpoint_identity: Default::default(), bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
-                      cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
+                      cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, kv_page: paged, kv_shared: if paged > 0 { vec![0; ns] } else { vec![] },
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
     }
@@ -2230,11 +2270,13 @@ impl<'a> GpuModel<'a> {
         }
         // A slot whose KV grew gives the VRAM back (its new caches are zeroed).
         let shrink = self.kv_cap.get(self.cur).is_some_and(|&n| n > self.kv0);
-        if shrink { self.kv_resize(self.cur, self.kv0, false)?; }
+        if self.kv_page > 0 {
+            self.paged_reset(self.cur)?;
+        } else if shrink { self.kv_resize(self.cur, self.kv0, false)?; }
         for l in self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)) {
             match &l.mixer {
                 Mixer::Delta { conv, s, .. } => { self.gpu.memset(&conv[self.cur])?; self.gpu.memset(&s[self.cur])?; }
-                Mixer::Attn { kc, vc, .. } if !shrink => { self.gpu.memset(&kc[self.cur])?; self.gpu.memset(&vc[self.cur])?; }
+                Mixer::Attn { kc, vc, .. } if !shrink || self.kv_page > 0 => { self.gpu.memset(&kc[self.cur])?; self.gpu.memset(&vc[self.cur])?; }
                 Mixer::Attn { .. } => {}
             }
         }
@@ -2333,6 +2375,7 @@ impl<'a> GpuModel<'a> {
 
     fn prefill_image_body(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize,
         between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
+        ensure!(self.kv_page == 0, "CUDA paged KV is text-only; disable KITT_CUDA_PAGED_KV for image input");
         self.rows.clear();
         // The draft head has not seen the image rows; image prompts decode without MTP/DFlash. The drafters are set
         // aside until the next text prompt (`drafts_back`).
@@ -2552,6 +2595,10 @@ impl<'a> GpuModel<'a> {
     /// Under a window (`kv_reserve`) the rows are positions past its drop.
     fn kv_need(&mut self, s: usize, upto: usize) -> anyhow::Result<()> {
         if let Some(n) = self.next.as_mut() { n.kv_need(s, upto)?; }
+        if self.kv_page > 0 {
+            let start = *self.slot_pos(s);
+            return self.paged_prepare(s, start.min(upto), upto);
+        }
         let Some(&cap) = self.kv_cap.get(s) else { return Ok(()) };
         if upto > self.ctx { return Ok(()) }
         // A windowed slot asked for a shorter prompt (`prefill_slots` before `cache_begin` resets it) needs no rows.
@@ -3176,6 +3223,16 @@ impl<'a> GpuModel<'a> {
         Ok(self.verify_greedy(&[token], |_| 0)?.1)
     }
 
+    /// Run the actual native greedy decode while also reading its final full-vocabulary logits for calibration.
+    /// This extra device-to-host transfer is never part of the normal or timed `step_greedy` path.
+    pub fn step_greedy_with_logits(&mut self, token: u32) -> anyhow::Result<(u32, Vec<f32>)> {
+        let (_, id, logits) = self.verify_greedy_with(&[token], |_| 0, |tail, row| {
+            let vocab = tail.m.cfg.n_vocab;
+            tail.gpu.get::<f32>(&tail.logits, row * vocab, vocab)
+        })?;
+        Ok((id, logits))
+    }
+
     /// Run up to `TMAX` tokens at positions pos.. in one forward (each weight read once); returns logits per token.
     /// Hidden state t stays in row t of `x` (see `mtp_draft`).
     pub fn verify(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
@@ -3255,6 +3312,12 @@ impl<'a> GpuModel<'a> {
 
     /// `verify` for greedy speculation: `keep` gets the argmax of every row; returns its row n and that row's argmax.
     fn verify_greedy(&mut self, tokens: &[u32], keep: impl FnOnce(&[u32]) -> usize) -> anyhow::Result<(usize, u32)> {
+        let (n, id, ()) = self.verify_greedy_with(tokens, keep, |_, _| Ok(()))?;
+        Ok((n, id))
+    }
+
+    fn verify_greedy_with<R>(&mut self, tokens: &[u32], keep: impl FnOnce(&[u32]) -> usize,
+        observe: impl FnOnce(&Self, usize) -> anyhow::Result<R>) -> anyhow::Result<(usize, u32, R)> {
         // A growing K/V grows here too (a long greedy decode passes the cap the prompt reserved).
         let (nt, nvoc) = (tokens.len(), self.m.cfg.n_vocab);
         if self.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
@@ -3280,6 +3343,7 @@ impl<'a> GpuModel<'a> {
             am = g.get::<i32>(&t.amax, 0, nt)?.into_iter().map(|x| x as u32).collect();
         }
         let n = keep(&am);
+        let observed = observe(t, n)?;
         let t3 = prof.then(std::time::Instant::now);
         self.after_forward(nt)?;
         if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3) {
@@ -3287,7 +3351,7 @@ impl<'a> GpuModel<'a> {
             crate::say!("greedy_prof pos={}: embed_htod={:.1}us pass_submit={:.1}us gpu_wait_dtoh={:.1}us after_experts={:.1}us total={:.1}us",
                 self.pos, (t1 - t0).as_secs_f64() * 1e6, (t2 - t1).as_secs_f64() * 1e6, (t3 - t2).as_secs_f64() * 1e6, (t4 - t3).as_secs_f64() * 1e6, (t4 - t0).as_secs_f64() * 1e6);
         }
-        Ok((n, am[n]))
+        Ok((n, am[n], observed))
     }
 
     /// Enqueue the forward of `verify` (no logits copy).
@@ -3553,15 +3617,15 @@ impl<'a> GpuModel<'a> {
     /// Copy the saved state to host memory, so a later request that continues it can take it back (`unpark`); the
     /// least recently parked states go when they exceed `cache_ram`.
     fn park(&mut self) -> anyhow::Result<()> {
-        if let Some(pk) = self.snapshot_saved(self.park_snapshot_budget())? {
-            self.insert_parked(pk);
-            if self.prompt_cache_path.is_some() {
-                if let Err(e) = self.save_prompt_cache() {
-                    crate::say!("warning: could not save prompt cache: {e:#}");
-                }
-            }
-        }
+        if let Some(pk) = self.snapshot_saved(self.park_snapshot_budget())? { self.park_snapshot(pk); }
         Ok(())
+    }
+
+    fn park_snapshot(&mut self, pk: Parked) {
+        self.insert_parked(pk);
+        if self.prompt_cache_path.is_some() && let Err(e) = self.save_prompt_cache() {
+            crate::say!("warning: could not save prompt cache: {e:#}");
+        }
     }
 
     /// Snapshot the current saved state into `parked` and persist to `prompt_cache_path` (Warm Start).
@@ -3587,6 +3651,15 @@ impl<'a> GpuModel<'a> {
             self.save_prompt_cache()?;
         }
         Ok(())
+    }
+
+    /// Allocated K/V bytes in the active contiguous slot, excluding weights and scratch.
+    /// Calibration runs single-device, single-slot, without windowing or auxiliary KV.
+    pub fn contiguous_calibration_kv_bytes(&self) -> anyhow::Result<usize> {
+        ensure!(self.slots().max(1) == 1 && self.next.is_none() && self.rpc.is_empty()
+            && self.tail().mtp.is_none() && self.tail().dflash.is_none() && self.tail().ext_draft.is_none()
+            && self.kv_stage.is_none() && self.kv_page == 0 && !self.slot_shifted(0), "requires a native contiguous KV calibration slot");
+        self.kv_bufs().iter().try_fold(0usize, |n,(buf,_)| n.checked_add(buf.len()).context("KV byte count overflow"))
     }
 
     fn checkpoint_identity(&self) -> &str {
@@ -3972,8 +4045,13 @@ impl<'a> GpuModel<'a> {
         self.use_slot(s);
         pk.owner = owner;
         let n = pk.ids.len();
+        let transactional = self.paged_owner_changes(owner);
         self.parked.insert(0, pk);
-        if let Err(e) = self.unpark(0) { self.reset()?; return Err(e); }
+        if let Err(e) = self.unpark(0) {
+            if transactional { self.parked.remove(0); }
+            else { self.reset()?; }
+            return Err(e);
+        }
         // The history the saved state continues (`save_slot`) becomes the stash: its KV rows are in place. An
         // older stash is gone with the KV rows it named.
         let mut q = Some(&mut *self);
@@ -4000,11 +4078,13 @@ impl<'a> GpuModel<'a> {
 
     /// Make parked state `i` the saved state and return to it; the saved state is parked in its place.
     fn unpark(&mut self, i: usize) -> anyhow::Result<()> {
+        if self.paged_owner_changes(self.parked[i].owner) { return self.paged_unpark_owner(i); }
         let p = self.parked.remove(i);
         // As `cache_begin`: park the history before a kept reply, not the reply.
         if self.reply_on_stash() { self.unstash()?; }
         self.park()?;
-        self.kv_need(self.cur, p.ids.len())?;
+        if self.kv_page > 0 { self.paged_prepare(self.cur, 0, p.ids.len())?; }
+        else { self.kv_need(self.cur, p.ids.len())?; }
         // A slot that never saved has no buffers to take the state yet.
         if self.saved.is_empty() { self.save_state()?; }
         // A state read from a file must fit the buffers it goes to.
@@ -4029,6 +4109,7 @@ impl<'a> GpuModel<'a> {
 
     /// Return to the state of the last `stash`, which also becomes the saved state.
     pub fn unstash(&mut self) -> anyhow::Result<()> {
+        ensure!(!self.paged_owner_changes(self.sys_owner), "stashed state belongs to another CUDA paged KV slot owner");
         let mut p = Some(&mut *self);
         while let Some(q) = p {
             let s = q.sys.as_ref().ok_or_else(|| anyhow::anyhow!("unstash without stash"))?;
@@ -5885,7 +5966,7 @@ impl<'a> GpuModel<'a> {
                         _ => (0, 0),
                     };
                     let out_gemm = vg && (nh * hd) % 64 == 0;
-                    let host = sel == 0 && sink_addr == 0 && win == 0 && il < c.n_layer && crate::host_attn::on_host(il)
+                    let host = self.kv_page == 0 && sel == 0 && sink_addr == 0 && win == 0 && il < c.n_layer && crate::host_attn::on_host(il)
                         && g.attn_host(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
                     let aq = if host { 0 } else { g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
                                              1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };

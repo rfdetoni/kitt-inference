@@ -84,6 +84,19 @@ impl GpuModel<'_> {
         next_token: u32,
         cap: usize,
     ) -> anyhow::Result<XkvSource<'_, impl FnMut(usize) -> anyhow::Result<Layer> + '_>> {
+        self.xkv_source_with_readback(model_id, vocab_fingerprint, expected_prefix, next_token, cap, false)
+    }
+
+    /// Enable optional pinned device staging for a pipelined export.
+    pub fn xkv_source_with_readback(
+        &self,
+        model_id: &str,
+        vocab_fingerprint: &str,
+        expected_prefix: &str,
+        next_token: u32,
+        cap: usize,
+        pipeline: bool,
+    ) -> anyhow::Result<XkvSource<'_, impl FnMut(usize) -> anyhow::Result<Layer> + '_>> {
         let profile = self.xkv_profile()?;
         let tokens = &self.saved_ids;
         let layout = profile.layout(tokens.len(), self.ctx, self.handoff_max_bytes(cap))?;
@@ -97,8 +110,21 @@ impl GpuModel<'_> {
         );
         let descriptor = profile.descriptor(model_id, vocab_fingerprint, tokens, next_token)?;
         let buffers = self.kv_bufs();
+        // Pin at most 16 MiB per export, and reserve the rest for wire
+        // layers and transposition. Short prefixes keep pageable copies.
+        let mut readback = if pipeline && layout.bytes <= self.handoff_max_bytes(cap) / 8 {
+            self.gpu.xkv_readback(layout.bytes)?
+        } else { None };
+        if readback.is_some() { crate::detail!("XKV export: reusable pinned CUDA staging"); }
         let produce = move |i: usize| {
             let (k, v) = (buffers[2 * i].0, buffers[2 * i + 1].0);
+            if let Some(staging) = readback.as_mut() {
+                let (key, value) = staging.read_pair(k, v)?;
+                return Ok(Layer {
+                    k: layout.transpose_borrowed(key, true)?,
+                    v: layout.transpose_borrowed(value, true)?,
+                });
+            }
             Ok(Layer {
                 k: layout.transpose(self.gpu.get::<u8>(k, 0, layout.bytes)?, true)?,
                 v: layout.transpose(self.gpu.get::<u8>(v, 0, layout.bytes)?, true)?,

@@ -1,3 +1,4 @@
+mod kv_calibration_cli;
 mod xkv_cli;
 mod slot_sched;
 use clap::{Args, Parser, Subcommand};
@@ -2257,6 +2258,10 @@ enum Cmd {
         #[arg(long)]
         model: PathBuf,
     },
+    /// Qualify independent K/V precision and native CUDA attention modes against cold F16.
+    CalibrateKv(kv_calibration_cli::Settings),
+    #[command(hide = true)]
+    KvProbe(kv_calibration_cli::Probe),
     /// Experimental offline XKV1 dense f16 state interoperability.
     Xkv { #[command(subcommand)] action: xkv_cli::Action },
     /// Generate raw token IDs greedily from a fresh, serial runner (local correctness oracle).
@@ -2957,6 +2962,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             for (ty, n) in hist { println!("{n:5} {ty}"); }
         }
+        Cmd::CalibrateKv(settings) => kv_calibration_cli::run(settings)?,
+        Cmd::KvProbe(probe) => kv_calibration_cli::probe(probe)?,
         Cmd::Xkv { action } => xkv_cli::run(action)?,
         Cmd::Reference { model, input, expect, handoff_layout_fingerprint, mut engine } => {
             use kitt_inference::reference;
@@ -6262,8 +6269,12 @@ impl Sched {
         // The batched forwards read the current slot's RoPE offset: make an unshifted slot current.
         g.use_slot(batch[0].0);
         let rows: Vec<_> = batch.iter().map(|b| (b.0, b.1, b.2)).collect();
+        let probe = self.gather.decode_probe().then(Instant::now);
         match if big { g.step_batch(&rows) } else { g.step_rows(&rows) } {
-            Ok(rows) => for (b, l) in batch.into_iter().zip(rows) { let _ = b.3.send(Ok(l)); },
+            Ok(rows) => {
+                if let Some(started) = probe { self.gather.observe_decode(started.elapsed(), rows.len()); }
+                for (b, l) in batch.into_iter().zip(rows) { let _ = b.3.send(Ok(l)); }
+            },
             Err(err) => for b in batch { let _ = b.3.send(Err(serve::copy_err(&err))); },
         }
     }
@@ -6335,7 +6346,8 @@ impl Serving {
         std::thread::scope(|sc| {
             // Owned here, so that a panic drops the queued jobs' reply channels and the request threads end (the
             // scope then joins them and the panic goes on).
-            let gather = slot_sched::GatherWindow::new(std::env::var_os("KITT_INFERENCE_SCHEDULER_ADAPT").is_none_or(|v| v != "0"));
+            let gather = slot_sched::GatherWindow::new(std::env::var_os("KITT_INFERENCE_SCHEDULER_ADAPT").is_none_or(|v| v != "0"))
+                .with_runtime_calibration(kitt_inference::host_advisor::runtime_adaptive());
             let big_batch_min = std::env::var("STRATA_BATCH_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(if g.is_moe() { 16 } else { 4 });
             let (jobs, mut s) = (jobs, Sched { held: vec![false; n], freed: vec![0; n], who: vec![0; n],
                 gather, big_batch_min, ..Default::default() });

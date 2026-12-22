@@ -33,6 +33,9 @@ pub(crate) enum Action {
         common: Common,
         #[arg(long)]
         output: PathBuf,
+        /// Overlap layer staging and encoding/writes (bounded two-layer pipeline).
+        #[arg(long)]
+        pipeline: bool,
     },
     /// Continue from a trusted XKV1 file; verify exact prefix and checkpoint before import.
     Decode {
@@ -182,7 +185,7 @@ pub(crate) fn run(action: Action) -> anyhow::Result<()> {
             );
             Ok(())
         }
-        Action::Export { common, output } => transfer(common, Mode::Export(output)),
+        Action::Export { common, output, pipeline } => transfer(common, Mode::Export(output, pipeline)),
         Action::Decode {
             common,
             state,
@@ -192,7 +195,7 @@ pub(crate) fn run(action: Action) -> anyhow::Result<()> {
 }
 
 enum Mode {
-    Export(PathBuf),
+    Export(PathBuf, bool),
     Decode(PathBuf, bool),
 }
 
@@ -264,7 +267,7 @@ fn transfer(common: Common, mode: Mode) -> anyhow::Result<()> {
         *st = State::with_kv(&m.cfg, CpuKvType::F16, CpuKvType::F16);
     }
     match mode {
-        Mode::Export(output) => {
+        Mode::Export(output, pipeline) => {
             let (bytes, next) = match &mut runner {
                 Runner::Cpu(_, st) => {
                     let mut logits = Vec::new();
@@ -282,22 +285,29 @@ fn transfer(common: Common, mode: Mode) -> anyhow::Result<()> {
                         limits.max_state_bytes,
                     )?;
                     (
-                        write_private(&output, |out| source.write(out, limits))?,
+                        write_private(&output, |out| {
+                            if pipeline { source.write_pipelined(out, limits) }
+                            else { source.write(out, limits) }
+                        })?,
                         next,
                     )
                 }
                 Runner::Gpu(g) => {
                     let logits = g.prefill_xkv(&request.prompt, limits.max_state_bytes)?;
                     let next = greedy(logits, vocab)?;
-                    let source = g.xkv_source(
+                    let source = g.xkv_source_with_readback(
                         &model_id,
                         vocab_fingerprint,
                         &prefix,
                         next,
                         limits.max_state_bytes,
+                        pipeline,
                     )?;
                     (
-                        write_private(&output, |out| source.write(out, limits))?,
+                        write_private(&output, |out| {
+                            if pipeline { source.write_pipelined(out, limits) }
+                            else { source.write(out, limits) }
+                        })?,
                         next,
                     )
                 }

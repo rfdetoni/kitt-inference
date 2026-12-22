@@ -996,9 +996,145 @@ pub fn write_layers<L: std::borrow::Borrow<Layer>, E: From<Error>>(
     Ok(write_frame(&mut out, END, seq, std::iter::empty())?)
 }
 
+/// Encode layers while their successor is produced on the calling thread.
+/// A rendezvous bounds live wire layers to one writing and one being produced.
+/// The GPU/model stays on its original thread. This does not overlap prefill.
+/// The caller must bound blocking network writes with a transport deadline.
+pub fn write_layers_pipelined(
+    out: impl Write + Send,
+    d: &Descriptor,
+    tokens: Option<&[u32]>,
+    limits: Limits,
+    mut produce: impl FnMut(usize) -> anyhow::Result<Layer>,
+) -> anyhow::Result<()> {
+    use std::sync::{atomic::{AtomicBool, Ordering}, mpsc::sync_channel};
+
+    let shape = d.shape(limits)?;
+    if shape.layers < 2 {
+        return write_layers(out, d, tokens, limits, produce);
+    }
+    let stopped = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (tx, rx) = sync_channel(0);
+        let stopped = &stopped;
+        let writer = std::thread::Builder::new().name("kitt-xkv-writer".into())
+            .spawn_scoped(scope, move || {
+                let result = write_layers(out, d, tokens, limits, |_| {
+                    rx.recv().map_err(|_| anyhow::anyhow!("XKV layer producer stopped"))
+                });
+                stopped.store(true, Ordering::Release);
+                result
+            })?;
+        let mut production = Ok(());
+        for i in 0..shape.layers {
+            if stopped.load(Ordering::Acquire) { break; }
+            match produce(i) {
+                Ok(layer) => if tx.send(layer).is_err() { break; },
+                Err(err) => { production = Err(err); break; }
+            }
+        }
+        // Either side can fail without leaving the peer waiting at the rendezvous.
+        // No END is emitted on producer failure or if the writer rejects a layer.
+        drop(tx);
+        let written = writer.join().map_err(|_| anyhow::anyhow!("XKV writer panicked"))?;
+        production.and(written)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pipeline_fixture() -> Sequence {
+        read(include_bytes!("../tests/fixtures/xkv_dense_f16.xkv").as_slice(), Limits::default()).unwrap()
+    }
+
+    fn duplicate_layer(l: &Layer) -> Layer {
+        Layer { k: l.k.clone(), v: l.v.clone() }
+    }
+
+    #[test]
+    fn xkv_pipeline_produces_the_next_layer_during_writing() {
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        use std::time::Duration;
+
+        struct GateWriter {
+            bytes: Vec<u8>,
+            started: Option<Sender<()>>,
+            resume: Receiver<()>,
+        }
+        impl Write for GateWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if buf.starts_with(MAGIC) && buf.get(4) == Some(&CHUNK) {
+                    if let Some(notify) = self.started.take() {
+                        notify.send(()).unwrap();
+                        self.resume.recv_timeout(Duration::from_secs(5))
+                            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "producer did not overlap"))?;
+                    }
+                }
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+
+        let fixture = pipeline_fixture();
+        assert!(fixture.layers.len() > 1);
+        let (started, before) = channel();
+        let (resume, ready) = channel();
+        let mut out = GateWriter { bytes: Vec::new(), started: Some(started), resume: ready };
+        let mut baseline = Vec::new();
+        write(&mut baseline, &fixture, Limits::default()).unwrap();
+        write_layers_pipelined(&mut out, &fixture.descriptor, fixture.tokens.as_deref(), Limits::default(), |i| {
+            if i == 1 {
+                before.recv_timeout(Duration::from_secs(5))?;
+                resume.send(())?;
+            }
+            Ok(duplicate_layer(&fixture.layers[i]))
+        }).unwrap();
+        assert_eq!(out.bytes, baseline);
+    }
+
+    #[test]
+    fn xkv_pipeline_producer_failure_never_emits_end() {
+        let fixture = pipeline_fixture();
+        let mut partial = Vec::new();
+        let result = write_layers_pipelined(&mut partial, &fixture.descriptor, fixture.tokens.as_deref(), Limits::default(), |i| {
+            anyhow::ensure!(i == 0, "source read failed");
+            Ok(duplicate_layer(&fixture.layers[i]))
+        });
+        assert_eq!(result.unwrap_err().to_string(), "source read failed");
+        assert!(inspect(partial.as_slice(), Limits::default()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn xkv_pipeline_roundtrips_over_a_real_socket_and_stops_on_disconnect() {
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let fixture = pipeline_fixture();
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        sender.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| read(receiver, Limits::default()).unwrap());
+            write_layers_pipelined(sender, &fixture.descriptor, fixture.tokens.as_deref(), Limits::default(), |i| {
+                Ok(duplicate_layer(&fixture.layers[i]))
+            }).unwrap();
+            assert_eq!(reader.join().unwrap(), fixture);
+        });
+
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        drop(receiver);
+        let mut produced = 0;
+        let result = write_layers_pipelined(sender, &fixture.descriptor, fixture.tokens.as_deref(), Limits::default(), |i| {
+            produced += 1;
+            Ok(duplicate_layer(&fixture.layers[i]))
+        });
+        assert!(result.is_err());
+        assert!(produced <= 1, "a disconnected writer must stop the producer");
+    }
 
     // Produced by NeuralSplice at 035e537e5d60ee01ced95b55b817dafb5a951a4e,
     // xkv-bridge/xkv/wire.py Writer. Two layers and heads, asymmetric K/V

@@ -534,7 +534,7 @@ impl GpuModel<'_> {
         self.drafts_back()?;
         self.reset_shortlist();
         self.note_short_tokens(tokens);
-        let reused = self.cache_begin(tokens, keep)?;
+        let reused = self.cache_begin_impl(tokens, keep, true)?;
         if sys > reused {
             self.prefill_with(&tokens[reused..sys], between)?;
             self.stash(&tokens[..sys])?;
@@ -560,6 +560,10 @@ impl GpuModel<'_> {
     /// The start of `prefill_cached`: return to the longest state (saved, stashed or parked) that `tokens[..keep]`
     /// continues, and return its length.
     pub(super) fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
+        self.cache_begin_impl(tokens, keep, false)
+    }
+
+    fn cache_begin_impl(&mut self, tokens: &[u32], keep: usize, allow_paging: bool) -> anyhow::Result<usize> {
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
         self.rope_offset = 0;
         self.reply_base.clear();
@@ -580,7 +584,10 @@ impl GpuModel<'_> {
         let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
             .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
-        let reused = if let Some((i, n)) = best {
+        let available = best.map_or(0, |(_, n)| n).max(if extends { hit } else { 0 }).max(stashed);
+        let shared = if allow_paging { self.paged_prefix(&tokens[..keep], available)? } else { None };
+        let reused = if let Some(n) = shared { n }
+        else if let Some((i, n)) = best {
             let copy = self.parked[i].sys.then(|| self.parked[i].clone());
             self.unpark(i)?;
             if let Some(c) = copy { self.insert_parked(c); }

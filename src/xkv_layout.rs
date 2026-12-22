@@ -337,7 +337,16 @@ impl Layout {
         if self.heads == 1 || self.tokens == 1 {
             return Ok(data);
         }
+        self.transpose_borrowed(&data, to_wire)
+    }
+
+    pub(crate) fn transpose_borrowed(self, data: &[u8], to_wire: bool) -> anyhow::Result<Vec<u8>> {
+        ensure!(data.len() == self.bytes, "unexpected XKV tensor length");
         let mut out = reserved(self.bytes, 0u8)?;
+        if self.heads == 1 || self.tokens == 1 {
+            out.copy_from_slice(data);
+            return Ok(out);
+        }
         let width = self.dim * 2;
         for (native, wire) in self.heads_rows() {
             let (src, dst) = if to_wire {
@@ -406,6 +415,11 @@ impl<F: FnMut(usize) -> anyhow::Result<Layer>> XkvSource<'_, F> {
             limits,
             self.produce,
         )
+    }
+
+    /// Overlap layer staging on the model thread with wire encoding and output.
+    pub fn write_pipelined(self, out: impl std::io::Write + Send, limits: Limits) -> anyhow::Result<()> {
+        xkv::write_layers_pipelined(out, &self.descriptor, Some(self.tokens), limits, self.produce)
     }
 
     pub(crate) fn collect(self) -> anyhow::Result<Sequence> {

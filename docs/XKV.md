@@ -104,3 +104,7 @@ cargo test --locked --lib xkv_gpu_import_matches_independent_cold_greedy -- --ig
 For the separate native network placement path, the [hardware gate](HANDOFF_HARDWARE_GATE.md)
 compares actual token IDs and observed cache reuse across selected authenticated
 peers; never treat a simulated or loopback result as a physical LAN measurement.
+
+
+For explicitly pipelined exports and their bounds, see
+[optional XKV pipeline and live calibration](ASYNC_RUNTIME.md).

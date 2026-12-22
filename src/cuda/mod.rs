@@ -15,6 +15,8 @@ use std::time::{Duration, SystemTime};
 
 mod host_share;
 mod nvrtc;
+mod xkv_io;
+pub(crate) mod paged_kv;
 
 pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
@@ -1664,6 +1666,12 @@ impl Backend for Gpu {
         Ok(Buf::new(self.ptr(&s), s.len(), s))
     }
 
+    fn kv_page_bytes(&self) -> Option<usize> { paged_kv::page_bytes(&self.ctx).ok() }
+
+    fn alloc_paged_kv(&self, bytes: usize, page: usize) -> anyhow::Result<Buf> {
+        paged_kv::fresh(&self.ctx, &self.stream, bytes, page, self.margin.load(Relaxed))
+    }
+
     fn set_vram_margin(&self, bytes: usize) { self.margin.store(bytes, Relaxed) }
 
     // Returns once `src` is copied (a copy still reading `src` after return broke greedy output).
@@ -1799,6 +1807,10 @@ impl Backend for Gpu {
         self.ctx.bind_to_thread()?;
         unsafe { result::memcpy_dtoh_async(dst, src.addr() + off as u64, self.stream.cu_stream()) }?;
         Ok(())
+    }
+
+    fn xkv_readback(&self, tensor_bytes: usize) -> anyhow::Result<Option<Box<dyn crate::backend::XkvReadback>>> {
+        xkv_io::readback(self, tensor_bytes)
     }
 
     fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
