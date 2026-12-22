@@ -12,6 +12,7 @@ A server for other people: [HOSTING.md](HOSTING.md). Measured speeds: [BENCHMARK
 | (none) | Starts the local inference server on http://127.0.0.1:8080. |
 | `interface` | Asks for the model, the mode and the main settings, then runs the command they make. |
 | `chat --model M` | Chat in the terminal. `-n` limits a reply (default 2048 tokens). |
+| `reference --model M --input JSON` | Local cold serial greedy raw-token oracle; optional `--expect CANDIDATE.json` is an exact parity gate. |
 | `generate --model M --prompt TEXT` | Generates `-n` tokens (default 32). `--prompt -` reads stdin. |
 | `serve` | Local inference API server. See [Server API](#server-api). |
 | `bench --model M` | Speed test. Defaults: `--pp 512,4096`, `--tg 128`, `--reps 3`. |
@@ -25,6 +26,32 @@ turns them off.
 
 `serve` adds each answered chat to `usage.json` next to the default models folder
 (`~/.local/share/kitt-inference/usage.json` on Linux). Delete the file to start `stats` again.
+
+### Local deterministic reference / parity
+
+Use a fresh local process with authorized weights and the same model, backend,
+quantization, vocabulary, token IDs and numerical settings as the candidate.
+No server changes or active model switches are involved.
+
+```sh
+printf '%s\n' '{"prompt":[1,2,3],"max_tokens":32}' | \
+  kitt-inference reference --model model.gguf --input - --ctx 4096 > reference.json
+# candidate.json must contain raw generation token IDs, including a generated EOS.
+kitt-inference reference --model model.gguf --input request.json --expect candidate.json --ctx 4096
+```
+
+The command forwards prompt and output tokens one at a time through a new
+runner, disables all drafting and prefix caching, uses greedy argmax, and emits
+one JSON object to stdout. The result includes EOS when generated, or the length
+finish reason. A missing, changed or extra ID in the candidate returns nonzero
+and reports the first mismatch (or length mismatch). The caller must match
+inputs and the model/backend configuration; a coincidentally equal ID list is
+not evidence of matching weights, and a single observed match does not certify
+other models, hardware, or widths. Sampling, tool constraints, remote RPC, and
+own-forward architectures are outside this reference's scope. Native GPU
+reference requires `--gpu` and a working supported GPU; CPU/hybrid fallback
+is rejected rather than labeled native GPU parity. The command deliberately
+does not advertise OECP server-side reference mode or transfer support.
 
 ## Terminal
 

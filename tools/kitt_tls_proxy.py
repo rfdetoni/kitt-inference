@@ -13,6 +13,13 @@ import threading
 import time
 
 
+# State bytes contain conversation context. Unlike generic chat on an
+# operator-trusted HTTP LAN, state transfer requires authenticated TLS.
+def state_transfer_target(target):
+    path = target.split(b'?', 1)[0]
+    return path == b'/v1/kitt/state' or path.startswith(b'/v1/kitt/state/')
+
+
 class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -55,6 +62,12 @@ class Handler(socketserver.BaseRequestHandler):
                         return
                     header.extend(data)
                 head = bytes(header).split(b'\r\n\r\n', 1)[0]
+                request_line = head.split(b'\r\n', 1)[0].split(b' ')
+                if len(request_line) != 3:
+                    return
+                if state_transfer_target(request_line[1]) and (not self.server.context or not self.server.api_key):
+                    client.sendall(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+                    return
                 credentials = []
                 for line in head.split(b'\r\n')[1:]:
                     name, sep, value = line.partition(b':')

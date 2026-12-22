@@ -38,6 +38,7 @@ pub fn capabilities(st: &super::Stats, server_id: &str, boot_id: &str) -> Value 
             "model_id": st.model, "architecture": st.oecp_arch,
             "max_context": st.slot_list.iter().map(|slot| slot.n_ctx).min().unwrap_or(st.ctx),
             "model_fingerprint": st.model_fingerprint, "tokenizer": st.oecp_tokenizer,
+            "kitt_state_handoff": st.handoff,
             "exactness": {"reference_mode": false, "greedy_batched_exact_max_width": null,
                 "rollback_exact": false, "kv_import_exact": false, "calibration": "unverified"},
             "features": {"prefill": "absent", "verify_batch": "absent", "commit_rewind": "absent",
@@ -64,6 +65,7 @@ pub fn stats(st: &super::Stats) -> Value {
             "verify_us_total": null, "commit_us_total": null, "counter_scope": "loaded_model"},
         "cache": {"prefix_hits": st.oecp_prefix_hits, "prefix_tokens_reused": st.cached_tokens,
             "state_exports": 0, "state_imports": 0},
+        "kitt_state": {"exports": st.handoff_exports, "imports": st.handoff_imports},
         "counter_scope": "server_boot_except_spec"})
 }
 

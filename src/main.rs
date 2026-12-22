@@ -444,6 +444,9 @@ struct Hosting {
     /// leaves].
     #[arg(long)]
     max_tokens: Option<usize>,
+    /// Enable experimental single-slot native KV state handoff (requires a strong admin API key).
+    #[arg(long)]
+    state_handoff: bool,
     /// Largest HTTP request body in MiB.
     #[arg(long, value_name = "MIB", default_value_t = serve::MAX_BODY >> 20)]
     max_body: usize,
@@ -2252,6 +2255,19 @@ enum Cmd {
         #[arg(long)]
         model: PathBuf,
     },
+    /// Generate raw token IDs greedily from a fresh, serial runner (local correctness oracle).
+    Reference {
+        #[arg(long)]
+        model: PathBuf,
+        /// JSON {"prompt":[IDs],"max_tokens":N}; "-" reads stdin.
+        #[arg(long)]
+        input: String,
+        /// Optional candidate JSON with token_ids; exits nonzero on any mismatch.
+        #[arg(long)]
+        expect: Option<PathBuf>,
+        #[command(flatten)]
+        engine: Engine,
+    },
     /// Teacher-force token ids; print argmax and top-5 logprobs for each continuation position.
     /// Input JSON: {"prompt": [ids], "continuation": [ids]} ("-" reads stdin).
     Score {
@@ -2933,6 +2949,48 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 *hist.entry(name).or_default() += 1;
             }
             for (ty, n) in hist { println!("{n:5} {ty}"); }
+        }
+        Cmd::Reference { model, input, expect, mut engine } => {
+            use kitt_inference::reference;
+            // Reject unsafe or misleading reference configuration instead of
+            // silently enabling a different model/engine or reusing saved state.
+            anyhow::ensure!(engine.rpc.is_empty() && engine.parallel <= 1, "reference requires a local single-sequence runner");
+            anyhow::ensure!(engine.mtp.unwrap_or(0) == 0 && engine.aux_model_path().is_none()
+                && engine.spec_type == "none" && engine.lookup_cache_static.is_none()
+                && engine.lookup_cache_dynamic.is_none(), "reference does not accept speculative drafting");
+            anyhow::ensure!(engine.prompt_cache.is_none(), "reference does not accept a persistent prompt cache");
+            anyhow::ensure!(engine.tail_skip == 0, "reference requires every expert to be evaluated");
+            engine.mtp = Some(0); // no calibrated/default/auto-discovered draft
+            engine.cache_ram = Some(0);
+            engine.cpu_fallback = false;
+            engine.fixed_experts = true;
+            let raw = if input == "-" { reference::read_bounded(std::io::stdin().lock())? }
+                else { reference::read_bounded(std::fs::File::open(&input)?)? };
+            let request: reference::Request = serde_json::from_slice(&raw)?;
+            request.validate(engine.ctx, usize::MAX)?;
+            let g = engine.open_model(&model)?;
+            let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
+            anyhow::ensure!(!kitt_inference::config::OWN_ARCHS.contains(&arch),
+                "reference is not implemented for this model architecture");
+            let m = engine.load_inference_model(&g, None)?;
+            let tok = Tokenizer::from_gguf(&g)?;
+            let vocab = m.cfg.n_vocab;
+            anyhow::ensure!(tok.vocab_size() == vocab, "reference tokenizer/model vocabulary mismatch");
+            request.validate(engine.ctx, vocab)?;
+            let mut r = engine.runner(&m, &model)?;
+            anyhow::ensure!(matches!(&r, Runner::Cpu(..) | Runner::Gpu(_)), "reference requires a serial model runner");
+            anyhow::ensure!(!engine.gpu || matches!(&r, Runner::Gpu(_)),
+                "requested native GPU reference is unavailable (hybrid/CPU fallback rejected)");
+            r.reset()?;
+            let reference = reference::generate(&request, vocab, &tok.eos_ids(), |token| r.step(token))?;
+            let actual_backend = r.backend_name();
+            if let Some(path) = expect {
+                reference::require_parity(&reference, &reference::read_bounded(std::fs::File::open(path)?)?)?;
+            }
+            println!("{}", json!({"schema":"kitt-reference/1", "engine_version":env!("CARGO_PKG_VERSION"), "backend":actual_backend,
+                "context":engine.ctx, "prompt_tokens":request.prompt.len(), "cached_tokens":0,
+                "temperature":0, "drafts":false, "token_ids":reference.token_ids,
+                "finish_reason":reference.finish_reason, "eos_token_ids":tok.eos_ids()}));
         }
         Cmd::Score { model, input, mut engine } => {
             let text = if input == "-" {
@@ -3672,6 +3730,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let routed = std::sync::Arc::new(routed);
             let api_key = api_key.or_else(|| std::env::var("KITT_INFERENCE_API_KEY").ok());
             anyhow::ensure!(api_key.as_ref().is_none_or(|k| !k.is_empty()), "empty API key");
+            anyhow::ensure!(!host.state_handoff || api_key.as_ref().is_some_and(|k| k.len() >= 32 && k.bytes().all(|b| (33..=126).contains(&b))),
+                "--state-handoff requires an admin API key with at least 32 printable non-space ASCII characters");
+            anyhow::ensure!(!host.state_handoff || host.parallel == 1, "--state-handoff requires --parallel 1");
+            anyhow::ensure!(!host.state_handoff || host.slot_save_path.is_none(), "--state-handoff cannot be combined with slot files");
             let no_webui = host.no_webui;
             let mut allowed_hosts = host.allowed_hosts.clone();
             if allowed_hosts.is_empty() && let Ok(v) = std::env::var("KITT_INFERENCE_ALLOWED_HOSTS") {
@@ -3703,6 +3765,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             anyhow::ensure!(host.max_per_key != Some(0), "--max-per-key must be at least 1");
             anyhow::ensure!(host.max_body >= 1, "--max-body must be at least 1 MiB");
             let max_body = host.max_body.checked_mul(1 << 20).context("--max-body is too large")?;
+            let handoff_cap = host.state_handoff.then(|| serve::state_handoff::payload_cap(max_body));
             let url = format!("http://{addr}/");
             let listener = match TcpListener::bind(bind_addresses.as_slice()) {
                 l => l?,
@@ -3790,6 +3853,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         let _ = write!(&c, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
                         oc.fetch_sub(1, Relaxed);
                     };
+                    if let Ok(r) = &q && serve::state_handoff::route(r.path.split('?').next().unwrap_or_default()).is_some() {
+                        if handoff_cap.is_none() { return reply(session_error("state_handoff_disabled"), "404 Not Found"); }
+                        let keys = k.read().unwrap();
+                        if keys.admin.is_none() || !keys.who(&r.auth).is_some_and(|w| w.admin) {
+                            return reply(session_error("state_handoff_admin_required"), "401 Unauthorized");
+                        }
+                        if r.method != "POST" || !r.json || !r.origin.is_empty() {
+                            return reply(session_error("invalid_state_handoff_request"), "400 Bad Request");
+                        }
+                    }
                     // `--cors-origin`: every response head carries the CORS lines, and a browser's preflight is
                     // answered before the key check (it carries no key); the request after it still needs the key.
                     if let Ok(r) = &q { serve::cors_keep(&c, r); }
@@ -3957,17 +4030,19 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             return reply(body, "200 OK");
                         }
                         Ok(r) if r.method == "GET" && r.path == "/v1/status" && (k.read().ok().is_some_and(|keys| keys.any()) || serve::host_ok(&r.host, &a, &allowed)) => {
-                            let (state, active, capacity) = {
+                            let (state, active, capacity, prefill_tps, decode_tps, sample_age_ms) = {
                                 let Ok(g) = st.lock() else {
                                     return reply(json!({"error": {"message": "status unavailable", "type": "server_error"}}), "503 Service Unavailable");
                                 };
                                 let state = if g.loading { "loading" } else if g.unloaded { "idle_unloaded" }
                                     else if g.model.is_none() { "unavailable" } else if g.busy >= g.slots { "busy" } else { "ready" };
-                                (state, g.busy, g.slots)
+                                let (prefill, decode, age) = g.status_sample.map_or((None,None,None), |(at, p, d)|
+                                    (p, d, Some(u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX))));
+                                (state, g.busy, g.slots, prefill, decode, age)
                             };
                             return reply(json!({"server_id": identity.server_id, "boot_id": identity.boot_id, "state": state,
                                 "active": active, "capacity": capacity, "queued": null, "estimated_wait_ms": null,
-                                "prefill_tps": null, "decode_tps": null, "sample_age_ms": null}), "200 OK");
+                                "prefill_tps": prefill_tps, "decode_tps": decode_tps, "sample_age_ms": sample_age_ms}), "200 OK");
                         }
                         // Clients list the models often; a model still loading is listed, as its chats wait for the load.
                         Ok(r) if r.method == "GET" && r.path.split('?').next() == Some("/v1/models") && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
@@ -4010,7 +4085,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             let b = json!({"provider": "kitt-inference", "api_version": 1, "server_id": identity.server_id, "boot_id": identity.boot_id,
                                 "loaded_model": if state.unloaded || state.loading { None } else { state.model.clone() },
                                 "model_fingerprint": if state.unloaded || state.loading { None } else { state.model_fingerprint.clone() }, "context_window": if state.model.is_some() && !state.loading && !state.unloaded { state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0) } else { None },
-                                "session_protocols": if state.model.is_some() && !state.loading && !state.unloaded { vec!["kitt-session/1"] } else { Vec::new() }, "session_limits": serve::sessions::limits(), "capabilities": if state.model.is_some() && !state.loading && !state.unloaded { vec!["sse", "full_chat"] } else { Vec::new() },
+                                "kitt_state_handoff": if state.loading || state.unloaded { None } else { state.handoff.clone() }, "session_protocols": if state.model.is_some() && !state.loading && !state.unloaded { vec!["kitt-session/1"] } else { Vec::new() }, "session_limits": serve::sessions::limits(), "capabilities": if state.model.is_some() && !state.loading && !state.unloaded { vec!["sse", "full_chat"] } else { Vec::new() },
                                 "role": "model", "model_alias": state.model, "total_slots": state.slots.max(1),
                                 "default_generation_settings": {"n_ctx": state.ctx, "params": {}}, "n_ctx_train": state.ctx_train,
                                 "build_info": concat!("kitt-inference ", env!("CARGO_PKG_VERSION"))});
@@ -4080,7 +4155,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let _ = tx.send((c, q, i, hold));
                 });
             });
-            let s = Serving { sessions, rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
+            let s = Serving { handoff_cap, sessions, rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
                 dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
                 slot_dir: host.slot_save_path, routed, base: engine.clone() };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
@@ -5786,6 +5861,7 @@ struct Routed { alias: String, path: PathBuf, engine: Engine, ctx_given: bool, d
 
 /// What `serve` keeps across model loads.
 struct Serving {
+    handoff_cap: Option<usize>,
     sessions: std::sync::Arc<serve::sessions::Sessions>,
     /// Complete requests, with their key's place when `--max-per-key` counts it (freed once answered).
     rx: std::sync::Mutex<std::sync::mpsc::Receiver<(TcpStream, anyhow::Result<serve::Request>, usize, Option<serve::Hold>)>>,
@@ -6471,6 +6547,17 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     }
     // Start deferred page-cache preload now that GPU upload (and warm-up, unless KITT_INFERENCE_WARMUP=0) finished.
     g.start_deferred_preload();
+    let handoff = match (&r, s.handoff_cap) {
+        (Runner::Gpu(g), Some(cap)) if engine.prompt_cache.is_none() && g.handoff_supported() => {
+            g.handoff_layout_fingerprint().ok().and_then(|layout| {
+                let cap = g.handoff_max_bytes(cap);
+                (cap > 0).then(|| json!({"protocol":"kitt-state/1", "layout_fingerprint":layout, "max_state_bytes":cap,
+                    "max_prefill_tokens":serve::state_handoff::MAX_PREFILL_TOKENS.min(g.ctx().saturating_sub(1)),
+                    "max_decode_tokens":serve::state_handoff::MAX_DECODE_TOKENS, "raw_prefill":true, "raw_decode":true, "owner":"admin", "slots":1}))
+            })
+        }
+        _ => None,
+    };
     {
         let mut st = s.stats.lock().unwrap();
         st.loading = false;
@@ -6491,6 +6578,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
             st.session_epoch = Some(epoch.iter().map(|b| format!("{b:02x}")).collect());
         }
         gpu_stats(&r, &mut st);
+        st.handoff = handoff;
     }
     let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { tpl }, jinja: jinja.as_ref(), name: name.clone(), path: model.to_path_buf() };
     // The Raon GGUF's steering levels, with the default RaonConfig uses when it names none (src/raon/mod.rs:115).
@@ -6900,6 +6988,113 @@ fn session_error(code: &str) -> serde_json::Value {
     json!({"error": {"code": code, "message": code}})
 }
 
+// All state operations execute on the model-owner thread, never on a listener thread or a parallel worker.
+fn state_handoff(l: &mut Loaded<'_>, s: &Serving, operation: serve::state_handoff::Operation, body: &[u8]) -> (&'static str, serde_json::Value) {
+    use base64::Engine as _;
+    use serve::state_handoff::{Operation, Request};
+    let error = |status, code| (status, session_error(code));
+    let Some(cap) = s.handoff_cap else { return error("404 Not Found", "state_handoff_disabled") };
+    let request = match Request::parse(operation, body, cap) {
+        Ok(v) => v,
+        Err(_) => return error("400 Bad Request", "invalid_state_handoff_request"),
+    };
+    let fingerprint = {
+        let st = s.stats.lock().unwrap();
+        if st.handoff.is_none() { return error("501 Not Implemented", "state_handoff_unsupported"); }
+        if st.model_fingerprint.as_deref() != Some(&request.model_fingerprint) || l.name != request.model {
+            return error("409 Conflict", "state_handoff_model_mismatch");
+        }
+        request.model_fingerprint.clone()
+    };
+    let Runner::Gpu(g) = &mut l.r else { return error("501 Not Implemented", "state_handoff_unsupported") };
+    if !g.handoff_supported() { return error("501 Not Implemented", "state_handoff_unsupported"); }
+    let layout = match g.handoff_layout_fingerprint() {
+        Ok(v) => v, Err(_) => return error("501 Not Implemented", "state_handoff_unsupported"),
+    };
+    if request.layout_fingerprint.as_ref().is_some_and(|incoming| incoming != &layout) {
+        return error("409 Conflict", "state_handoff_layout_mismatch");
+    }
+    let result = (|| -> anyhow::Result<serde_json::Value> {
+        // Only the administrator's non-session owner 0; a caller cannot provide or guess another owner ID.
+        let owner = 0;
+        let descriptor = |d| -> anyhow::Result<_> {
+            let mut value = serde_json::to_value(d)?;
+            value["model"] = json!(l.name);
+            value["model_fingerprint"] = json!(fingerprint);
+            Ok(value)
+        };
+        match operation {
+            Operation::Descriptor => descriptor(g.handoff_descriptor(0, owner, cap)?),
+            Operation::Export => {
+                let prefix = request.prefix_sha256.as_deref().context("missing prefix")?;
+                let d = g.handoff_descriptor(0, owner, cap)?;
+                let bytes = g.export_handoff(0, owner, &layout, prefix, cap)?;
+                let mut value = descriptor(d)?;
+                value["state"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+                s.stats.lock().unwrap().handoff_exports += 1;
+                Ok(value)
+            }
+            Operation::Import => {
+                let bytes = base64::engine::general_purpose::STANDARD.decode(request.state.as_deref().context("missing state")?)?;
+                anyhow::ensure!(bytes.len() <= cap, "state exceeds cap");
+                let prefix = request.prefix_sha256.as_deref().context("missing prefix")?;
+                let n = g.import_handoff(owner, &layout, prefix, &bytes, cap)?;
+                s.stats.lock().unwrap().handoff_imports += 1;
+                Ok(json!({"imported_tokens": n, "model": l.name, "model_fingerprint": fingerprint,
+                    "layout_fingerprint": layout, "prefix_sha256": prefix}))
+            }
+            Operation::Prefill | Operation::Decode => {
+                let mut tokens = request.tokens.context("missing tokens")?;
+                let anchor = request.anchor.context("missing anchor")?;
+                let keep = tokens.len();
+                if operation == Operation::Decode {
+                    let digest = kitt_inference::gpu_model::handoff_prefix_sha256(&tokens);
+                    anyhow::ensure!(request.prefix_sha256.as_deref() == Some(digest.as_str()), "prefix digest mismatch");
+                }
+                let count = request.max_tokens.unwrap_or(0);
+                anyhow::ensure!(keep < g.ctx() && keep.saturating_add(1).saturating_add(count) <= g.ctx(), "context exceeds slot");
+                tokens.push(anchor);
+                anyhow::ensure!(tokens.iter().all(|&id| (id as usize) < l.tok.vocab_size()), "invalid token");
+                let (saved, saved_owner) = g.slot_saved(0);
+                anyhow::ensure!(saved.is_empty() || saved_owner == owner, "slot belongs to another owner");
+                g.owner = owner;
+                if operation == Operation::Decode {
+                    anyhow::ensure!(g.cached_image_prefix(&tokens, keep) == keep, "required prefix is not resident");
+                }
+                let (logits, reused) = match g.prefill_cached_with(&tokens, 0, keep, &mut |_| Ok(())) {
+                    Ok(v) => v,
+                    Err(err) => { let _ = g.reset(); return Err(err); }
+                };
+                if operation == Operation::Prefill {
+                    let mut value = descriptor(g.handoff_descriptor(0, owner, cap)?)?;
+                    value["reused_tokens"] = json!(reused);
+                    return Ok(value);
+                }
+                let generated = (|| -> anyhow::Result<serde_json::Value> {
+                    anyhow::ensure!(reused == keep, "required prefix was not restored");
+                    // Same greedy ID selection and EOS contract as the cold serial reference.
+                    let generated = kitt_inference::reference::decode_from_logits(logits, count,
+                        l.tok.vocab_size(), &l.tok.eos_ids(), |token| g.step(token))?;
+                    Ok(json!({"model": l.name, "model_fingerprint": fingerprint, "layout_fingerprint": layout,
+                        "cached_tokens": reused, "prompt_tokens": tokens.len(), "token_ids": generated.token_ids,
+                        "text": l.tok.decode(&generated.token_ids).ok(), "finish_reason": generated.finish_reason}))
+                })();
+                if generated.is_err() { let _ = g.reset(); }
+                generated
+            }
+        }
+    })();
+    match result {
+        Ok(value) => ("200 OK", value),
+        Err(err) => {
+            // Do not expose state payload, hashes, token strings or engine file paths in errors.
+            // Retain the engine's device-failure handling without silently falling back.
+            serve::exit_if_gpu_dead(&err);
+            error("409 Conflict", "state_handoff_refused")
+        }
+    }
+}
+
 fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Loaded>, e: &Engine, s: &Serving, i: usize,
     next: &mut Option<Action>) -> anyhow::Result<()> {
     // The response head of a streamed chat that waited in the queue may be out already: then a refusal is one
@@ -6950,6 +7145,17 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
     if let (Some(want), Some(model)) = (requested_model.as_deref(), l.as_ref())
         && !serve::model_name_matches(want, Some(&model.name)) {
         return send(&mut w, "409 Conflict", json!({"error": {"code": "model_changed", "message": "model changed while the request was queued"}}));
+    }
+    if let Some(operation) = serve::state_handoff::route(route) {
+        if method != "POST" || keys.admin.is_none() || !who.admin {
+            return send(&mut w, "403 Forbidden", session_error("state_handoff_admin_required"));
+        }
+        if s.handoff_cap.is_none() { return send(&mut w, "404 Not Found", session_error("state_handoff_disabled")); }
+        let Some(l) = l else { return send(&mut w, "503 Service Unavailable", session_error("no_model_loaded")); };
+        let (status, value) = state_handoff(l, s, operation, &body);
+        let response = value.to_string();
+        write!(&mut w, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len())?;
+        return Ok(());
     }
     match (method.as_str(), route) {
         ("GET", "/api/models") => {

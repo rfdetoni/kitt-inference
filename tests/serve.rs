@@ -1303,7 +1303,7 @@ fn inference_listener_rejects_administrative_routes() {
                 ("POST", "/api/mcp/call"), ("POST", "/api/project"), ("POST", "/api/sandbox/file"),
                 ("POST", "/api/load"), ("POST", "/api/unload"), ("POST", "/models/unload"),
                 ("POST", "/v1/models/unload"), ("POST", "/v1/models/load"), ("GET", "/slots"),
-                ("POST", "/slots/0?action=save"), ("OPTIONS", "/api/load")] {
+                ("POST", "/slots/0?action=save"), ("OPTIONS", "/api/load"), ("POST", "/v1/kitt/state/export"), ("POST", "/v1/kitt/state/prefill")] {
                 let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None })).expect("server up");
                 write!(c, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}").unwrap();
                 let mut response = String::new();
@@ -2357,4 +2357,157 @@ fn tokenized_fixture_loads_and_sse_emits_timings_once_with_include_usage() {
     let _ = p.kill();
     let _ = p.wait();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Native state transfer is opt-in, authenticated and never advertised on an unsupported backend.
+struct HandoffServer {
+    child: std::process::Child,
+    addr: std::net::SocketAddr,
+    _state: TestState,
+}
+const HANDOFF_ADMIN: &str = "handoff-admin-key-at-least-32-bytes";
+const HANDOFF_CUSTOMER: &str = "customer-key-0123456789abcdef";
+impl Drop for HandoffServer {
+    fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); }
+}
+impl HandoffServer {
+    fn start(model: Option<&std::path::Path>, gpu: bool) -> Self {
+        let state = TestState::new();
+        let keys = state.0.join("keys.txt");
+        std::fs::write(&keys, format!("customer {HANDOFF_CUSTOMER}\n")).unwrap();
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut cmd = test_command(&state);
+        cmd.args(["serve", "--addr", &addr.to_string(), "--state-handoff", "--api-key", HANDOFF_ADMIN,
+            "--ctx", "512", "--threads", "2", "--mtp", "0", "--cache-ram", "64", "--api-keys"])
+            .arg(keys).env("KITT_INFERENCE_WARMUP", "0");
+        if let Some(path) = model { cmd.arg("--model").arg(path); }
+        if gpu { cmd.args(["--gpu", "--backend", "cuda", "--kv", "f16"]); }
+        let mut srv = Self { child: cmd.stderr(std::process::Stdio::null()).spawn().unwrap(), addr, _state: state };
+        let start = std::time::Instant::now();
+        loop {
+            if let Some((status, body)) = srv.try_request("GET", "/v1/status", HANDOFF_ADMIN, None, None) {
+                if status == 200 && (model.is_none() || body["state"] == "ready") { return srv; }
+            }
+            assert!(srv.child.try_wait().unwrap().is_none(), "handoff server exited during startup");
+            assert!(start.elapsed() < std::time::Duration::from_secs(120), "server not ready");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    fn try_request(&self, method: &str, path: &str, key: &str, body: Option<&serde_json::Value>, origin: Option<&str>) -> Option<(u16, serde_json::Value)> {
+        use std::io::{Read, Write};
+        let mut c = std::net::TcpStream::connect(&self.addr).ok()?;
+        c.set_read_timeout(Some(std::time::Duration::from_secs(120))).unwrap();
+        let body = body.map_or(String::new(), |v| v.to_string());
+        let origin = origin.map_or(String::new(), |v| format!("Origin: {v}\r\n"));
+        write!(c, "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\n{origin}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", self.addr, body.len()).ok()?;
+        let mut answer = String::new();
+        c.read_to_string(&mut answer).ok()?;
+        let (header, body) = answer.split_once("\r\n\r\n")?;
+        let status = header.split_whitespace().nth(1)?.parse().ok()?;
+        Some((status, serde_json::from_str(body).ok()?))
+    }
+    fn req(&self, method: &str, path: &str, key: &str, body: Option<&serde_json::Value>) -> (u16, serde_json::Value) {
+        self.try_request(method, path, key, body, None).expect("server response")
+    }
+}
+
+#[test]
+fn state_handoff_requires_strong_admin_key_and_one_slot() {
+    let state = TestState::new();
+    for args in [
+        vec!["serve", "--state-handoff"],
+        vec!["serve", "--state-handoff", "--api-key", "short"],
+        vec!["serve", "--state-handoff", "--api-key", HANDOFF_ADMIN, "--parallel", "2"],
+    ] {
+        let out = test_command(&state).env_remove("KITT_INFERENCE_API_KEY").args(args).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--state-handoff"));
+    }
+}
+
+#[test]
+fn state_handoff_auth_and_unsupported_cpu() {
+    use serde_json::json;
+    let state = TestState::new();
+    let model = state.0.join("tiny.gguf");
+    common::make_tokenized_qwen3(&model, 0);
+    let srv = HandoffServer::start(Some(&model), false);
+    let (status, props) = srv.req("GET", "/props", HANDOFF_ADMIN, None);
+    assert_eq!(status, 200);
+    assert!(props["kitt_state_handoff"].is_null());
+    let body = json!({"model":"tiny","model_fingerprint":props["model_fingerprint"],"slot":0});
+    let path = "/v1/kitt/state/descriptor";
+    assert_eq!(srv.req("POST", path, "wrong", Some(&body)).0, 401);
+    assert_eq!(srv.req("POST", path, HANDOFF_CUSTOMER, Some(&body)).0, 401);
+    assert_eq!(srv.try_request("POST", path, HANDOFF_ADMIN, Some(&body), Some("https://elsewhere.invalid")).unwrap().0, 400);
+    let (status, response) = srv.req("POST", path, HANDOFF_ADMIN, Some(&body));
+    assert_eq!(status, 501, "{response}");
+    assert_eq!(response["error"]["code"], "state_handoff_unsupported");
+    assert_eq!(srv.req("GET", path, HANDOFF_ADMIN, None).0, 404);
+    let srv = HandoffServer::start(None, false);
+    assert_eq!(srv.req("POST", path, HANDOFF_ADMIN, Some(&body)).0, 503);
+}
+
+#[test]
+fn state_handoff_gpu_prefill_export_import_decode_parity() {
+    use serde_json::json;
+    if !std::env::var("KITT_INFERENCE_TEST_BACKENDS").is_ok_and(|b| b.split(',').any(|v| v.trim() == "cuda")) {
+        eprintln!("SKIP: CUDA backend not selected");
+        return;
+    }
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let state = TestState::new();
+    let model = state.0.join("tiny.gguf");
+    common::make_tokenized_qwen3(&model, 0);
+    let source = HandoffServer::start(Some(&model), true);
+    let (status, props) = source.req("GET", "/props", HANDOFF_ADMIN, None);
+    assert_eq!(status, 200);
+    let layout = props["kitt_state_handoff"]["layout_fingerprint"].as_str().expect("eligible source");
+    let common = json!({"model":"tiny","model_fingerprint":props["model_fingerprint"],"layout_fingerprint":layout,"slot":0});
+    let mut prefill = common.clone();
+    prefill["tokens"] = json!([1,2,3]);
+    prefill["anchor"] = json!(4);
+    let (status, saved) = source.req("POST", "/v1/kitt/state/prefill", HANDOFF_ADMIN, Some(&prefill));
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["tokens"], 3);
+    let mut pull = common.clone();
+    pull["prefix_sha256"] = saved["prefix_sha256"].clone();
+    let (status, packet) = source.req("POST", "/v1/kitt/state/export", HANDOFF_ADMIN, Some(&pull));
+    assert_eq!(status, 200);
+    let mut decode = prefill.clone();
+    decode["prefix_sha256"] = saved["prefix_sha256"].clone();
+    decode["max_tokens"] = json!(4);
+    let (status, reference) = source.req("POST", "/v1/kitt/state/decode", HANDOFF_ADMIN, Some(&decode));
+    assert_eq!(status, 200, "{reference}");
+    assert_eq!(reference["cached_tokens"], 3);
+    drop(source);
+
+    let dest = HandoffServer::start(Some(&model), true);
+    let (status, response) = dest.req("POST", "/v1/kitt/state/decode", HANDOFF_ADMIN, Some(&decode));
+    assert_eq!(status, 409, "{response}"); // no cold fallback
+    let mut push = pull.clone();
+    push.as_object_mut().unwrap().remove("slot");
+    push["state"] = packet["state"].clone();
+    let (status, response) = dest.req("POST", "/v1/kitt/state/import", HANDOFF_ADMIN, Some(&push));
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["imported_tokens"], 3);
+    let mut wrong = decode.clone();
+    wrong["prefix_sha256"] = json!("a".repeat(64));
+    assert_eq!(dest.req("POST", "/v1/kitt/state/decode", HANDOFF_ADMIN, Some(&wrong)).0, 409);
+    let (status, result) = dest.req("POST", "/v1/kitt/state/decode", HANDOFF_ADMIN, Some(&decode));
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["cached_tokens"], 3);
+    assert_eq!(result["token_ids"], reference["token_ids"]);
+    drop(dest);
+    // Independent cold, serial reference uses the actual CLI and the same
+    // native device/layout. A warm-to-warm comparison alone is insufficient.
+    let input = state.0.join("reference.json");
+    let candidate = state.0.join("candidate.json");
+    std::fs::write(&input, br#"{"prompt":[1,2,3,4],"max_tokens":4}"#).unwrap();
+    std::fs::write(&candidate, serde_json::to_vec(&result).unwrap()).unwrap();
+    let out = test_command(&state).args(["reference", "--model"]).arg(&model)
+        .arg("--input").arg(&input).arg("--expect").arg(&candidate)
+        .args(["--gpu", "--backend", "cuda", "--kv", "f16", "--ctx", "512", "--threads", "2", "--mtp", "0"])
+        .output().unwrap();
+    assert!(out.status.success(), "cold reference: {}", String::from_utf8_lossy(&out.stderr));
 }

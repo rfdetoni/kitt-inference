@@ -2148,6 +2148,40 @@ mod tests {
     }
 
     #[test]
+    fn native_handoff_stub_roundtrip_checks_ownership_and_corruption() {
+        // Exercises the real native state codec and cache admission on the
+        // existing test backend. Its tensors are simulated, not GPU parity.
+        let path = write_tiny_mtp_gguf("native_handoff_stub", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut source = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        source.cache_ram = 8 << 20;
+        source.short = 1;
+        let tokens = [1, 2, 3, 4, 5];
+        assert_eq!(source.prefill_cached(&tokens, 0, 4).unwrap().1, 0);
+        let cap = 1 << 20;
+        let d = source.handoff_descriptor(0, 0, cap).unwrap();
+        assert_eq!(d.tokens, 4);
+        assert_eq!(d.prefix_sha256, super::super::handoff_prefix_sha256(&tokens[..4]));
+        assert!(source.export_handoff(0, 7, &d.layout_fingerprint, &d.prefix_sha256, cap).is_err());
+        let bytes = source.export_handoff(0, 0, &d.layout_fingerprint, &d.prefix_sha256, cap).unwrap();
+        assert_eq!(bytes.len(), d.state_bytes);
+        let mut target = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        target.cache_ram = 8 << 20;
+        target.short = 1;
+        let mut bad = bytes.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(target.import_handoff(42, &d.layout_fingerprint, &d.prefix_sha256, &bad, cap).is_err());
+        assert!(target.parked.is_empty());
+        assert_eq!(target.import_handoff(42, &d.layout_fingerprint, &d.prefix_sha256, &bytes, cap).unwrap(), 4);
+        assert!(target.import_handoff(42, &d.layout_fingerprint, &d.prefix_sha256, &bytes, cap).is_err());
+        target.owner = 43;
+        assert_eq!(target.prefill_cached(&tokens, 0, 4).unwrap().1, 0);
+        target.owner = 42;
+        assert_eq!(target.prefill_cached(&tokens, 0, 4).unwrap().1, 4);
+    }
+
+    #[test]
     fn prompt_cache_per_model_files_survive_model_switch_and_flush_kept_reply() {
         let path_a = write_tiny_mtp_gguf("pc_model_a", 2);
         let path_b = write_tiny_mtp_gguf("pc_model_b", 0);

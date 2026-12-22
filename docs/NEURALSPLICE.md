@@ -71,17 +71,16 @@ unequal cache conditions or different models to the controller.
 
 ## Distribution and accelerators
 
-The optional NeuralSplice-compatible OpenAI provider in the Agent CLI can use an
-explicitly configured gateway, leaving its engine selection to the gateway.
-For the native server, state transfer must wait for a qualified cross-engine
-layout translator with checkpoint and tokenizer identity, recurrent state,
-position/rotation/quantization compatibility, authenticated transport, bounded
-admission and equal raw-token reference results. Transfer only if measured
-prefill savings exceed export + transfer + import + queue cost. A 7.5 GB state
-alone has a theoretical lower bound of 60 s on a 1 Gbit/s link, even before
-serialization. Keeping the warm session on one engine is often cheaper.
+See [native prefill/decode handoff](NATIVE_HANDOFF.md) for experimental
+compatible `kitt-state/1` transfer, and [host advisor](HOST_ADVISOR.md) for the
+optional Core ML policy helper. Neither feature is a claim of hardware speedup
+or OECP L2 parity. The optional NeuralSplice-compatible provider in the Agent
+CLI can use an explicitly configured gateway, leaving external-engine routing
+to the gateway. The native transfer rejects incompatible checkpoints and
+layouts; the existing native multi-device/RPC support is independent.
 
-No cross-engine state transfer, inter-engine split decode or Apple ANE/other NPU
-backend is enabled in this implementation. The existing native multi-device/RPC
-features are separate from these proposed OECP levels. Real GPU and LAN evidence
-is necessary before declaring an acceleration supported on a target machine.
+Transfer only if measured prefill savings exceed export + transfer + import +
+queue cost. A 7.5 GB state alone has a theoretical lower bound of 60 s on a
+1 Gbit/s link, even before serialization. Keeping a warm session on one engine
+is often cheaper. Validate on the actual pair before deploying; support for
+cross-engine XKV1, other NPU backends and GPU parity is not certified.

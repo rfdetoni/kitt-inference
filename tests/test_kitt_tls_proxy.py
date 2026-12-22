@@ -51,6 +51,10 @@ class TlsBridgeTest(unittest.TestCase):
                     time.sleep(.05)
             else:
                 self.fail('HTTP bridge did not start')
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+            conn.request('GET', '/v1/kitt/state/descriptor?slot=0')
+            self.assertEqual(conn.getresponse().status, 403)
+            conn.close()
             for headers in ({'Origin': 'https://example.invalid'}, {'Host': 'attacker.invalid'}):
                 conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
                 conn.request('GET', '/v1/models', headers=headers)
@@ -102,6 +106,10 @@ class TlsBridgeTest(unittest.TestCase):
                 if expected == 200:
                     self.assertEqual(response.read(), b'OK')
                 conn.close()
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+            conn.request('POST', '/v1/kitt/state/import', body=b'secret fixture', headers={'Authorization': 'Bearer ' + key})
+            self.assertEqual(conn.getresponse().status, 403)
+            conn.close()
         finally:
             proc.terminate()
             proc.wait(timeout=10)
@@ -121,14 +129,16 @@ class TlsBridgeTest(unittest.TestCase):
             upstream.bind(('127.0.0.1', 0))
             upstream.listen()
             upstream.settimeout(10)
+            received = []
             def respond():
                 with upstream:
-                    for _ in range(2):
+                    for _ in range(3):
                         conn, _ = upstream.accept()
                         with conn:
                             data = b''
                             while b'\r\n\r\n' not in data:
                                 data += conn.recv(4096)
+                            received.append(data.split(b'\r\n', 1)[0])
                             status = b'200 OK' if b'Authorization: Bearer test-key-test-key-test-key-test-key\r\n' in data else b'401 Unauthorized'
                             if data.startswith(b'POST '):
                                 conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nab')
@@ -176,6 +186,10 @@ class TlsBridgeTest(unittest.TestCase):
                 response = c.getresponse()
                 self.assertEqual(response.read(2), b'ab')
                 self.assertEqual(response.read(), b'cd')
+                c.close()
+                c = http.client.HTTPSConnection('127.0.0.1', port, context=context, timeout=10)
+                c.request('POST', '/v1/kitt/state/import', body=b'fixture', headers={'Authorization': 'Bearer test-key-test-key-test-key-test-key'})
+                self.assertEqual((c.getresponse().status, received[-1].split(b' ')[1]), (200, b'/v1/kitt/state/import'))
                 c.close()
                 worker.join(10)
                 self.assertFalse(worker.is_alive())

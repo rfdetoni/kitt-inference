@@ -1038,6 +1038,15 @@ mod cache_format_tests {
     }
 
     #[test]
+    fn handoff_prefix_hash_and_size_are_exact() {
+        assert_ne!(handoff_prefix_sha256(&[1, 2]), handoff_prefix_sha256(&[2, 1]));
+        assert_ne!(handoff_prefix_sha256(&[1, 2]), handoff_prefix_sha256(&[1]));
+        assert_eq!(handoff_prefix_sha256(&[0x12345678]), "65b0e808b55dbeed9804021530675fbe7ab6d9325d74a0ed5730fc6ff1e769e5");
+        assert_eq!(handoff_state_size(2, [(vec![4], vec![8, 16])].into_iter()), Some(240));
+        assert_eq!(handoff_state_size(usize::MAX, std::iter::empty()), None);
+    }
+
+    #[test]
     fn cache_buffer_lengths_and_budget_are_validated_before_allocation() {
         let encode = |count: u32, length: u64, bytes: &[u8]| {
             [count.to_le_bytes().as_slice(), length.to_le_bytes().as_slice(), bytes].concat()
@@ -1051,6 +1060,37 @@ mod cache_format_tests {
         assert!(read_cache_buffers(&mut Cursor::new(encode(1, u64::MAX, b"test")), &[4], &mut 100).is_err());
         assert!(read_cache_buffers(&mut Cursor::new(encode(1, 4, b"te")), &[4], &mut 100).is_err());
     }
+}
+
+/// Experimental exact native state descriptor. This does not claim OECP L2
+/// compliance or cross-engine numerical parity.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HandoffDescriptor {
+    pub layout_fingerprint: String,
+    pub prefix_sha256: String,
+    pub tokens: usize,
+    pub state_bytes: usize,
+}
+
+/// Hash raw token IDs, not rendered text or a reversible token payload.
+pub fn handoff_prefix_sha256(ids: &[u32]) -> String {
+    let mut h = crate::identity::Sha256::new();
+    h.update(b"kitt-handoff-prefix/1\0");
+    h.update(&(ids.len() as u64).to_le_bytes());
+    for id in ids { h.update(&id.to_le_bytes()); }
+    h.finish_hex()
+}
+
+fn handoff_state_size(tokens: usize, parts: impl Iterator<Item=(Vec<usize>, Vec<usize>)>) -> Option<usize> {
+    // Header, one entry, digest; includes all length/count fields.
+    let mut size = (8usize + 64 + 4 + 64 + 8 + 4 + 4).checked_add(tokens.checked_mul(4)?)?;
+    for (slot, kv) in parts {
+        size = size.checked_add(16 + 4 + 4)?;
+        for n in slot.into_iter().chain(kv) {
+            size = size.checked_add(8)?.checked_add(n)?;
+        }
+    }
+    Some(size)
 }
 
 /// Layer shares of `--split`: one positive number per device, such as `60,40`.
@@ -3551,16 +3591,7 @@ impl<'a> GpuModel<'a> {
         let mut tmp = path.as_os_str().to_os_string();
         tmp.push(".tmp");
         let tmp = std::path::PathBuf::from(tmp);
-        let fp = self.prompt_cache_fingerprint()?;
-        ensure!((1..=4).contains(&entries.len()), "invalid cache entry count");
-        let mut size = 0usize;
-        for entry in entries {
-            ensure!(!entry.ids.is_empty() && entry.ids.len() <= self.ctx
-                && entry.ids.iter().all(|&id| (id as usize) < self.m.cfg.n_vocab)
-                && self.parked_fits(entry), "unsupported cache state");
-            size = size.checked_add(entry.bytes()).and_then(|n| n.checked_add(entry.ids.len().checked_mul(4)?)).context("cache size overflow")?;
-        }
-        ensure!(size <= self.cache_ram, "cache states exceed configured RAM budget");
+        self.validate_cache_entries(entries, self.cache_ram)?;
         let mut random = [0u8; 16];
         getrandom::getrandom(&mut random).map_err(|e| anyhow::anyhow!("secure random: {e}"))?;
         let mut name = tmp.as_os_str().to_os_string();
@@ -3572,9 +3603,34 @@ impl<'a> GpuModel<'a> {
         { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
         let f = opts.open(&tmp)?;
         let cleanup = CacheTemp(tmp.clone());
-        let mut w = CacheWriter::new(std::io::BufWriter::with_capacity(1 << 20, f));
+        let mut sink = self.encode_cache_entries(std::io::BufWriter::with_capacity(1 << 20, f), entries)?;
+        sink.flush()?;
+        sink.get_ref().sync_all()?;
+        drop(sink);
+        std::fs::rename(&tmp, path)?;
+        drop(cleanup);
+        Ok(())
+    }
+
+    fn validate_cache_entries(&self, entries: &[&Parked], budget: usize) -> anyhow::Result<()> {
+        ensure!((1..=4).contains(&entries.len()), "invalid cache entry count");
+        let mut size = 0usize;
+        for entry in entries {
+            ensure!(!entry.ids.is_empty() && entry.ids.len() <= self.ctx
+                && entry.ids.iter().all(|&id| (id as usize) < self.m.cfg.n_vocab)
+                && self.parked_fits(entry), "unsupported cache state");
+            size = size.checked_add(entry.bytes()).and_then(|n| n.checked_add(entry.ids.len().checked_mul(4)?)).context("cache size overflow")?;
+        }
+        ensure!(size <= budget, "cache states exceed configured RAM budget");
+        Ok(())
+    }
+
+    /// The same codec is used for private disk and bounded authenticated handoff.
+    fn encode_cache_entries<W: std::io::Write>(&self, sink: W, entries: &[&Parked]) -> anyhow::Result<W> {
+        use std::io::Write;
+        let mut w = CacheWriter::new(sink);
         w.write_all(b"KITTPC02")?;
-        w.write_all(fp.as_bytes())?;
+        w.write_all(self.prompt_cache_fingerprint()?.as_bytes())?;
         w.write_all(&(entries.len() as u32).to_le_bytes())?;
         for pk in entries {
             w.write_all(&pk.owner.to_le_bytes())?;
@@ -3600,12 +3656,7 @@ impl<'a> GpuModel<'a> {
         }
         let (mut sink, digest) = w.finish();
         sink.write_all(digest.as_bytes())?;
-        sink.flush()?;
-        sink.get_ref().sync_all()?;
-        drop(sink);
-        std::fs::rename(&tmp, path)?;
-        drop(cleanup);
-        Ok(())
+        Ok(sink)
     }
 
     /// Enable Warm Start persistence at `path` and load any existing compatible states into `self.parked`.
@@ -3651,7 +3702,6 @@ impl<'a> GpuModel<'a> {
     }
 
     fn read_states_from(&self, path: &std::path::Path) -> anyhow::Result<Vec<Parked>> {
-        use std::io::Read;
         let metadata = std::fs::symlink_metadata(path)?;
         ensure!(metadata.file_type().is_file(), "cache must be a regular file");
         #[cfg(unix)]
@@ -3671,7 +3721,12 @@ impl<'a> GpuModel<'a> {
         // Include bounded metadata overhead for tokens and frame headers.
         let max_file = self.cache_ram.saturating_add(self.ctx.saturating_mul(16)).saturating_add(1 << 20);
         ensure!(file_len <= max_file && self.cache_ram > 0, "cache file exceeds configured RAM budget");
-        let mut r = CacheReader::new(std::io::BufReader::with_capacity(1 << 20, f));
+        self.decode_cache_entries(std::io::BufReader::with_capacity(1 << 20, f), file_len, None)
+    }
+
+    fn decode_cache_entries<R: std::io::Read>(&self, source: R, file_len: usize, transfer_prefix: Option<&str>) -> anyhow::Result<Vec<Parked>> {
+        use std::io::Read;
+        let mut r = CacheReader::new(source);
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
         ensure!(&magic == b"KITTPC02", "unsupported cache format; use a new cache path");
@@ -3680,11 +3735,13 @@ impl<'a> GpuModel<'a> {
         ensure!(fp.as_slice() == self.prompt_cache_fingerprint()?.as_bytes(), "cache checkpoint or layout mismatch");
         let n_entries = read_cache_u32(&mut r)? as usize;
         ensure!((1..=4).contains(&n_entries), "invalid cache entry count");
+        ensure!(transfer_prefix.is_none() || n_entries == 1, "handoff requires exactly one state");
         let n_parts_expected = self.parts().count();
         let mut remaining = self.park_snapshot_budget().min(file_len);
         let mut loaded = Vec::with_capacity(n_entries);
         for _ in 0..n_entries {
             let owner = read_cache_u64(&mut r)?;
+            ensure!(transfer_prefix.is_none() || owner == 0, "handoff source must be admin-owned non-session state");
             let n_ids = read_cache_u32(&mut r)? as usize;
             ensure!(n_ids > 0 && n_ids <= self.ctx, "invalid cached token count");
             remaining = remaining.checked_sub(n_ids.checked_mul(4).context("token count overflow")?)
@@ -3694,6 +3751,9 @@ impl<'a> GpuModel<'a> {
                 let id = read_cache_u32(&mut r)?;
                 ensure!((id as usize) < self.m.cfg.n_vocab, "cached token outside vocabulary");
                 ids.push(id);
+            }
+            if let Some(expected) = transfer_prefix {
+                ensure!(handoff_prefix_sha256(&ids) == expected, "handoff token prefix mismatch");
             }
             let n_parts = read_cache_u32(&mut r)? as usize;
             ensure!(n_parts == n_parts_expected, "cache part count mismatch");
@@ -3718,6 +3778,82 @@ impl<'a> GpuModel<'a> {
         ensure!(expected.as_slice() == digest.as_bytes(), "cache integrity mismatch");
         ensure!(source.read(&mut [0u8; 1])? == 0, "trailing bytes in cache file");
         Ok(loaded)
+    }
+
+    /// Only a single-slot text engine whose state is completely represented by
+    /// the native snapshot is eligible. The server must separately authorize and
+    /// explicitly enable transfer between trusted nodes.
+    pub fn handoff_supported(&self) -> bool {
+        self.slots().max(1) == 1 && self.rpc.is_empty()
+            && self.m.loras.is_empty() && self.m.draft_model.is_none()
+            && self.tail().mtp.is_none() && self.tail().dflash.is_none()
+            && self.tail().ext_draft.is_none() && self.tail().drafts_off.is_none()
+            && self.parts().all(|p| p.gpu.cache_layout_modes().is_some())
+            && self.park_snapshot_budget() > 0
+    }
+
+    pub fn handoff_layout_fingerprint(&self) -> anyhow::Result<String> {
+        ensure!(self.handoff_supported(), "native handoff is unsupported for this model configuration");
+        self.prompt_cache_fingerprint()
+    }
+
+    // Both the snapshot and encoded buffer coexist briefly, or incoming bytes
+    // coexist with decoded buffers. Reserve half of the available snapshot budget.
+    pub fn handoff_max_bytes(&self, cap: usize) -> usize { cap.min(self.park_snapshot_budget() / 2) }
+
+    pub fn handoff_descriptor(&self, slot: usize, owner: u64, cap: usize) -> anyhow::Result<HandoffDescriptor> {
+        ensure!(self.handoff_supported() && slot == self.cur && slot == 0, "handoff requires an enabled single slot");
+        let (ids, saved_owner) = self.slot_saved(slot);
+        ensure!(owner == 0 && saved_owner == owner, "handoff source owner mismatch");
+        ensure!(!ids.is_empty() && ids.len() == self.saved_pos && !self.slot_shifted(slot)
+            && ids.iter().all(|&id| (id as usize) < self.m.cfg.n_vocab), "no transferable text prefix");
+        let rows = self.parts().map(|p| {
+            let kv = p.kv_bufs().iter().map(|(b, r)| (b.len() / r).checked_mul(ids.len())
+                .context("cache KV size overflow")).collect::<anyhow::Result<Vec<_>>>()?;
+            Ok::<_, anyhow::Error>((p.slot_lens(), kv))
+        }).collect::<anyhow::Result<Vec<_>>>()?;
+        let state_bytes = handoff_state_size(ids.len(), rows.into_iter()).context("handoff size overflow")?;
+        ensure!(state_bytes <= self.handoff_max_bytes(cap), "handoff exceeds transfer or RAM budget");
+        Ok(HandoffDescriptor {
+            layout_fingerprint: self.handoff_layout_fingerprint()?,
+            prefix_sha256: handoff_prefix_sha256(ids), tokens: ids.len(), state_bytes,
+        })
+    }
+
+    /// Export only the authenticated admin's exact non-session prefix; do not
+    /// create a path or change the source slot. Descriptor checks catch races
+    /// between inspection and export.
+    pub fn export_handoff(&mut self, slot: usize, owner: u64, layout_fingerprint: &str, prefix_sha256: &str, cap: usize) -> anyhow::Result<Vec<u8>> {
+        let desc = self.handoff_descriptor(slot, owner, cap)?;
+        ensure!(desc.layout_fingerprint == layout_fingerprint, "handoff layout mismatch");
+        ensure!(desc.prefix_sha256 == prefix_sha256, "handoff token prefix mismatch");
+        let pk = self.snapshot_saved(self.handoff_max_bytes(cap))?.context("no transferable snapshot")?;
+        self.validate_cache_entries(&[&pk], self.handoff_max_bytes(cap))?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(desc.state_bytes).context("cannot reserve handoff buffer")?;
+        let bytes = self.encode_cache_entries(bytes, &[&pk])?;
+        ensure!(bytes.len() == desc.state_bytes, "handoff encoded size mismatch");
+        Ok(bytes)
+    }
+
+    /// Import into the cache only after validating the whole blob and exact
+    /// prefix. The trusted server supplies destination owner; never inherit a
+    /// foreign owner. A future prompt must match those raw IDs for reuse.
+    pub fn import_handoff(&mut self, owner: u64, layout_fingerprint: &str, prefix_sha256: &str, payload: &[u8], cap: usize) -> anyhow::Result<usize> {
+        ensure!(payload.len() <= self.handoff_max_bytes(cap), "handoff exceeds transfer or RAM budget");
+        ensure!(self.handoff_layout_fingerprint()? == layout_fingerprint, "handoff layout mismatch");
+        let mut entries = self.decode_cache_entries(payload, payload.len(), Some(prefix_sha256))?;
+        let mut pk = entries.pop().context("handoff contains no state")?;
+        pk.owner = owner;
+        // Never replace a locally computed matching or longer prefix with a
+        // transferred state. Keep existing cache contents until decode finishes.
+        ensure!(!self.parked.iter().any(|p| p.owner == owner && p.ids.starts_with(&pk.ids)
+            && self.parked_fits(p))
+            && !(self.saved_owner == owner && self.saved_ids.starts_with(&pk.ids)),
+            "equal or better local prefix already exists");
+        let n = pk.ids.len();
+        self.insert_parked(pk);
+        Ok(n)
     }
 
     /// The stash that `pk` (a snapshot of the saved state) continues, the history before a kept reply, as a parked
@@ -6341,6 +6477,55 @@ mod tests {
         assert!(free + old - need < margin);
         // A shrink never underflows when free already covers margin + need.
         assert_eq!(super::kv_growth_shrink(10 << 20, 2000 << 20, margin), 64 << 20);
+    }
+
+    /// An actual GPU prefix is serialized, source model dropped, target imports
+    /// the native state with its own owner and reuses it to compute exact logits.
+    #[test]
+    fn native_handoff_import_reuses_only_authenticated_matching_prefix() {
+        let Some(gpu) = test_device("native_handoff") else { return };
+        let dir = std::env::temp_dir().join(format!("kitt-native-handoff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let mut src = GpuModel::load(&m, gpu, 128, 16, 0, 0).unwrap();
+        src.cache_ram = 64 << 20;
+        let tokens = vec![1, 2, 3, 4, 5];
+        let (cold, reused) = src.prefill_cached(&tokens, 0, 4).unwrap();
+        assert_eq!(reused, 0);
+        let cap = 1 << 20;
+        let desc = src.handoff_descriptor(0, 0, cap).unwrap();
+        assert_eq!(desc.tokens, 4);
+        assert_eq!(desc.prefix_sha256, super::handoff_prefix_sha256(&tokens[..4]));
+        assert!(src.handoff_descriptor(0, 7, cap).is_err());
+        assert!(src.handoff_descriptor(0, 0, desc.state_bytes - 1).is_err());
+        assert!(src.export_handoff(0, 0, &desc.layout_fingerprint, "wrong", cap).is_err());
+        let payload = src.export_handoff(0, 0, &desc.layout_fingerprint, &desc.prefix_sha256, cap).unwrap();
+        assert_eq!(payload.len(), desc.state_bytes);
+        drop(src);
+        let mut target = GpuModel::load(&m, test_device("native_handoff_target").unwrap(), 128, 16, 0, 0).unwrap();
+        target.cache_ram = 64 << 20;
+        assert_eq!(target.handoff_layout_fingerprint().unwrap(), desc.layout_fingerprint);
+        let mut corrupted = payload.clone();
+        *corrupted.last_mut().unwrap() ^= 1;
+        assert!(target.import_handoff(42, &desc.layout_fingerprint, &desc.prefix_sha256, &corrupted, cap).is_err());
+        assert!(target.import_handoff(42, &desc.layout_fingerprint, "wrong", &payload, cap).is_err());
+        assert!(target.import_handoff(42, "wrong", &desc.prefix_sha256, &payload, cap).is_err());
+        assert!(target.parked.is_empty());
+        assert_eq!(target.import_handoff(42, &desc.layout_fingerprint, &desc.prefix_sha256, &payload, cap).unwrap(), 4);
+        assert!(target.import_handoff(42, &desc.layout_fingerprint, &desc.prefix_sha256, &payload, cap).is_err());
+        target.owner = 43;
+        assert_eq!(target.prefill_cached(&tokens, 0, 4).unwrap().1, 0);
+        target.owner = 42;
+        let (warm, reused) = target.prefill_cached(&tokens, 0, 4).unwrap();
+        assert_eq!(reused, 4);
+        assert_eq!(cold, warm);
+        drop(target);
+        drop(m);
+        drop(g);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The fast-path method is off without a cache (CPU experts or a dense model): the compile-time check that the

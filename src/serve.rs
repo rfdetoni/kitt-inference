@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 pub mod sessions;
 pub mod oecp;
+pub mod state_handoff;
 
 pub struct Request {
     pub session: Option<sessions::Ticket>,
@@ -54,7 +55,7 @@ pub fn inference_route(method: &str, path: &str) -> bool {
     if sessions::route(method, path).is_some() || (method == "OPTIONS" && ["POST", "DELETE"].iter().any(|m| sessions::route(m, path).is_some())) { return true; }
     let get = matches!(path, "/health" | "/props" | "/v1/status" | "/v1/models" | "/metrics" | "/.well-known/oecp" | "/v1/oecp/capabilities" | "/v1/oecp/stats")
         || path.strip_prefix("/v1/models/").is_some_and(|id| !id.is_empty() && !id.contains('/'));
-    let post = matches!(path, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses" | "/v1/completions" | "/tokenize" | "/detokenize");
+    let post = state_handoff::route(path).is_some() || matches!(path, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses" | "/v1/completions" | "/tokenize" | "/detokenize");
     match method { "GET" => get, "POST" => post, "OPTIONS" => get || post, _ => false }
 }
 
@@ -1020,6 +1021,15 @@ pub struct Stats {
     pub oecp_tokenizer: Option<Value>,
     #[serde(skip)]
     pub oecp_prefix_hits: u64,
+    #[serde(skip)]
+    pub handoff: Option<Value>,
+    #[serde(skip)]
+    pub handoff_exports: u64,
+    #[serde(skip)]
+    pub handoff_imports: u64,
+    /// Last completed successful request's rates, cleared whenever a model is unloaded.
+    #[serde(skip)]
+    pub status_sample: Option<(std::time::Instant, Option<f64>, Option<f64>)>,
     /// The loaded model's name, or the one loading.
     pub model: Option<String>,
     /// The file name of `model` without `.gguf`, which `--alias` hides.
@@ -1318,7 +1328,7 @@ impl Default for Stats {
     fn default() -> Self {
         Stats {
             model: None, file: String::new(), loading: false, unloaded: false, backend: String::new(),
-            session_epoch: None, model_fingerprint: None, oecp_arch: None, oecp_tokenizer: None, oecp_prefix_hits: 0, device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
+            session_epoch: None, model_fingerprint: None, oecp_arch: None, oecp_tokenizer: None, oecp_prefix_hits: 0, handoff: None, handoff_exports: 0, handoff_imports: 0, status_sample: None, device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
             vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
             slot_list: Vec::new(),
             state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
@@ -1380,6 +1390,16 @@ impl Stats {
         self.prompt_tokens += l.prompt_tokens as u64;
         self.cached_tokens += l.cached_tokens as u64;
         self.completion_tokens += l.completion_tokens as u64;
+        if self.model.as_deref() == Some(l.model.as_str()) && !self.loading && !self.unloaded
+            && !matches!(l.finish.as_str(), "" | "error" | "cut") {
+            let rate = |tokens: usize, ms: f64| {
+                let value = tokens as f64 * 1000.0 / ms;
+                (tokens > 0 && ms > 0.0 && value.is_finite() && value > 0.0).then_some(value)
+            };
+            let prefill = if l.cached_tokens <= l.prompt_tokens { rate(l.prompt_tokens - l.cached_tokens, l.prefill_ms) } else { None };
+            let decode = rate(l.completion_tokens, l.decode_ms);
+            self.status_sample = (prefill.is_some() || decode.is_some()).then(|| (std::time::Instant::now(), prefill, decode));
+        }
         self.cache_source_counts[l.cache_source.idx()] += 1;
         self.oecp_prefix_hits += u64::from(l.cached_tokens > 0);
         self.retokenized_tokens_total += l.retokenized_tokens as u64;
@@ -1452,7 +1472,7 @@ impl Stats {
         let fallback_reason_counts = std::mem::take(&mut self.fallback_reason_counts);
         *self = Stats { loading: model.is_some(), state: if model.is_some() { "loading" } else { "idle" }, model,
             requests: self.requests, prompt_tokens: self.prompt_tokens, cached_tokens: self.cached_tokens,
-            completion_tokens: self.completion_tokens, oecp_prefix_hits: self.oecp_prefix_hits, cache_source_counts: self.cache_source_counts,
+            completion_tokens: self.completion_tokens, oecp_prefix_hits: self.oecp_prefix_hits, handoff_exports: self.handoff_exports, handoff_imports: self.handoff_imports, cache_source_counts: self.cache_source_counts,
             retokenized_tokens_total: self.retokenized_tokens_total, draft_discarded_total: self.draft_discarded_total,
             fallback_reason_counts, recent, ..Default::default() };
     }

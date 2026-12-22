@@ -1,5 +1,6 @@
 pub mod memory;
 pub mod host_advisor;
+mod accelerator_advisor;
 pub mod host_attn;
 pub mod term;
 pub mod calibrate;
@@ -18,6 +19,7 @@ pub mod quant;
 pub mod weights;
 pub mod ops;
 pub mod sampling;
+pub mod reference;
 pub mod grammar;
 pub mod tokenizer;
 pub mod model;

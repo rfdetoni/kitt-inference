@@ -1040,6 +1040,8 @@ impl NgramDrafter {
             .contains(&SpecType::NgramMod)
             .then(|| NgramMod::new(cfg.mod_n_match, cfg.mod_n_min, cfg.draft_max));
 
+        let adaptive = std::env::var_os("STRATA_NGRAM_ADAPT").is_none_or(|v| v != "0");
+        if adaptive && cfg.is_enabled() { crate::host_advisor::start(crate::memory::available_ram()); }
         Ok(Self {
             cfg,
             history: Vec::new(),
@@ -1055,7 +1057,7 @@ impl NgramDrafter {
             last_draft_len: 0,
             last_matched_n: 0,
             short_cooldown: 0,
-            adaptive: std::env::var_os("STRATA_NGRAM_ADAPT").is_none_or(|v| v != "0"),
+            adaptive,
             gate: LookupGate::default(),
             expensive_round: false,
             sample_scalar: false,
@@ -1152,7 +1154,7 @@ impl NgramDrafter {
 
     fn draft_inner(&mut self, sampled: u32, max_draft: usize, adaptive: bool) -> Vec<u32> {
         let cap = max_draft.min(self.cfg.draft_max);
-        let cap = if adaptive { self.gate.limit(cap) } else { cap };
+        let cap = if adaptive { crate::host_advisor::lookup_ceiling(self.gate.limit(cap)) } else { cap };
         self.last_used = None;
         self.last_draft_len = 0;
         self.last_matched_n = 0;
@@ -1282,6 +1284,7 @@ impl NgramDrafter {
     pub fn accept(&mut self, accepted_tokens: &[u32]) {
         let n_accepted_drafts = accepted_tokens.len().saturating_sub(1).min(self.last_draft_len);
         if self.adaptive {
+            crate::host_advisor::observe_lookup(self.last_draft_len, n_accepted_drafts, self.expensive_round);
             self.gate.feedback(self.last_draft_len, n_accepted_drafts, self.expensive_round);
         }
         if self.short_cooldown > 0 {
