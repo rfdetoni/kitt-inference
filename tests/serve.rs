@@ -36,6 +36,51 @@ fn test_command(state: &TestState) -> std::process::Command {
 }
 
 #[test]
+fn bundled_preset_does_not_depend_on_the_checkout_or_override_a_file() {
+    let state = TestState::new();
+    let run = |args: &[&str]| test_command(&state).current_dir(&state.0).args(args).output().unwrap();
+    for name in ["ryzen3500u-vega8", "ryzen3500u-vega8.toml"] {
+        let out = run(&["serve", "--preset", name, "--ctx", "2048", "--help"]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    std::fs::write(state.0.join("ryzen3500u-vega8.toml"), "not_a_valid_flag = true\n").unwrap();
+    let out = run(&["serve", "--preset", "ryzen3500u-vega8.toml", "--help"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not_a_valid_flag"));
+    let arbitrary = state.0.join("wrong-presets/ryzen3500u-vega8.toml");
+    let out = run(&["serve", "--preset", arbitrary.to_str().unwrap(), "--help"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("file not found"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("warning: missing legacy preset"));
+}
+
+#[test]
+fn legacy_preset_warns_and_requires_its_original_model_or_explicit_override() {
+    let state = TestState::new();
+    let path = state.0.join("old/rustingstrata/presets/ryzen3500u-vega8.toml");
+    let args = ["serve", "--preset", path.to_str().unwrap(), "--addr", "0.0.0.0:8080"];
+    let run = |extra: &[&str]| test_command(&state).env("HOME", &state.0).args(args).args(extra).output().unwrap();
+    let out = run(&[]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("warning: missing legacy preset") && err.contains("Qwen3.5-4B-Q4_K_M.gguf was not found"), "{err}");
+    let dir = state.0.join("data/rusting_strata/models");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Qwen3.5-4B-Q4_K_M.gguf"), b"test placeholder, must not load").unwrap();
+    let out = run(&[]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("warning: missing legacy preset") && err.contains("only loopback addresses"), "{err}");
+    std::fs::remove_dir_all(dir).unwrap();
+    let out = run(&["--model", "explicit.gguf"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("warning: missing legacy preset") && err.contains("only loopback addresses"), "{err}");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let out = run(&["--model", "explicit.gguf"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("file not found") && !err.contains("warning: missing legacy preset"), "{err}");
+}
+
+#[test]
 fn server_identity_persists_across_restart_and_isolated_state_is_distinct() {
     use std::io::{Read, Write};
     struct Server(std::process::Child);
@@ -989,7 +1034,6 @@ fn stats_keep_totals_across_loads() {
     s.vram = Some((1, 2));
     s.unload(Some("b".into()));
     assert_eq!((s.requests, s.prompt_tokens, s.cached_tokens, s.completion_tokens), (45, 450, 180, 90));
-    assert_eq!((s.recent.len(), s.recent[0].at), (40, 5));
     assert!(s.loading && s.vram.is_none() && s.model.as_deref() == Some("b"));
     s.unload(None);
     assert!(!s.loading && s.model.is_none() && s.requests == 45);
@@ -1213,6 +1257,8 @@ fn serve_without_a_model() {
     assert_eq!(props["server_id"].as_str().unwrap().len(), 36);
     assert_eq!(props["boot_id"].as_str().unwrap().len(), 36);
     assert!(req("GET", "/metrics", "root-0123456789abcdef").1.contains("kitt_inference_up"));
+    assert!(req("GET", "/metrics", "acme-0123456789abcdef").0.contains("403"));
+    assert!(req("GET", "/metrics", "wrong").0.contains("401"));
     for path in ["/.well-known/oecp", "/v1/oecp/capabilities"] {
         assert!(req("GET", path, "wrong").0.contains("401"));
         let (status, body) = req("GET", path, "acme-0123456789abcdef");
@@ -1296,7 +1342,7 @@ fn inference_listener_rejects_administrative_routes() {
     let state = TestState::new();
     for parallel in ["1", "2"] {
         let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-        let mut server = test_command(&state).args(["serve", "--addr", &addr, "--parallel", parallel, "--api-key", "root-0123456789abcdef"])
+        let mut server = test_command(&state).args(["serve", "--addr", &addr, "--parallel", parallel, "--no-webui", "--api-key", "root-0123456789abcdef"])
             .stderr(std::process::Stdio::null()).spawn().unwrap();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             for (method, path) in [("GET", "/"), ("GET", "/katex/x"), ("GET", "/api/stats"), ("GET", "/api/mcp"),

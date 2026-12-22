@@ -2,10 +2,12 @@
 //! Symmetric legacy modes stay byte-identical to CUDA; mixed legacy halves keep their own layouts; TurboQuant
 //! prefill agrees with decode with one or both turbo halves.
 mod common;
-use common::{down, up};
+use common::{down, up, EnvVar};
 use kitt_inference::backend::Backend;
 use kitt_inference::cuda::{ATT_GQA_MIN, ATT_SPLITS, Gpu};
 use kitt_inference::vulkan::Vk;
+
+const TURBO_OPT_IN: &str = "STRATA_VK_TURBO";
 
 fn xs(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect()
@@ -85,8 +87,22 @@ fn cu_caches(k: &str, v: &str, s: Shape) -> (Vec<u16>, Vec<u16>) {
 }
 
 #[test]
+fn vulkan_turbo_is_refused_without_opt_in() {
+    let lock = common::gpu_lock();
+    let _opt_out = EnvVar::unset(&lock, TURBO_OPT_IN);
+    // The production guard checks both halves before it tries the driver,
+    // so this assertion also runs on hosts without Vulkan hardware.
+    for (k, v) in [("turbo4", "f16"), ("f16", "turbo3")] {
+        let _k = EnvVar::set(&lock, "STRATA_KV_K", k);
+        let _v = EnvVar::set(&lock, "STRATA_KV_V", v);
+        let error = Vk::new(0).err().expect("Vulkan TurboQuant must be disabled by default");
+        assert!(error.to_string().contains("--kv turbo* is not ready on Vulkan"), "{k}/{v}: {error:#}");
+    }
+}
+
+#[test]
 fn vulkan_split_legacy_and_turbo() {
-    let _lock = common::gpu_lock();
+    let lock = common::gpu_lock();
     let shape: Shape = (4, 2, 128, 16, 3);
     let n = (shape.4 + shape.3) * shape.1 * shape.2;
     // Symmetric legacy formats through the split K/V environment stay byte-identical to CUDA.
@@ -109,6 +125,7 @@ fn vulkan_split_legacy_and_turbo() {
         assert_eq!((kc, vc), (ckc, cvc), "vulkan K=q4 V=q2 cache bytes differ from CUDA");
     }
     // Turbo4: same cache size as q4, prefill and decode stay consistent.
+    let _turbo = EnvVar::set(&lock, TURBO_OPT_IN, "1");
     set("turbo4", "turbo4");
     let Some(vk) = open_vk() else { return };
     assert_eq!(vk.kv_words(n, shape.2), n * 9 / 32);
@@ -176,13 +193,15 @@ fn ink_turbo_hd64_check(mode: &str) {
 
 #[test]
 fn vulkan_inkling_turbo_hd64() {
-    let _lock = common::gpu_lock();
+    let lock = common::gpu_lock();
+    let _turbo = EnvVar::set(&lock, TURBO_OPT_IN, "1");
     ink_turbo_hd64_check("turbo4");
 }
 
 #[test]
 fn vulkan_inkling_turbo3_hd64() {
-    let _lock = common::gpu_lock();
+    let lock = common::gpu_lock();
+    let _turbo = EnvVar::set(&lock, TURBO_OPT_IN, "1");
     ink_turbo_hd64_check("turbo3");
 }
 
@@ -190,8 +209,9 @@ fn vulkan_inkling_turbo3_hd64() {
 /// for a TurboQuant K half like decode does.
 #[test]
 fn vulkan_turbo_k_tile_prefill() {
-    let _lock = common::gpu_lock();
-    unsafe { std::env::set_var("STRATA_VK_NO_COOP", "1") };
+    let lock = common::gpu_lock();
+    let _turbo = EnvVar::set(&lock, TURBO_OPT_IN, "1");
+    let _no_coop = EnvVar::set(&lock, "STRATA_VK_NO_COOP", "1");
     for (k, v) in [("turbo4", "turbo4"), ("turbo4", "f16")] {
         set(k, v);
         let Some(vk) = open_vk() else { break };
@@ -199,17 +219,17 @@ fn vulkan_turbo_k_tile_prefill() {
         eprintln!("vulkan no-coop {k}/{v} prefill vs decode {:.2e}", rel_l2(&pf, &dec));
         assert!(rel_l2(&pf, &dec) < 5e-4, "vulkan no-coop {k}/{v} prefill vs decode");
     }
-    unsafe { std::env::remove_var("STRATA_VK_NO_COOP") };
 }
 
 #[test]
 fn vulkan_turbo4_matches_cpu_and_f16() {
-    let _lock = common::gpu_lock();
+    let lock = common::gpu_lock();
     let shape: Shape = (4, 2, 128, 16, 3);
     set("f16", "f16");
     let Some(vk) = open_vk() else { return };
     let (_, _, pf_f16, dec_f16) = run(&vk, shape);
 
+    let _turbo = EnvVar::set(&lock, TURBO_OPT_IN, "1");
     set("turbo4", "turbo4");
     let Some(vk) = open_vk() else { return };
     let (kc, _vc, pf_t4, dec_t4) = run(&vk, shape);

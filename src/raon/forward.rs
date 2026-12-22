@@ -719,7 +719,7 @@ impl<'a> RaonModel<'a> {
         y
     }
 
-    fn ffn_step(&self, il: usize, cur: &[f32]) -> Vec<f32> {
+    fn ffn_step(&self, il: usize, cur: &[f32], evict: bool) -> Vec<f32> {
         let (n, gb, vb) = (self.cfg.n_embd, self.cfg.situ_beta, self.cfg.situ_linear_beta);
         match &self.layers[il].ffn {
             Ffn::Dense { gate, up, down } => {
@@ -747,7 +747,6 @@ impl<'a> RaonModel<'a> {
                     (logits, None)
                 };
                 let sel = route(&logits, bias, self.cfg.n_used, self.cfg.exp_norm, self.cfg.exp_scale);
-                let evict = std::env::var_os("STRATA_RAON_EVICT").is_some();
                 let mut list: Vec<(Mat, Mat, Mat, f32)> = sel.into_iter()
                     .map(|(e, w)| (
                         gexps.expert_opt(e, self.cfg.n_expert, evict),
@@ -788,7 +787,9 @@ impl<'a> RaonModel<'a> {
         let mut flat = emb.repeat(hc);
         let mut normed = vec![0.0f32; n];
 
+        let evict = std::env::var_os("STRATA_RAON_EVICT").is_some();
         let prof = std::env::var_os("STRATA_RAON_PROF").is_some();
+        let mark = || prof.then(std::time::Instant::now);
         let (mut t_hc, mut t_rda, mut t_mla, mut t_ffn) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut feat = if self.capture_layers.is_empty() {
             Vec::new()
@@ -796,33 +797,35 @@ impl<'a> RaonModel<'a> {
             Vec::with_capacity(self.capture_layers.len() * flat.len())
         };
         for il in 0..self.cfg.n_layer {
-            let t0 = std::time::Instant::now();
+            let t0 = mark();
             let (cur, post, h_res) = self.hc_pre(&flat, &self.layers[il].hc_attn);
             rms_norm_w(&cur, &self.layers[il].attn_norm, self.cfg.eps, &mut normed);
-            let t1 = std::time::Instant::now();
+            let t1 = mark();
             let attn_out = if self.cfg.is_rda[il] {
                 let y = self.rda_step(il, &normed);
-                t_rda += t1.elapsed().as_secs_f64() * 1e3;
+                if let Some(t1) = t1 { t_rda += t1.elapsed().as_secs_f64() * 1e3; }
                 y
             } else {
                 let y = self.mla_step(il, &normed);
-                t_mla += t1.elapsed().as_secs_f64() * 1e3;
+                if let Some(t1) = t1 { t_mla += t1.elapsed().as_secs_f64() * 1e3; }
                 y
             };
-            let t2 = std::time::Instant::now();
+            let t2 = mark();
             self.hc_post(&mut flat, &attn_out, &post, &h_res);
 
             let (cur, post, h_res) = self.hc_pre(&flat, &self.layers[il].hc_ffn);
             rms_norm_w(&cur, &self.layers[il].ffn_norm, self.cfg.eps, &mut normed);
-            let t3 = std::time::Instant::now();
-            let ffn_out = self.ffn_step(il, &normed);
-            t_ffn += t3.elapsed().as_secs_f64() * 1e3;
-            let t4 = std::time::Instant::now();
+            let t3 = mark();
+            let ffn_out = self.ffn_step(il, &normed, evict);
+            if let Some(t3) = t3 { t_ffn += t3.elapsed().as_secs_f64() * 1e3; }
+            let t4 = mark();
             self.hc_post(&mut flat, &ffn_out, &post, &h_res);
             if self.capture_layers.contains(&il) {
                 feat.extend_from_slice(&flat);
             }
-            t_hc += (t1.duration_since(t0) + t3.duration_since(t2) + t4.elapsed()).as_secs_f64() * 1e3;
+            if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4)) = (t0, t1, t2, t3, t4) {
+                t_hc += (t1.duration_since(t0) + t3.duration_since(t2) + t4.elapsed()).as_secs_f64() * 1e3;
+            }
         }
         if !self.capture_layers.is_empty() {
             self.pending_feats.push(feat);
@@ -831,7 +834,7 @@ impl<'a> RaonModel<'a> {
         if !want_logits {
             return Vec::new();
         }
-        let t_out0 = std::time::Instant::now();
+        let t_out0 = mark();
         let inv_hc = 1.0 / hc as f32;
         let mut cur = vec![0.0f32; n];
         for s in 0..hc {
@@ -840,7 +843,7 @@ impl<'a> RaonModel<'a> {
         rms_norm_w(&cur, &self.out_norm, self.cfg.eps, &mut normed);
         let mut logits = vec![0.0f32; self.out_w.rows];
         self.out_w.matvec(&normed, &mut logits);
-        if prof {
+        if let Some(t_out0) = t_out0 {
             let t_out = t_out0.elapsed().as_secs_f64() * 1e3;
             eprintln!("raon prof (ms): hc={t_hc:.1} rda={t_rda:.1} mla={t_mla:.1} ffn={t_ffn:.1} out={t_out:.1} total={:.1}", t_hc + t_rda + t_mla + t_ffn + t_out);
         }
@@ -858,6 +861,8 @@ impl<'a> RaonModel<'a> {
     fn prefill_chunk_opt(&mut self, toks: &[u32], capture_snaps: bool) -> Option<Vec<Vec<f32>>> {
         let (nt, n, hc) = (toks.len(), self.cfg.n_embd, self.cfg.hc);
         if nt == 0 { return None; }
+        let evict = std::env::var_os("STRATA_RAON_EVICT").is_some();
+        let cpu_ref = std::env::var_os("STRATA_CPU_REF").is_some();
         let p0 = self.toks.len();
         self.toks.extend_from_slice(toks);
         if capture_snaps && self.rda_snap_pool.len() < nt {
@@ -1107,7 +1112,6 @@ impl<'a> RaonModel<'a> {
                     }
                     let mut y_all = vec![0.0f32; nt * n];
                     if !by_e.is_empty() {
-                        let evict = std::env::var_os("STRATA_RAON_EVICT").is_some();
                         let exp_nf = gexps.rows / self.cfg.n_expert;
                         let mut gpu_grp = Vec::new();
                         let mut cpu_grp = Vec::new();
@@ -1124,16 +1128,15 @@ impl<'a> RaonModel<'a> {
                         let run_cpu_grp = |grp: &[(Mat, Mat, Mat, Vec<(usize, f32)>)]| -> Vec<f32> {
                             let mut out = vec![0.0f32; nt * n];
                             if grp.is_empty() { return out; }
-                            let can_int = std::env::var_os("STRATA_CPU_REF").is_none()
-                                && grp.iter().all(|(ge, ue, de, _)| {
-                                    ge.cols % ge.ty.block_elems() == 0
-                                        && ue.cols % ue.ty.block_elems() == 0
-                                        && de.cols % de.ty.block_elems() == 0
-                                        && crate::cpu_moe::int_dot(ge.ty).is_some()
-                                        && crate::cpu_moe::int_dot(ue.ty).is_some()
-                                        && crate::cpu_moe::int_dot(de.ty).is_some()
-                                });
-                            if can_int && grp.len() >= 4 {
+                            // Expert slices of each packed tensor retain its element type and column count.
+                            // Resolve and validate the three kernels once, before entering any Rayon task.
+                            let kernels = (!cpu_ref && grp.len() >= 4).then(|| {
+                                [gexps, uexps, dexps].map(|m| {
+                                    if m.cols % m.ty.block_elems() != 0 { return None; }
+                                    Some((crate::cpu_moe::int_dot(m.ty)?, crate::cpu_moe::int_dot4(m.ty), m.ty.row_bytes(m.cols as u64)))
+                                })
+                            });
+                            if let Some([Some((g_dot, g_dot4, grb)), Some((u_dot, u_dot4, urb)), Some((d_dot, d_dot4, drb))]) = kernels {
                                 // Quantize each token's activation once, then run all active experts in parallel
                                 // (1 Rayon pass total, zero inter-expert barriers, L1/L2 cache-local per expert).
                                 let xq_all: Vec<_> = (0..nt)
@@ -1144,15 +1147,6 @@ impl<'a> RaonModel<'a> {
                                     .par_iter()
                                     .map(|(ge, ue, de, picks)| {
                                         let np = picks.len();
-                                        let g_dot = crate::cpu_moe::int_dot(ge.ty).unwrap();
-                                        let g_dot4 = crate::cpu_moe::int_dot4(ge.ty);
-                                        let u_dot = crate::cpu_moe::int_dot(ue.ty).unwrap();
-                                        let u_dot4 = crate::cpu_moe::int_dot4(ue.ty);
-                                        let d_dot = crate::cpu_moe::int_dot(de.ty).unwrap();
-                                        let d_dot4 = crate::cpu_moe::int_dot4(de.ty);
-                                        let grb = ge.ty.row_bytes(ge.cols as u64);
-                                        let urb = ue.ty.row_bytes(ue.cols as u64);
-                                        let drb = de.ty.row_bytes(de.cols as u64);
                                         let mut act = vec![0.0f32; np * exp_nf];
                                         for r in 0..exp_nf {
                                             let gw = &ge.data[r * grb..(r + 1) * grb];

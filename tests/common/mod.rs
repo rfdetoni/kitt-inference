@@ -44,9 +44,17 @@ pub struct EnvVar<'a>(&'a std::sync::MutexGuard<'static, ()>, &'static str, Opti
 
 impl<'a> EnvVar<'a> {
     pub fn set(gpu: &'a std::sync::MutexGuard<'static, ()>, key: &'static str, value: &str) -> EnvVar<'a> {
+        Self::replace(gpu, key, Some(value))
+    }
+
+    pub fn unset(gpu: &'a std::sync::MutexGuard<'static, ()>, key: &'static str) -> EnvVar<'a> {
+        Self::replace(gpu, key, None)
+    }
+
+    fn replace(gpu: &'a std::sync::MutexGuard<'static, ()>, key: &'static str, value: Option<&str>) -> EnvVar<'a> {
         let old = std::env::var_os(key);
         // SAFETY: the caller holds the GPU lock, as do the tests that read these variables.
-        unsafe { std::env::set_var(key, value) }
+        match value { Some(value) => unsafe { std::env::set_var(key, value) }, None => unsafe { std::env::remove_var(key) } }
         EnvVar(gpu, key, old)
     }
 }

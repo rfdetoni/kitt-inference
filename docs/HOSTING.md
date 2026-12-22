@@ -272,6 +272,52 @@ Anthropic clients send the key as `x-api-key`, so key the zone on `$http_x_api_k
 
 ## systemd
 
+### Migrate a user service that points at a deleted RustingStrata checkout
+
+When the journal reports `--preset /…/rustingstrata/presets/ryzen3500u-vega8.toml: No such file`,
+restarting the starter script alone will not help: the path is stored in the
+service's `ExecStart`. Stop the restart loop and inspect the command:
+
+~~~sh
+systemctl --user stop kitt-inference.service
+systemctl --user cat kitt-inference.service
+systemctl --user edit kitt-inference.service
+~~~
+
+In the drop-in, clear the old command with `ExecStart=` and copy the original
+command to the second `ExecStart=` line. Keep the binary location and existing
+listener, API-key, resource and other flags. Replace only the obsolete preset
+path and make the existing model file explicit. For example (adjust both paths
+to match the installation; `%h` is the user home in a systemd unit):
+
+~~~ini
+[Service]
+ExecStart=
+ExecStart=%h/.local/bin/kitt-inference serve --preset ryzen3500u-vega8 --model %h/.local/share/rusting_strata/models/Qwen3.5-4B-Q4_K_M.gguf --addr 127.0.0.1:8080
+~~~
+
+~~~sh
+systemctl --user daemon-reload
+systemctl --user reset-failed kitt-inference.service
+systemctl --user restart kitt-inference.service
+journalctl --user -u kitt-inference.service -n 30 --no-pager
+~~~
+
+Change only the affected inference unit; leave the LAN/TLS and mDNS companion
+units as configured. Do not expose the inference listener directly on the LAN.
+As a temporary workaround for an older binary, point `--preset` to an existing
+absolute TOML file and pass the existing GGUF with `--model`. No new model must
+be downloaded.
+
+The built-in `ryzen3500u-vega8` preset holds hardware tuning, not a personal
+model path. A real TOML file has priority over a built-in name. The new binary
+can temporarily recover the exact known legacy RustingStrata preset path when
+its `presets/` directory is gone, with a warning: an explicit `--model` wins,
+otherwise the server looks for the old filename in its current and legacy model
+directories. It does not pick a different model or silently fall back from
+other missing configuration files. To write calibration changes, use a local
+TOML copy; a built-in preset is read-only.
+
 `/etc/strata/env` (mode 600):
 
 ```

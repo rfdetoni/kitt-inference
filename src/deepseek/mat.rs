@@ -1732,9 +1732,13 @@ pub fn matvec_rows(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
         let sc = m.scale;
         // Q6_K, Q3_K and Q2_K: the one-row 4-activation kernels win below 8 activations (measured at 4, DeepSeek-V3 shapes,
         // 12 threads: Q6_K 30.4 against 43.6 ms, Q2_K 16.0 against 22.5 ms).
-        let x8 = m.rows % 8 == 0 && match m.ty { GgmlType::Q4K | GgmlType::Q8_0 => true, GgmlType::Q6K | GgmlType::Q3K | GgmlType::Q2K => n >= 8, _ => false };
+        let x8 = (m.rows % 8 == 0 && match m.ty { GgmlType::Q4K | GgmlType::Q8_0 => true, GgmlType::Q6K | GgmlType::Q3K | GgmlType::Q2K => n >= 8, _ => false })
+            .then(|| crate::cpu_moe::rows_x8_kernel(m.ty)).flatten();
         by_row.par_chunks_mut(32 * n).enumerate().for_each(|(c, o)| {
-            if x8 && crate::cpu_moe::rows_x8(m.ty, &m.data[c * 32 * rb..][..o.len() / n * rb], rb, &xq, sc, o) { return; }
+            if let Some(kernel) = x8 {
+                kernel(&m.data[c * 32 * rb..][..o.len() / n * rb], rb, &xq, sc, o);
+                return;
+            }
             for (k, o) in o.chunks_exact_mut(n).enumerate() {
                 let w = &m.data[(c * 32 + k) * rb..(c * 32 + k + 1) * rb];
                 let mut t = 0;

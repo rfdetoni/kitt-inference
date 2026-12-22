@@ -5023,35 +5023,53 @@ impl<'a> GpuModel<'a> {
         Ok((toks, next, n))
     }
 
+    /// Label an external draft snapshot only after `save_state` clears its
+    /// former label. The vector travels with the exact unshifted position.
+    fn save_draft_prefix(&mut self, mut ids: Vec<u32>, suffix: &[u32]) -> anyhow::Result<()> {
+        self.save_state()?;
+        if !self.slot_shifted(self.cur) && ids.len().checked_add(suffix.len()) == Some(self.saved_pos) {
+            ids.extend_from_slice(suffix);
+            (self.saved_ids, self.saved_owner) = (ids, self.owner);
+        }
+        Ok(())
+    }
+
+    fn extend_draft_prefix(&mut self, suffix: &[u32]) -> anyhow::Result<()> {
+        let ids = std::mem::take(&mut self.saved_ids);
+        self.save_draft_prefix(ids, suffix)
+    }
+
     /// Synchronize the standalone external draft model (`ext_draft`) with a fresh or cached prompt `tokens`.
     pub(super) fn ext_draft_sync_prompt(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
-        if self.next.is_some() {
-            return self.tail_mut().ext_draft_sync_prompt(tokens);
-        }
-        let Some(ed) = self.ext_draft.as_mut() else { return Ok(()) };
-        if tokens.is_empty() {
+        // The request owner is set on the leading model part, not the tail.
+        let owner = self.owner;
+        let tail = self.tail_mut();
+        let Some(ed) = tail.ext_draft.as_mut() else { return Ok(()) };
+        let Some((&last, prefix)) = tokens.split_last() else {
             ed.reset()?;
-            self.ext_draft_pend.clear();
+            ed.owner = owner;
+            tail.ext_draft_pend.clear();
             return Ok(());
-        }
-        let prefix = &tokens[..tokens.len() - 1];
+        };
         let saved_len = ed.saved_ids.len();
-        if saved_len > 0 && prefix.starts_with(&ed.saved_ids) && ed.saved_pos == saved_len {
+        if ed.owner == owner && ed.saved_owner == owner && saved_len > 0 && ed.saved_pos == saved_len
+            && ed.pos >= saved_len && !ed.slot_shifted(ed.cur) && prefix.starts_with(&ed.saved_ids)
+        {
             ed.restore_state()?;
-            if prefix.len() > saved_len {
-                ed.prefill_with(&prefix[saved_len..], &mut |_| Ok(()))?;
-                ed.saved_ids.extend_from_slice(&prefix[saved_len..]);
-                ed.save_state()?;
+            let suffix = &prefix[saved_len..];
+            if !suffix.is_empty() {
+                ed.prefill_with(suffix, &mut |_| Ok(()))?;
+                ed.extend_draft_prefix(suffix)?;
             }
         } else {
             ed.reset()?;
             if !prefix.is_empty() {
                 ed.prefill_with(prefix, &mut |_| Ok(()))?;
-                ed.saved_ids = prefix.to_vec();
-                ed.save_state()?;
             }
+            ed.owner = owner;
+            if !prefix.is_empty() { ed.save_draft_prefix(vec![], prefix)?; }
         }
-        self.ext_draft_pend = vec![tokens[tokens.len() - 1]];
+        tail.ext_draft_pend = vec![last];
         Ok(())
     }
 
@@ -5073,14 +5091,16 @@ impl<'a> GpuModel<'a> {
             return Ok((vec![t], next, 0));
         }
         let greedy = smp.temp <= 0.0;
+        let owner = self.owner;
         let mut toks = Vec::with_capacity(k_eff + 1);
         toks.push(t);
         let mut q_dists = Vec::new();
         {
             let tail = self.tail_mut();
+            let ed = tail.ext_draft.as_mut().unwrap();
+            ensure!(ed.owner == owner, "external draft state belongs to a different owner");
             let mut pend = std::mem::take(&mut tail.ext_draft_pend);
             pend.push(t);
-            let ed = tail.ext_draft.as_mut().unwrap();
             if greedy {
                 let first_d = if pend.len() == 1 {
                     ed.step_greedy(pend[0])?
@@ -5109,8 +5129,7 @@ impl<'a> GpuModel<'a> {
                 toks.push(d0);
                 q_dists.push(q0);
             }
-            ed.saved_ids.extend_from_slice(&pend);
-            ed.save_state()?;
+            ed.extend_draft_prefix(&pend)?;
             for i in 1..k_eff {
                 let prev_d = toks[i];
                 if greedy {
@@ -5147,8 +5166,7 @@ impl<'a> GpuModel<'a> {
             let ed = tail.ext_draft.as_mut().unwrap();
             if k_eff > 1 {
                 if n == k_eff {
-                    ed.saved_ids.extend_from_slice(&toks[1..k_eff]);
-                    ed.save_state()?;
+                    ed.extend_draft_prefix(&toks[1..k_eff])?;
                     tail.ext_draft_pend = vec![toks[k_eff]];
                 } else {
                     ed.restore_state()?;

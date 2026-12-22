@@ -1752,11 +1752,18 @@ mod tests {
 
     struct StubBackend {
         next_addr: AtomicU64,
+        attention_tokens: Option<std::sync::Arc<AtomicU64>>,
     }
 
     impl StubBackend {
         fn new() -> Box<dyn Backend> {
-            Box::new(StubBackend { next_addr: AtomicU64::new(0x1000) })
+            Self::with_attention_count(None)
+        }
+        fn with_attention_count(attention_tokens: Option<std::sync::Arc<AtomicU64>>) -> Box<dyn Backend> {
+            Box::new(StubBackend { next_addr: AtomicU64::new(0x1000), attention_tokens })
+        }
+        fn count_attention(&self, nt: usize) {
+            if let Some(n) = &self.attention_tokens { n.fetch_add(nt as u64, Ordering::Relaxed); }
         }
     }
 
@@ -1789,7 +1796,7 @@ mod tests {
         fn kv_words(&self, n: usize, _hd: usize) -> usize { n }
         fn kv_rows(&self) -> bool { true }
         fn rms_norm_rope_qk_rows(&self, _q: u64, _qs: usize, _qw: u64, _qo: u64, _nh: usize, _k: u64, _kw: u64, _ko: u64, _nkv: usize, _hd: usize, _eps: f32, _nr: usize, _step: u64, _base: f32, _v: u64, _kvt: u64, _nt: usize) -> anyhow::Result<()> { Ok(()) }
-        fn attn_rows(&self, _q: u64, _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize, _sink: u64, _win: usize, _kvt: u64, _splits: usize) -> anyhow::Result<()> { Ok(()) }
+        fn attn_rows(&self, _q: u64, _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, nt: usize, _sink: u64, _win: usize, _kvt: u64, _splits: usize) -> anyhow::Result<()> { self.count_attention(nt); Ok(()) }
         fn gemm(&self, _ty: GgmlType, _r: usize, _c: usize, _t: u64, _nt: usize, _x: u64, _xs: usize, _nx: usize, _xr: u64, _y: u64, _ys: usize, _act: i32) -> anyhow::Result<()> { Ok(()) }
         fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
         fn gemm_dense(&self, _w: &GpuTensor, n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _act: i32) -> anyhow::Result<()> {
@@ -1837,7 +1844,7 @@ mod tests {
         fn moe_combine_seq(&self, _x: u64, _ye: u64, _wts: u64, _inv: u64, _k: usize, _sh: u64, _sg: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
         fn norm_gate(&self, _o: u64, _w: u64, _z: u64, _n: usize, _h: usize, _eps: f32) -> anyhow::Result<()> { Ok(()) }
         fn kv_store(&self, _k: u64, _v: u64, _kc: u64, _vc: u64, _n: usize, _t: usize, _step: u64, _hd: usize) -> anyhow::Result<()> { Ok(()) }
-        fn attn_decode_gq(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _gq: i32, _nt: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { Ok(()) }
+        fn attn_decode_gq(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _gq: i32, nt: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { self.count_attention(nt); Ok(()) }
         fn router_topk(&self, _p: u64, _n: usize, _k: usize, _es: f32, _ids: u64, _wts: u64, _t: usize, _sig: bool) -> anyhow::Result<()> { Ok(()) }
         fn moe_route(&self, _p: u64, _n: usize, _k: usize, _es: f32, _tbl: u64, _ids: u64, _wts: u64, _sl: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _ho: usize, _step: u64, _t: usize, _pid: u64, _sig: bool, _hid: u64, _hmin: i32) -> anyhow::Result<()> { Ok(()) }
         fn moe_combine(&self, _x: u64, _ye: u64, _w: u64, _k: usize, _sh: u64, _sg: u64, _mb: u64, _yo: usize, _step: u64, _sl: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
@@ -1903,6 +1910,61 @@ mod tests {
         let path = std::env::temp_dir().join(format!("strata_prefill_slots_{}_{}.gguf", tag, std::process::id()));
         std::fs::write(&path, &gg).unwrap();
         TempFile(path)
+    }
+
+    #[test]
+    fn external_draft_only_prefills_the_exact_same_owner_suffix() -> anyhow::Result<()> {
+        let file = TempFile(std::env::temp_dir().join(format!("kitt_draft_prefix_{}.gguf", std::process::id())));
+        crate::testutil::make_qwen3(&file.0, 0);
+        let gguf = Gguf::open(&file.0)?;
+        let model = Model::load(&gguf)?;
+        let mut target = GpuModel::load(&model, StubBackend::new(), 64, 4, 0, 0)?;
+        let rows = std::sync::Arc::new(AtomicU64::new(0));
+        let draft = GpuModel::load(&model, StubBackend::with_attention_count(Some(rows.clone())), 64, 4, 0, 0)?;
+        target.ext_draft = Some(Box::new(draft));
+        target.k = 2;
+        target.owner = 29;
+
+        target.prefill_cached(&[1, 2, 3, 4], 0, 3)?;
+        assert_eq!(rows.load(Ordering::Relaxed), 3);
+        let draft = target.ext_draft.as_ref().unwrap();
+        assert_eq!((draft.saved_ids.as_slice(), draft.saved_pos, draft.saved_owner), (&[1, 2, 3][..], 3, 29));
+
+        // The stub picks ID zero. Exercise a real verification step and its
+        // accepted-draft snapshots so their labels are retained as well.
+        let (fed, _, accepted) = target.spec_step(0, 0, &mut crate::ops::Sampler::greedy())?;
+        assert_eq!((fed, accepted), (vec![0, 0, 0], 2));
+        assert_eq!(target.ext_draft.as_ref().unwrap().saved_ids, [1, 2, 3, 4, 0, 0]);
+
+        let next = [1, 2, 3, 4, 0, 0, 0, 5, 6];
+        rows.store(0, Ordering::Relaxed);
+        target.prefill_cached(&next, 0, 8)?;
+        assert_eq!(rows.load(Ordering::Relaxed), 2, "second turn prefills only the exact suffix");
+        assert_eq!(target.ext_draft.as_ref().unwrap().saved_ids, next[..8]);
+        rows.store(0, Ordering::Relaxed);
+        target.ext_draft_sync_prompt(&next)?;
+        assert_eq!(rows.load(Ordering::Relaxed), 0, "exact hit has no draft prefill");
+
+        // Same bytes, different owner: prove the draft's own admission
+        // rejects a warm hit even without the target reset path.
+        target.owner = 30;
+        assert!(target.spec_step(0, 0, &mut crate::ops::Sampler::greedy()).is_err());
+        assert_eq!(rows.load(Ordering::Relaxed), 0);
+        target.ext_draft_sync_prompt(&next)?;
+        assert_eq!(rows.load(Ordering::Relaxed), 8);
+        assert_eq!(target.ext_draft.as_ref().unwrap().saved_owner, 30);
+
+        rows.store(0, Ordering::Relaxed);
+        let mut changed = next;
+        changed[0] = 7;
+        target.ext_draft_sync_prompt(&changed)?;
+        assert_eq!(rows.load(Ordering::Relaxed), 8);
+
+        rows.store(0, Ordering::Relaxed);
+        target.ext_draft.as_mut().unwrap().rope_offset = 1;
+        target.ext_draft_sync_prompt(&changed)?;
+        assert_eq!(rows.load(Ordering::Relaxed), 8, "a shifted cache is not an exact prefix");
+        Ok(())
     }
 
     #[test]

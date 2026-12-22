@@ -470,37 +470,6 @@ pub fn held(c: &mut impl std::io::Write, last: &mut std::time::Instant) -> bool 
     c.write_all(b": keep-alive\n\n").is_ok()
 }
 
-/// `Authorization` header check for `--api-key`, without an early exit on the first differing byte.
-/// The chat page of `serve`.
-pub const PAGE: &str = include_str!("web/index.html");
-
-/// The KaTeX files the chat page needs to show math in replies, by the path they are served at. Embedded like the
-/// page itself, so the server stays one file that works without the network.
-pub const KATEX: &[(&str, &str, &[u8])] = &[
-    ("katex.min.js", "application/javascript; charset=utf-8", include_bytes!("web/katex/katex.min.js")),
-    ("katex.min.css", "text/css; charset=utf-8", include_bytes!("web/katex/katex.min.css")),
-    ("fonts/KaTeX_AMS-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_AMS-Regular.woff2")),
-    ("fonts/KaTeX_Caligraphic-Bold.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Caligraphic-Bold.woff2")),
-    ("fonts/KaTeX_Caligraphic-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Caligraphic-Regular.woff2")),
-    ("fonts/KaTeX_Fraktur-Bold.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Fraktur-Bold.woff2")),
-    ("fonts/KaTeX_Fraktur-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Fraktur-Regular.woff2")),
-    ("fonts/KaTeX_Main-Bold.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Main-Bold.woff2")),
-    ("fonts/KaTeX_Main-BoldItalic.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Main-BoldItalic.woff2")),
-    ("fonts/KaTeX_Main-Italic.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Main-Italic.woff2")),
-    ("fonts/KaTeX_Main-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Main-Regular.woff2")),
-    ("fonts/KaTeX_Math-BoldItalic.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Math-BoldItalic.woff2")),
-    ("fonts/KaTeX_Math-Italic.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Math-Italic.woff2")),
-    ("fonts/KaTeX_SansSerif-Bold.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_SansSerif-Bold.woff2")),
-    ("fonts/KaTeX_SansSerif-Italic.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_SansSerif-Italic.woff2")),
-    ("fonts/KaTeX_SansSerif-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_SansSerif-Regular.woff2")),
-    ("fonts/KaTeX_Script-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Script-Regular.woff2")),
-    ("fonts/KaTeX_Size1-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Size1-Regular.woff2")),
-    ("fonts/KaTeX_Size2-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Size2-Regular.woff2")),
-    ("fonts/KaTeX_Size3-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Size3-Regular.woff2")),
-    ("fonts/KaTeX_Size4-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Size4-Regular.woff2")),
-    ("fonts/KaTeX_Typewriter-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Typewriter-Regular.woff2")),
-];
-
 /// What a chat of a model outside the main engine did, for the server's log and statistics.
 pub struct Done {
     pub prompt: usize,
@@ -1117,8 +1086,6 @@ pub struct Stats {
     pub draft_discarded_total: u64,
     #[serde(skip)]
     pub fallback_reason_counts: std::collections::BTreeMap<&'static str, u64>,
-    /// The latest requests, oldest first (at most 40).
-    pub recent: std::collections::VecDeque<Last>,
 }
 
 /// Where reused prefix state came from for a chat generation.
@@ -1218,14 +1185,14 @@ pub struct Usage {
 
 impl Totals {
     fn add(&mut self, l: &Last) {
-        if self.requests == 0 { self.first = l.at; }
+        self.first = if self.requests == 0 { l.at } else { self.first.min(l.at) };
         self.requests += 1;
         self.prompt_tokens += l.prompt_tokens as u64;
         self.cached_tokens += l.cached_tokens as u64;
         self.completion_tokens += l.completion_tokens as u64;
         self.prefill_ms += l.prefill_ms;
         self.decode_ms += l.decode_ms;
-        self.last = l.at;
+        self.last = self.last.max(l.at);
     }
 }
 
@@ -1238,18 +1205,43 @@ impl Usage {
         }
     }
 
-    /// Adds one request to `path` (written to a temporary file and renamed, so a crash leaves the old totals).
-    // ponytail: read-modify-write per request under a process lock; two servers sharing the file can lose counts.
+    /// Serialize updates from all server processes on a stable lock file. Readers
+    /// see either the old complete JSON or the new one, never a partial rewrite.
     pub fn add(path: &Path, key: &str, l: &Last) -> anyhow::Result<()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::io::{BufWriter, Write};
+
+        if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
+        let lock = path.with_extension("json.lock");
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock_file = options.read(true).write(true).create(true).truncate(false).open(&lock)
+            .with_context(|| format!("opening usage lock {}", lock.display()))?;
+        lock_file.lock().with_context(|| format!("locking usage file {}", path.display()))?;
         let mut u = Usage::load(path)?;
         u.models.entry(l.model.clone()).or_default().add(l);
         u.keys.entry(key.to_string()).or_default().add(l);
-        if let Some(d) = path.parent() { std::fs::create_dir_all(d)?; }
+
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&u)?)?;
-        Ok(std::fs::rename(&tmp, path)?)
+        // An interrupted older update may have left this temporary file.
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => (),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(err) => return Err(err).with_context(|| format!("removing stale usage temp {}", tmp.display())),
+        }
+        let file = options.create_new(true).open(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        let result = (|| -> anyhow::Result<()> {
+            let mut out = BufWriter::new(file);
+            serde_json::to_writer(&mut out, &u)?;
+            out.flush()?;
+            drop(out);
+            Ok(std::fs::rename(&tmp, path)?)
+        })();
+        if result.is_err() { let _ = std::fs::remove_file(&tmp); }
+        result.with_context(|| format!("updating usage file {}", path.display()))
     }
 
     /// The table `rustingstrata stats` prints.
@@ -1336,6 +1328,7 @@ mod usage_tests {
         Usage::add(&p, "bob", &l(30, "b")).unwrap();
         let u = Usage::load(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
+        std::fs::remove_file(p.with_extension("json.lock")).unwrap();
         let a = &u.models["a"];
         assert_eq!((a.requests, a.prompt_tokens, a.cached_tokens, a.completion_tokens, a.first, a.last), (2, 200, 80, 40, 10, 20));
         assert_eq!((u.keys["open"].requests, u.keys["bob"].requests, u.models["b"].first), (2, 1, 30));
@@ -1344,6 +1337,38 @@ mod usage_tests {
         assert!(t.lines().any(|r| r.starts_with("a ") && r.contains(" 1000.0 ") && r.contains(" 50.0 ")), "{t}");
         assert!(t.lines().any(|r| r.starts_with("all ")), "{t}");
     }
+    #[test]
+    fn usage_concurrent_processes_keep_every_request() {
+        const WORKERS: usize = 4;
+        const WRITES: u64 = 24;
+        const PATH_ENV: &str = "KITT_USAGE_TEST_FILE";
+        if let Some(path) = std::env::var_os(PATH_ENV) {
+            for t in (1..=WRITES).rev() {
+                Usage::add(std::path::Path::new(&path), "client", &Last {
+                    model: "fixture".into(), at: t, prompt_tokens: 8, completion_tokens: 2, ..Default::default()
+                }).unwrap();
+            }
+            return;
+        }
+        let p = std::env::temp_dir().join(format!("kitt-usage-concurrent-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let exe = std::env::current_exe().unwrap();
+        let mut children: Vec<_> = (0..WORKERS).map(|_| {
+            std::process::Command::new(&exe)
+                .args(["--exact", "serve::usage_tests::usage_concurrent_processes_keep_every_request"])
+                .env(PATH_ENV, &p).stdout(std::process::Stdio::null()).spawn().unwrap()
+        }).collect();
+        for child in &mut children { assert!(child.wait().unwrap().success()); }
+        let usage = Usage::load(&p).unwrap();
+        let total = WRITES * WORKERS as u64;
+        let model = &usage.models["fixture"];
+        assert_eq!((model.requests, model.prompt_tokens, model.completion_tokens), (total, total * 8, total * 2));
+        assert_eq!(usage.keys["client"].requests, total);
+        assert_eq!((model.first, model.last), (1, WRITES));
+        std::fs::remove_file(&p).unwrap();
+        std::fs::remove_file(p.with_extension("json.lock")).unwrap();
+    }
+
 }
 
 impl Default for Stats {
@@ -1357,7 +1382,7 @@ impl Default for Stats {
             prefill_base: 0, prefill_started: None,
             requests: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0,
             cache_source_counts: [0; 6], retokenized_tokens_total: 0, draft_discarded_total: 0,
-            fallback_reason_counts: Default::default(), recent: Default::default(),
+            fallback_reason_counts: Default::default(),
         }
     }
 }
@@ -1429,8 +1454,6 @@ impl Stats {
         if let Some(reason) = l.fallback_reason {
             *self.fallback_reason_counts.entry(reason).or_insert(0) += 1;
         }
-        if self.recent.len() == 40 { self.recent.pop_front(); }
-        self.recent.push_back(l);
     }
 
     /// Adds one request's speculative draft counts to the loaded model's cumulative `drafts`.
@@ -1487,16 +1510,15 @@ impl Stats {
         s
     }
 
-    /// The stats with no model loaded (`model` while it loads), keeping the totals and recent requests since start.
+    /// The stats with no model loaded (`model` while it loads), keeping the totals since start.
     pub fn unload(&mut self, model: Option<String>) {
         self.session_epoch = None;
-        let recent = std::mem::take(&mut self.recent);
         let fallback_reason_counts = std::mem::take(&mut self.fallback_reason_counts);
         *self = Stats { loading: model.is_some(), state: if model.is_some() { "loading" } else { "idle" }, model,
             requests: self.requests, prompt_tokens: self.prompt_tokens, cached_tokens: self.cached_tokens,
             completion_tokens: self.completion_tokens, oecp_prefix_hits: self.oecp_prefix_hits, handoff_exports: self.handoff_exports, handoff_imports: self.handoff_imports, cache_source_counts: self.cache_source_counts,
             retokenized_tokens_total: self.retokenized_tokens_total, draft_discarded_total: self.draft_discarded_total,
-            fallback_reason_counts, recent, ..Default::default() };
+            fallback_reason_counts, ..Default::default() };
     }
 }
 

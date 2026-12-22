@@ -440,7 +440,7 @@ struct Hosting {
     /// other request still needs the key. [default: none, no CORS headers]
     #[arg(long, value_delimiter = ',', value_name = "ORIGIN")]
     cors_origin: Vec<String>,
-    /// No chat page at `/`: it answers `404` like any unknown path (only the API is served).
+    /// Compatibility flag; this inference-only listener always returns 404 at /.
     #[arg(long)]
     no_webui: bool,
     /// Most reply tokens a request may ask for (and the default when it asks for none) [default: what the context
@@ -2622,8 +2622,45 @@ fn no_power_throttling() {
 #[cfg(not(windows))]
 fn no_power_throttling() {}
 
-/// `--preset FILE` of any command, and the flags it set that the command line did not (`settings_line`).
-static PRESET: std::sync::OnceLock<(PathBuf, Vec<String>)> = std::sync::OnceLock::new();
+/// Source of the preset and the flags it set that the command line did not.
+static PRESET: std::sync::OnceLock<(PresetSource, Vec<String>)> = std::sync::OnceLock::new();
+
+enum PresetSource { File(PathBuf), Bundled }
+
+const RYZEN_PRESET: &str = "ryzen3500u-vega8";
+const RYZEN_PRESET_FILE: &str = "ryzen3500u-vega8.toml";
+const LEGACY_RYZEN_MODEL: &str = "Qwen3.5-4B-Q4_K_M.gguf";
+
+/// Read the explicit file first, or the intentionally named built-in tuning.
+fn load_preset(path: &Path) -> anyhow::Result<(String, PresetSource, bool)> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => return Ok((text, PresetSource::File(path.to_path_buf()), false)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("--preset {}", path.display())),
+    }
+    let named = (path.as_os_str() == RYZEN_PRESET || path.as_os_str() == RYZEN_PRESET_FILE)
+        && std::fs::symlink_metadata(path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+    let legacy = path.is_absolute() && path.file_name().is_some_and(|name| name == RYZEN_PRESET_FILE)
+        && path.parent().is_some_and(|dir| dir.file_name().is_some_and(|name| name == "presets")
+            && dir.parent().and_then(Path::file_name)
+                .is_some_and(|name| name.eq_ignore_ascii_case("rustingstrata"))
+            && std::fs::symlink_metadata(dir).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound));
+    anyhow::ensure!(named || legacy, "--preset {}: file not found (built-in preset: {RYZEN_PRESET})", path.display());
+    Ok((include_str!("../presets/ryzen3500u-vega8.toml").to_owned(), PresetSource::Bundled, legacy))
+}
+
+/// The old preset pinned this single model by filename. Try only that model in known data roots.
+fn legacy_ryzen_model(models_dir: &Path) -> anyhow::Result<PathBuf> {
+    let current_dir = models_dir_default();
+    let data_root = current_dir.parent().and_then(Path::parent).context("cannot resolve model data directory")?;
+    let legacy_home = std::env::var_os("HOME").filter(|p| !p.is_empty())
+        .map(|p| PathBuf::from(p).join(".local/share/rusting_strata/models"));
+    for dir in legacy_home.into_iter().chain([data_root.join("rusting_strata/models"), models_dir.to_path_buf(), current_dir]) {
+        let path = dir.join(LEGACY_RYZEN_MODEL);
+        if path.is_file() { return Ok(path) }
+    }
+    anyhow::bail!("legacy {RYZEN_PRESET} preset: {LEGACY_RYZEN_MODEL} was not found in the model data folders; specify --model /path/to/model.gguf")
+}
 
 /// A `[name]` section of `serve --router FILE`: its alias, its `model` value, and the engine of the command line,
 /// the section and the lines above the first section, in that order of precedence.
@@ -2674,13 +2711,30 @@ fn preset_flag(a: &clap::Arg, key: &str, vals: &[String]) -> Option<Vec<std::ffi
 fn expand_preset(args: Vec<std::ffi::OsString>) -> anyhow::Result<Vec<std::ffi::OsString>> {
     let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let Some(i) = s.iter().position(|a| a == "--preset" || a.starts_with("--preset=")) else { return Ok(args) };
-    let path = PathBuf::from(match s[i].strip_prefix("--preset=") { Some(p) => p, None => s.get(i + 1).context("--preset needs a file")? });
+    let path = match s[i].strip_prefix("--preset=") {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(args.get(i + 1).context("--preset needs a file or a built-in name")?),
+    };
     let root = <Cli as clap::CommandFactory>::command();
     let sub = s.get(1).and_then(|n| root.find_subcommand(n))
         .with_context(|| format!("--preset goes after a command, as in `kitt-inference serve --preset {}`", path.display()))?;
     let given = given_flags(sub, &s[2..]);
-    let text = std::fs::read_to_string(&path).with_context(|| format!("--preset {}", path.display()))?;
+    let (text, source, legacy) = load_preset(&path)?;
     let (mut out, mut set) = (args[..2].to_vec(), vec![]);
+    if legacy {
+        say!("warning: missing legacy preset {}; using built-in {RYZEN_PRESET}. Update the unit to --preset {RYZEN_PRESET} --model /path/to/model.gguf", path.display());
+        if find_flag(sub, "model").is_some() && !given.iter().any(|id| id == "model")
+            && !s[2..].iter().any(|arg| arg == "--help" || arg == "-h") {
+            let dir = s[2..].iter().enumerate().find_map(|(i, arg)| {
+                if arg == "--models-dir" { args.get(i + 3).map(PathBuf::from) }
+                else { arg.strip_prefix("--models-dir=").map(PathBuf::from) }
+            }).unwrap_or_else(models_dir_default);
+            let mut model = std::ffi::OsString::from("--model=");
+            model.push(legacy_ryzen_model(&dir)?);
+            out.push(model);
+            set.push("model".into());
+        }
+    }
     for (n, k, vals) in parse_preset(&text).with_context(|| path.display().to_string())? {
         let key = k.replace('_', "-");
         anyhow::ensure!(key != "router", "{}:{n}: `router` cannot go in a preset: give --router on the command line", path.display());
@@ -2693,7 +2747,7 @@ fn expand_preset(args: Vec<std::ffi::OsString>) -> anyhow::Result<Vec<std::ffi::
         set.push(key);
     }
     out.extend_from_slice(&args[2..]);
-    let _ = PRESET.set((path, set));
+    let _ = PRESET.set((source, set));
     Ok(out)
 }
 
@@ -2857,8 +2911,8 @@ fn setting_source(key: &str, given: bool, calibrated: bool) -> &'static str {
 
 /// The command line, with `--preset` on every command (`expand_preset` has read it).
 fn cli_command() -> clap::Command {
-    <Cli as clap::CommandFactory>::command().mut_subcommands(|c| c.arg(clap::Arg::new("preset").long("preset").value_name("FILE")
-        .help("Read flags from FILE (`name = value` lines, see docs/USAGE.md); flags given here win")))
+    <Cli as clap::CommandFactory>::command().mut_subcommands(|c| c.arg(clap::Arg::new("preset").long("preset").value_name("FILE|NAME")
+        .help("Read flags from a file (`name = value` lines) or built-in NAME (ryzen3500u-vega8); CLI flags win")))
 }
 
 fn verbose_requested(m: &clap::ArgMatches) -> bool {
@@ -3753,7 +3807,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 "--state-handoff requires an admin API key with at least 32 printable non-space ASCII characters");
             anyhow::ensure!(!host.state_handoff || host.parallel == 1, "--state-handoff requires --parallel 1");
             anyhow::ensure!(!host.state_handoff || host.slot_save_path.is_none(), "--state-handoff cannot be combined with slot files");
-            let no_webui = host.no_webui;
+            let _ = host.no_webui; // Compatibility flag; this listener is always headless.
             let mut allowed_hosts = host.allowed_hosts.clone();
             if allowed_hosts.is_empty() && let Ok(v) = std::env::var("KITT_INFERENCE_ALLOWED_HOSTS") {
                 allowed_hosts.extend(v.split(',').map(str::trim).filter(|h| !h.is_empty()).map(str::to_owned));
@@ -3768,11 +3822,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // An empty key file would leave the server open to anyone.
             anyhow::ensure!(host.api_keys.is_none() || !users.is_empty() || api_key.is_some(), "the key file has no keys");
             let keys = std::sync::Arc::new(std::sync::RwLock::new(serve::Keys { admin: api_key, users }));
-            // Beside the default models folder (its parent), whatever --models-dir says.
-            let mcp = mcp.or_else(|| std::env::var_os("KITT_INFERENCE_MCP").map(PathBuf::from)).unwrap_or_else(|| models_dir_default().with_file_name("mcp.json"));
-            // The page's chats (`chats/`) and the sandbox's files (`workspaces/`) go beside the MCP file.
-            let store = std::sync::Arc::new(mcp.parent().map_or_else(PathBuf::new, PathBuf::from));
-            let hub = std::sync::Arc::new(kitt_inference::mcp::Hub::new(mcp));
             let keys_file = host.api_keys.clone();
             let usage = match &host.usage_log {
                 Some(f) => Some(std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(f)
@@ -3849,18 +3898,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     }
                 }
                 let sessions = listener_sessions.clone();
-                let (tx, oc, st, a, k, allowed, held, hub, store, identity) = (tx.clone(), open_conns.clone(), st.clone(), a.clone(), k.clone(), allowed.clone(), held.clone(), hub.clone(), store.clone(), identity.clone());
+                let (tx, oc, st, a, k, allowed, held, identity) = (tx.clone(), open_conns.clone(), st.clone(), a.clone(), k.clone(), allowed.clone(), held.clone(), identity.clone());
                 let handoff_held = handoff_held.clone();
                 std::thread::spawn(move || {
-                    // The guard of the MCP, sandbox and chat routes (see below). `local`: without keys only this
-                    // computer, not through a proxy; `tools_ok`: that, the Host (or a key), an admin key, and JSON for a
-                    // POST. It also decides who may send the larger bodies of a saved chat or a sandbox file.
-                    let local = |r: &serve::Request| k.read().unwrap().any()
-                        || (c.peer_addr().is_ok_and(|p| p.ip().to_canonical().is_loopback()) && !r.proxied && serve::host_ok(&r.host, "", &[]));
-                    let tools_ok = |r: &serve::Request| local(r) && (r.method == "GET" || r.json) && {
-                        let k = k.read().unwrap();
-                        (k.any() || serve::host_ok(&r.host, &a, &allowed)) && k.who(&r.auth).is_some_and(|w| w.admin)
-                    };
                     let mut q = c.set_write_timeout(Some(Duration::from_secs(30))).map_err(Into::into)
                         .and_then(|_| serve::read_request_bounded(&mut BufReader::new(serve::Deadline::new(&c, Instant::now() + serve::REQUEST_TIME)), |r, content_length| {
                             use serve::state_handoff::{self as handoff, Operation, Rejected};
@@ -3957,68 +3997,18 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     if let Ok(r) = &q && r.method == "GET" && r.path == "/health" {
                         return reply(json!({"status": "ok"}), "200 OK");
                     }
-                    // The page's side panel is answered here, so it stays current while a reply is generated or a
-                    // model loads. A bad Host or key falls through to `handle`, which refuses it.
-                    if let Ok(r) = &q && r.method == "GET" && matches!(r.path.as_str(), "/api/stats" | "/metrics") && let k = k.read().unwrap().clone()
-                        && (k.any() || serve::host_ok(&r.host, &a, &allowed)) && k.who(&r.auth).is_some_and(|w| w.admin) {
-                        if r.path == "/metrics" {
-                            let b = st.lock().unwrap().prometheus(oc.load(Relaxed) - 1, t0.elapsed().as_secs());
-                            let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
-                            oc.fetch_sub(1, Relaxed);
-                            return;
-                        }
-                        let mut g = st.lock().unwrap();
-                        g.refresh_live();
-                        let mut v = json!(*g);
-                        drop(g);
-                        (v["system"], v["uptime_s"]) = (serve::system(), t0.elapsed().as_secs().into());
-                        return reply(v, "200 OK");
+                    // A scrape reads shared counters without blocking behind generation. Other keys and
+                    // disallowed hosts still fall through to the ordinary authorization checks.
+                    if let Ok(r) = &q && r.method == "GET" && r.path == "/metrics" && {
+                        let k = k.read().unwrap();
+                        (k.any() || serve::host_ok(&r.host, &a, &allowed)) && k.who(&r.auth).is_some_and(|w| w.admin)
+                    } {
+                        let b = st.lock().unwrap().prometheus(oc.load(Relaxed) - 1, t0.elapsed().as_secs());
+                        let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
+                        oc.fetch_sub(1, Relaxed);
+                        return;
                     }
-                    // MCP tools, the sandbox and the stored chats of the page (one guard for all three). Answered here:
-                    // a tool or a command can run for minutes and must not hold the model's queue. The checks are those
-                    // of `handle`: Host (or a key), admin, and JSON for a POST (a form post from another site needs no
-                    // CORS preflight, a JSON one does and gets no answer). A request that fails one falls through to
-                    // `handle`, which refuses it.
-                    // Without keys only this computer may use them: on `--addr 0.0.0.0` a tool call from the network
-                    // would otherwise need nothing but a matching Host header. Behind a reverse proxy or a tunnel on
-                    // this computer every peer is loopback, so a proxy's header or a Host that is not a loopback
-                    // name is refused too. A proxy that sends neither cannot be told apart from a local browser:
-                    // docs/USAGE.md says to set a key there.
-                    if let Ok(r) = &q && let route = r.path.split('?').next().unwrap_or_default()
-                        && (matches!((r.method.as_str(), route), ("GET", "/api/mcp") | ("POST", "/api/mcp/reload" | "/api/mcp/call"))
-                            || kitt_inference::sandbox::route(&r.method, route) || kitt_inference::chats::route(&r.method, route)) {
-                        if !local(r) {
-                            return reply(json!({"error": {"message": "tools and saved chats need an API key (--api-key) for requests from another computer or through a proxy", "type": "forbidden"}}), "403 Forbidden");
-                        }
-                        if tools_ok(r) {
-                            if kitt_inference::chats::route(&r.method, route) {
-                                let (status, v) = kitt_inference::chats::answer(&store, &r.method, &r.path, &r.body);
-                                return reply(v, status);
-                            }
-                            if kitt_inference::sandbox::route(&r.method, route) {
-                                if route == "/api/sandbox/run" { say!("request {i}: run a command"); }
-                                if route == "/api/sandbox/setup" { say!("request {i}: making the sandbox image, this takes minutes"); }
-                                let (status, head, b) = kitt_inference::sandbox::answer(&store, &r.method, &r.path, &r.body, &|| serve::gone(&c));
-                                if status.starts_with('5') { say!("request {i}: {}", serde_json::from_slice::<serde_json::Value>(&b).unwrap_or_default()["error"]["message"].as_str().unwrap_or(status)); }
-                                let _ = write!(&c, "HTTP/1.1 {status}\r\n{head}Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n", b.len(), cors = serve::cors(&c));
-                                let _ = c.write_all(&b);
-                                oc.fetch_sub(1, Relaxed);
-                                return;
-                            }
-                            if route != "/api/mcp/call" { return reply(hub.list(r.method == "POST"), "200 OK"); }
-                            let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or_default();
-                            let (server, tool) = (v["server"].as_str().unwrap_or_default(), v["tool"].as_str().unwrap_or_default());
-                            say!("request {i}: mcp {server} {tool}");
-                            return match hub.call(server, tool, if v["arguments"].is_object() { v["arguments"].clone() } else { json!({}) }) {
-                                Ok(v) => reply(v, "200 OK"),
-                                Err(e) => { say!("request {i}: mcp {server} {tool}: {e:#}"); reply(json!({"error": {"message": format!("{e:#}"), "type": "server_error"}}), "502 Bad Gateway") }
-                            };
-                        }
-                    }
-                    // A malformed request, a wrong key, the page and the model list are answered here, not in the queue,
-                    // where without `--parallel` they would wait for the reply being generated (`handle` checks the key
-                    // again: the keys may change meanwhile). The page holds no secret, so it loads without the key (it
-                    // asks for it); without keys the Host check stops DNS rebinding.
+                    // Parse errors and invalid keys can be refused before the generation queue.
                     let who = q.as_ref().ok().and_then(|r| k.read().unwrap().who(&r.auth));
                     match &q {
                         Err(e) => {
@@ -4041,21 +4031,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             } else {
                                 let _ = c.shutdown(std::net::Shutdown::Write);
                             }
-                            oc.fetch_sub(1, Relaxed);
-                            return;
-                        }
-                        Ok(r) if r.method == "GET" && r.path == "/" && !no_webui && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
-                            let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{PAGE}", PAGE.len(), cors = serve::cors(&c));
-                            oc.fetch_sub(1, Relaxed);
-                            return;
-                        }
-                        // The KaTeX files of the page (math in replies), under /katex/ with the same checks as the page.
-                        // The files never change with the server running, so the browser may keep them.
-                        Ok(r) if r.method == "GET" && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed))
-                            && let Some(file) = r.path.strip_prefix("/katex/")
-                            && let Some((_, ty, b)) = serve::KATEX.iter().find(|&(n, _, _)| *n == file) => {
-                            let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: {ty}\r\nCache-Control: max-age=31536000, immutable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len());
-                            let _ = c.write_all(b);
                             oc.fetch_sub(1, Relaxed);
                             return;
                         }
@@ -5435,7 +5410,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     let path = write_calibration(s, &result, &workloads, &arch, &backend_name, &gpu)?;
     println!("{}\nwritten to {}", serde_json::to_string_pretty(&serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path)?)?)?, path.display());
     // `--preset`: the tuned values go into it, where later runs read them as flags.
-    if let Some((preset, _)) = PRESET.get() {
+    if let Some((PresetSource::File(preset), _)) = PRESET.get() {
         let k = &result.best.knobs;
         let set: Vec<(&str, String)> = ["chunk", "mtp", "short", "threads"].into_iter().filter_map(|n| Some((n, k.i(n)?.to_string()))).collect();
         std::fs::write(preset, set_preset_keys(&std::fs::read_to_string(preset)?, &set))?;
@@ -7057,7 +7032,6 @@ fn llama_timings(l: &serve::Last) -> serde_json::Value {
 }
 
 /// The chat page, served by the connection threads of `strata serve`.
-use kitt_inference::serve::PAGE;
 
 /// The Messages and Responses APIs need the main engine: for another model the request gets a 400, and true is returned.
 fn non_chat_refused(w: &mut TcpStream, r: &Runner, label: &str) -> bool {
@@ -7576,7 +7550,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let (r, tok, tpl, jinja, name) = (&mut l.r, &l.tok, l.tpl, l.jinja, l.name.as_str());
             let cache_owner = session.as_ref().map_or(who.id, |ticket| ticket.cache_owner);
             match r { Runner::Gpu(g) => g.owner = cache_owner, Runner::Slot(c) => { c.owner = cache_owner; c.conn = w.try_clone().ok(); c.cancel = session.as_ref().map(|t| t.cancel_flag()); }, _ => {} }
-            let mut req = match if anth { serve::messages_body(&body) } else if resp { serve::responses_body(&body) } else { Ok(body.clone()) }.and_then(|b| serve::chat_request(&b)) {
+            let mut req = match if anth { serve::messages_body(&body).and_then(|b| serve::chat_request(&b)) }
+                else if resp { serve::responses_body(&body).and_then(|b| serve::chat_request(&b)) }
+                else { serve::chat_request(&body) } {
                 Ok(q) => q,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
@@ -10222,7 +10198,8 @@ mod dockerignore_tests {
         let embedded = extract_embedded_files(root);
         assert!(embedded.iter().any(|p| p == "docs/USAGE.md"), "expected docs/USAGE.md in embedded files");
         assert!(embedded.iter().any(|p| p == "src/calibrate.rs"), "expected src/calibrate.rs in embedded files");
-        assert!(embedded.iter().any(|p| p == "src/web/index.html"), "expected src/web/index.html in embedded files");
+        assert!(embedded.iter().any(|p| p == "presets/ryzen3500u-vega8.toml"), "expected the embedded hardware preset");
+        assert!(embedded.iter().all(|p| !p.starts_with("src/web/")), "the inference server must not embed Web UI assets");
 
         for rel in &embedded {
             assert!(root.join(rel).is_file(), "embedded file {rel} missing on disk");

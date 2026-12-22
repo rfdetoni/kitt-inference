@@ -60,7 +60,7 @@ fn fexp(x: f32) -> f32 {
     let t = x * std::f32::consts::LOG2_E;
     let fi = t.floor();
     let f = t - fi;
-    let p = 1.0 + f * (0.693_147_2 + f * (0.240_226_5 + f * (0.055_504_11 + f * (0.009_618_129 + f * (0.001_333_355_8 + f * 0.000_154_035_3)))));
+    let p = 1.0 + f * (std::f32::consts::LN_2 + f * (0.240_226_5 + f * (0.055_504_11 + f * (0.009_618_129 + f * (0.001_333_355_8 + f * 0.000_154_035_3)))));
     f32::from_bits(((fi as i32 + 127) << 23) as u32) * p
 }
 
@@ -320,9 +320,9 @@ fn chunk1(a: &HostAttn, q: &[f32], p0: usize, p1: usize) -> (Vec<f32>, Vec<f32>,
 static PROF: std::sync::Mutex<(u32, f64, usize, f64)> = std::sync::Mutex::new((0, 0.0, 0, 0.0));
 
 pub fn run(a: &HostAttn) {
-    let t0 = std::time::Instant::now();
+    let t0 = std::env::var_os("STRATA_HA_PROF").is_some().then(std::time::Instant::now);
     run_inner(a, pool(), q8_fast_enabled());
-    if std::env::var_os("STRATA_HA_PROF").is_some() {
+    if let Some(t0) = t0 {
         let mut p = PROF.lock().unwrap();
         p.0 += 1; p.1 += t0.elapsed().as_secs_f64(); p.2 += a.nt;
         if p.0 % 320 == 0 {
@@ -853,6 +853,12 @@ mod avx2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_exp_uses_original_ln2_coefficient_bits() {
+        // Preserve the original polynomial coefficient when using the standard constant.
+        assert_eq!(std::f32::consts::LN_2.to_bits(), 0x3f31_7218);
+    }
 
     fn make_q8_cache(pos: usize, nkv: usize, hd: usize, seed: u64) -> Vec<u8> {
         let rb = hd + hd / 16;

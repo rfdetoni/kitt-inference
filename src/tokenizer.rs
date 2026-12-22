@@ -3,6 +3,7 @@
 use crate::gguf::Gguf;
 use anyhow::{Context, anyhow, bail};
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 use tokenizers::decoders::byte_level::ByteLevel as ByteLevelDecoder;
 use tokenizers::models::bpe::BPE;
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
@@ -54,13 +55,18 @@ pub struct Tokenizer {
     special_strs: Vec<String>,
     /// Gemma 4 vocabulary: U+2581 for a space, `<0xXX>` for a byte.
     spm: bool,
-    bytes: std::sync::OnceLock<Vec<Vec<u8>>>,
-    gbytes: std::sync::OnceLock<std::sync::Arc<Vec<Vec<u8>>>>,
+    bytes: OnceLock<TokenBytes>,
+}
+
+struct TokenBytes {
+    // Special IDs have empty entries here, as required by the grammar.
+    ordinary: Arc<Vec<Vec<u8>>>,
+    special: HashMap<u32, String>,
 }
 
 fn next_cache_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1))
+    NEXT.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1))
         .expect("tokenizer cache identity exhausted")
 }
 
@@ -166,7 +172,7 @@ impl Tokenizer {
                 if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
             }
         }
-        Ok(Tokenizer { cache_id: next_cache_id(), inner, eos, bos: add_bos(g), special, special_strs, spm: false, bytes: Default::default(), gbytes: Default::default() })
+        Ok(Tokenizer { cache_id: next_cache_id(), inner, eos, bos: add_bos(g), special, special_strs, spm: false, bytes: Default::default() })
     }
 
     /// Gemma 4: SPM-style BPE. Spaces become U+2581, merges run over each newline-free run of raw UTF-8, unknown bytes fall back to <0xXX>.
@@ -205,7 +211,7 @@ impl Tokenizer {
         for t in ["<turn|>", "<eos>"] {
             if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
         }
-        Ok(Tokenizer { cache_id: next_cache_id(), inner, eos, bos: add_bos(g), special, special_strs, spm: true, bytes: Default::default(), gbytes: Default::default() })
+        Ok(Tokenizer { cache_id: next_cache_id(), inner, eos, bos: add_bos(g), special, special_strs, spm: true, bytes: Default::default() })
     }
 
     pub fn token_id(&self, t: &str) -> Option<u32> { self.inner.token_to_id(t) }
@@ -232,19 +238,28 @@ impl Tokenizer {
     /// The bytes token `id` stands for: its text for a special token, nothing for an id outside the vocabulary.
     /// A token may hold part of a UTF-8 character.
     pub fn token_bytes(&self, id: u32) -> &[u8] {
-        let all = self.bytes.get_or_init(|| (0..self.vocab_size() as u32).map(|i| self.bytes_of(i)).collect());
-        all.get(id as usize).map_or(&[], |b| b.as_slice())
+        let bytes = self.byte_table();
+        if self.is_special(id) { bytes.special.get(&id).map_or(&[], |s| s.as_bytes()) }
+        else { bytes.ordinary.get(id as usize).map_or(&[], Vec::as_slice) }
     }
 
     /// The bytes of each token for a grammar: none for a special token, which a grammar never takes.
-    pub fn grammar_bytes(&self) -> std::sync::Arc<Vec<Vec<u8>>> {
-        self.gbytes.get_or_init(|| std::sync::Arc::new((0..self.vocab_size() as u32)
-            .map(|i| if self.is_special(i) { vec![] } else { self.token_bytes(i).to_vec() }).collect())).clone()
+    pub fn grammar_bytes(&self) -> Arc<Vec<Vec<u8>>> { self.byte_table().ordinary.clone() }
+
+    fn byte_table(&self) -> &TokenBytes {
+        self.bytes.get_or_init(|| {
+            let mut special = HashMap::new();
+            let ordinary = (0..self.vocab_size() as u32).map(|id| {
+                if !self.is_special(id) { return self.bytes_of(id); }
+                if let Some(text) = self.inner.id_to_token(id) { special.insert(id, text); }
+                vec![]
+            }).collect();
+            TokenBytes { ordinary: Arc::new(ordinary), special }
+        })
     }
 
     fn bytes_of(&self, id: u32) -> Vec<u8> {
         let Some(t) = self.inner.id_to_token(id) else { return vec![] };
-        if self.is_special(id) { return t.into_bytes(); }
         if self.spm {
             if let Some(h) = t.strip_prefix("<0x").and_then(|h| h.strip_suffix('>')) && let Ok(b) = u8::from_str_radix(h, 16) { return vec![b]; }
             return t.replace('\u{2581}', " ").into_bytes();
@@ -268,6 +283,35 @@ impl Tokenizer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn token_bytes_share_the_grammar_table_without_exposing_special_tokens() {
+        use super::*;
+        let vocab = [(String::from("a"), 0), (String::from("<special>"), 1), (String::from("end"), 2)];
+        let model = BPE::builder().vocab_and_merges(vocab.into_iter().collect::<HashMap<_,_>>(), vec![]).build().unwrap();
+        let tok = Tokenizer {
+            cache_id: next_cache_id(), inner: tokenizers::Tokenizer::new(model), eos: vec![2], bos: None,
+            special: vec![false, true, false], special_strs: vec!["<special>".into()], spm: false,
+            bytes: OnceLock::new(),
+        };
+        let table = tok.grammar_bytes();
+        assert_eq!(table[0], b"a");
+        assert_eq!(table[0].as_ptr(), tok.token_bytes(0).as_ptr());
+        assert!(Arc::ptr_eq(&table, &tok.grammar_bytes()));
+        assert!(table[1].is_empty());
+        assert_eq!(tok.token_bytes(1), b"<special>");
+        assert!(tok.token_bytes(u32::MAX).is_empty());
+
+        // EOS has ordinary bytes in this fixture but the matcher recognizes
+        // it separately and permits it only after a complete grammar parse.
+        use crate::grammar::{Constraint, Grammar};
+        let g = Arc::new(Grammar::parse(r#"root ::= ("a" | "<special>" | "end")"#).unwrap());
+        let mut c = Constraint::of(&[], Some(g), &tok).unwrap().unwrap();
+        assert!(c.allows(0));
+        assert!(!c.allows(1) && !c.allows(2));
+        c.accept(0);
+        assert!(c.allows(2));
+    }
+
     #[test]
     fn gpt2_byte_map_is_the_inverse() {
         assert_eq!(super::gpt2_byte('a'), Some(b'a'));

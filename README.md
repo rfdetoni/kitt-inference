@@ -66,6 +66,14 @@ State, cache, and data use separate KITT Inference directories. Existing Rusting
 
 See [adaptive speculation, cache, OECP discovery and performance validation](docs/NEURALSPLICE.md). Hardware-specific results require a measured reference run.
 
+### Version 0.2.1
+
+- Recover the known legacy Ryzen preset from bundled tuning when its former checkout is absent, and document portable model selection.
+- Preserve the authenticated external draft prefix after state snapshots.
+- Reduce duplicated tokenizer storage and repeated CPU kernel dispatch, keep AVX2-specific helpers scoped correctly, and remove deprecated atomic usage.
+- Remove inaccessible inherited listener dispatch and reduce unnecessary allocations.
+- Validate portable and native CPU paths; physical GPU throughput is not inferred from these checks.
+
 ### Version 0.2.0
 
 - Opt-in [CUDA paged KV](docs/CUDA_PAGED_KV.md) for supported dense Qwen3 F16 configurations, with same-owner prefix reuse and copy-on-write isolation.
