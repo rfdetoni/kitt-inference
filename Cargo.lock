@@ -516,6 +516,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "console",
+ "crc32fast",
  "cudarc",
  "getrandom",
  "half",

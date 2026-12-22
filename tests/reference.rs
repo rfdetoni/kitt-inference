@@ -32,6 +32,8 @@ fn reference_cli_runs_real_cold_cpu_model_and_rejects_parity_mismatch() {
     assert_eq!(doc["drafts"], false);
     assert_eq!(doc["backend"], "cpu");
     assert_eq!(doc["schema"], "kitt-reference/1");
+    assert!(doc["handoff_layout_fingerprint"].is_null());
+    assert!(!call(&path, input, &["--handoff-layout-fingerprint"]).status.success());
     let b = call(&path, input, &[]);
     assert!(b.status.success());
     assert_eq!(a.stdout, b.stdout);

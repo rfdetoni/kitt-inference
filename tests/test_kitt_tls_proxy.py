@@ -106,10 +106,12 @@ class TlsBridgeTest(unittest.TestCase):
                 if expected == 200:
                     self.assertEqual(response.read(), b'OK')
                 conn.close()
-            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
-            conn.request('POST', '/v1/kitt/state/import', body=b'secret fixture', headers={'Authorization': 'Bearer ' + key})
-            self.assertEqual(conn.getresponse().status, 403)
-            conn.close()
+            for path in ('import', 'import-binary', 'export-binary'):
+                conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+                conn.request('POST', '/v1/kitt/state/' + path, body=b'secret fixture',
+                             headers={'Authorization': 'Bearer ' + key})
+                self.assertEqual(conn.getresponse().status, 403)
+                conn.close()
         finally:
             proc.terminate()
             proc.wait(timeout=10)
@@ -130,17 +132,28 @@ class TlsBridgeTest(unittest.TestCase):
             upstream.listen()
             upstream.settimeout(10)
             received = []
+            binary = b'KITTSTB1' + bytes(range(256)) * 2048
             def respond():
                 with upstream:
-                    for _ in range(3):
+                    for _ in range(4):
                         conn, _ = upstream.accept()
                         with conn:
-                            data = b''
-                            while b'\r\n\r\n' not in data:
-                                data += conn.recv(4096)
-                            received.append(data.split(b'\r\n', 1)[0])
-                            status = b'200 OK' if b'Authorization: Bearer test-key-test-key-test-key-test-key\r\n' in data else b'401 Unauthorized'
-                            if data.startswith(b'POST '):
+                            stream = conn.makefile('rb')
+                            request = stream.readline().rstrip(b'\r\n')
+                            headers = {}
+                            while (line := stream.readline().rstrip(b'\r\n')):
+                                name, value = line.split(b':', 1)
+                                headers[name.lower()] = value.strip()
+                            body = stream.read(int(headers.get(b'content-length', 0)))
+                            stream.close()
+                            received.append((request, headers, body))
+                            status = b'200 OK' if headers.get(b'authorization') == b'Bearer test-key-test-key-test-key-test-key' else b'401 Unauthorized'
+                            if request.startswith(b'POST /v1/kitt/state/import-binary '):
+                                conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/vnd.kitt.state-binary\r\n'
+                                    + f'Content-Length: {len(body)}\r\nConnection: close\r\n\r\n'.encode('ascii'))
+                                for start in range(0, len(body), 16384):
+                                    conn.sendall(body[start:start+16384])
+                            elif request.startswith(b'POST '):
                                 conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nab')
                                 time.sleep(.1)
                                 conn.sendall(b'cd')
@@ -189,7 +202,20 @@ class TlsBridgeTest(unittest.TestCase):
                 c.close()
                 c = http.client.HTTPSConnection('127.0.0.1', port, context=context, timeout=10)
                 c.request('POST', '/v1/kitt/state/import', body=b'fixture', headers={'Authorization': 'Bearer test-key-test-key-test-key-test-key'})
-                self.assertEqual((c.getresponse().status, received[-1].split(b' ')[1]), (200, b'/v1/kitt/state/import'))
+                self.assertEqual((c.getresponse().status, received[-1][0].split(b' ')[1]), (200, b'/v1/kitt/state/import'))
+                c.close()
+                c = http.client.HTTPSConnection('127.0.0.1', port, context=context, timeout=10)
+                c.request('POST', '/v1/kitt/state/import-binary', body=binary, headers={
+                    'Authorization': 'Bearer test-key-test-key-test-key-test-key',
+                    'Content-Type': 'application/vnd.kitt.state-binary',
+                })
+                response = c.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader('Content-Type'), 'application/vnd.kitt.state-binary')
+                self.assertEqual(response.read(), binary)
+                self.assertEqual(received[-1][0].split(b' ')[1], b'/v1/kitt/state/import-binary')
+                self.assertEqual(received[-1][1][b'content-type'], b'application/vnd.kitt.state-binary')
+                self.assertEqual(received[-1][2], binary)
                 c.close()
                 worker.join(10)
                 self.assertFalse(worker.is_alive())

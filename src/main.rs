@@ -1,3 +1,4 @@
+mod xkv_cli;
 use clap::{Args, Parser, Subcommand};
 use anyhow::Context;
 use kitt_inference::memory;
@@ -2255,6 +2256,8 @@ enum Cmd {
         #[arg(long)]
         model: PathBuf,
     },
+    /// Experimental offline XKV1 dense f16 state interoperability.
+    Xkv { #[command(subcommand)] action: xkv_cli::Action },
     /// Generate raw token IDs greedily from a fresh, serial runner (local correctness oracle).
     Reference {
         #[arg(long)]
@@ -2265,6 +2268,9 @@ enum Cmd {
         /// Optional candidate JSON with token_ids; exits nonzero on any mismatch.
         #[arg(long)]
         expect: Option<PathBuf>,
+        /// Hash the full checkpoint and native layout for hardware handoff qualification.
+        #[arg(long)]
+        handoff_layout_fingerprint: bool,
         #[command(flatten)]
         engine: Engine,
     },
@@ -2950,7 +2956,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             for (ty, n) in hist { println!("{n:5} {ty}"); }
         }
-        Cmd::Reference { model, input, expect, mut engine } => {
+        Cmd::Xkv { action } => xkv_cli::run(action)?,
+        Cmd::Reference { model, input, expect, handoff_layout_fingerprint, mut engine } => {
             use kitt_inference::reference;
             // Reject unsafe or misleading reference configuration instead of
             // silently enabling a different model/engine or reusing saved state.
@@ -2984,11 +2991,15 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             r.reset()?;
             let reference = reference::generate(&request, vocab, &tok.eos_ids(), |token| r.step(token))?;
             let actual_backend = r.backend_name();
+            let handoff_layout_fingerprint = if handoff_layout_fingerprint {
+                match &r { Runner::Gpu(g) => Some(g.reference_layout_fingerprint()?), _ => anyhow::bail!("layout qualification requires a native GPU reference") }
+            } else { None };
             if let Some(path) = expect {
                 reference::require_parity(&reference, &reference::read_bounded(std::fs::File::open(path)?)?)?;
             }
             println!("{}", json!({"schema":"kitt-reference/1", "engine_version":env!("CARGO_PKG_VERSION"), "backend":actual_backend,
                 "context":engine.ctx, "prompt_tokens":request.prompt.len(), "cached_tokens":0,
+                "handoff_layout_fingerprint":handoff_layout_fingerprint,
                 "temperature":0, "drafts":false, "token_ids":reference.token_ids,
                 "finish_reason":reference.finish_reason, "eos_token_ids":tok.eos_ids()}));
         }
@@ -3765,7 +3776,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             anyhow::ensure!(host.max_per_key != Some(0), "--max-per-key must be at least 1");
             anyhow::ensure!(host.max_body >= 1, "--max-body must be at least 1 MiB");
             let max_body = host.max_body.checked_mul(1 << 20).context("--max-body is too large")?;
-            let handoff_cap = host.state_handoff.then(|| serve::state_handoff::payload_cap(max_body));
+            let handoff_cap = host.state_handoff.then(|| serve::state_handoff::Limits::for_body_size(max_body));
+            let handoff_held = serve::Open::default();
             let url = format!("http://{addr}/");
             let listener = match TcpListener::bind(bind_addresses.as_slice()) {
                 l => l?,
@@ -3830,6 +3842,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 }
                 let sessions = listener_sessions.clone();
                 let (tx, oc, st, a, k, allowed, held, hub, store, identity) = (tx.clone(), open_conns.clone(), st.clone(), a.clone(), k.clone(), allowed.clone(), held.clone(), hub.clone(), store.clone(), identity.clone());
+                let handoff_held = handoff_held.clone();
                 std::thread::spawn(move || {
                     // The guard of the MCP, sandbox and chat routes (see below). `local`: without keys only this
                     // computer, not through a proxy; `tools_ok`: that, the Host (or a key), an admin key, and JSON for a
@@ -3841,7 +3854,40 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         (k.any() || serve::host_ok(&r.host, &a, &allowed)) && k.who(&r.auth).is_some_and(|w| w.admin)
                     };
                     let mut q = c.set_write_timeout(Some(Duration::from_secs(30))).map_err(Into::into)
-                        .and_then(|_| serve::read_request_limited(&mut BufReader::new(serve::Deadline::new(&c, Instant::now() + serve::REQUEST_TIME)), max_body, &|_| false));
+                        .and_then(|_| serve::read_request_bounded(&mut BufReader::new(serve::Deadline::new(&c, Instant::now() + serve::REQUEST_TIME)), |r, content_length| {
+                            use serve::state_handoff::{self as handoff, Operation, Rejected};
+                            let Some(operation) = handoff::route(r.path.split('?').next().unwrap_or_default()) else { return Ok(max_body); };
+                            if !serve::inference_route(&r.method, &r.path) {
+                                return Err(Rejected("404 Not Found", "not_found").into());
+                            }
+                            let cap = handoff_cap.ok_or(Rejected("404 Not Found", "state_handoff_disabled"))?;
+                            if !k.read().unwrap().admin.as_deref().is_some_and(|key| serve::key_ok(&r.auth, key)) {
+                                return Err(Rejected("401 Unauthorized", "state_handoff_admin_required").into());
+                            }
+                            if !operation.accepts(r) {
+                                return Err(Rejected("400 Bad Request", "invalid_state_handoff_request").into());
+                            }
+                            let limit = match operation {
+                                Operation::ImportBinary => {
+                                    if content_length.is_none_or(|n| n <= handoff::BINARY_HEADER_BYTES) {
+                                        return Err(Rejected("400 Bad Request", "invalid_state_handoff_request").into());
+                                    }
+                                    let live = st.lock().unwrap().handoff.as_ref()
+                                        .and_then(|v| v["max_binary_state_bytes"].as_u64())
+                                        .and_then(|n| usize::try_from(n).ok())
+                                        .unwrap_or(cap.binary);
+                                    handoff::binary_body_cap(cap.binary.min(live))
+                                }
+                                Operation::Import => handoff::json_body_cap(cap.json),
+                                _ => handoff::CONTROL_BYTES,
+                            }.min(max_body);
+                            // A single native import/export can own a large body from headers through completion.
+                            if operation.bulk() {
+                                r.handoff_hold = Some(serve::Hold::take(&handoff_held, 0, 1)
+                                    .ok_or(Rejected("429 Too Many Requests", "state_handoff_busy"))?);
+                            }
+                            Ok(limit)
+                        }));
                     if let Ok(r) = &q && !serve::inference_route(&r.method, &r.path) {
                         let b = json!({"error": {"message": "route not found", "type": "not_found"}}).to_string();
                         let _ = write!(&c, "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
@@ -3853,16 +3899,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         let _ = write!(&c, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
                         oc.fetch_sub(1, Relaxed);
                     };
-                    if let Ok(r) = &q && serve::state_handoff::route(r.path.split('?').next().unwrap_or_default()).is_some() {
-                        if handoff_cap.is_none() { return reply(session_error("state_handoff_disabled"), "404 Not Found"); }
-                        let keys = k.read().unwrap();
-                        if keys.admin.is_none() || !keys.who(&r.auth).is_some_and(|w| w.admin) {
-                            return reply(session_error("state_handoff_admin_required"), "401 Unauthorized");
-                        }
-                        if r.method != "POST" || !r.json || !r.origin.is_empty() {
-                            return reply(session_error("invalid_state_handoff_request"), "400 Bad Request");
-                        }
-                    }
                     // `--cors-origin`: every response head carries the CORS lines, and a browser's preflight is
                     // answered before the key check (it carries no key); the request after it still needs the key.
                     if let Ok(r) = &q { serve::cors_keep(&c, r); }
@@ -3978,12 +4014,15 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let who = q.as_ref().ok().and_then(|r| k.read().unwrap().who(&r.auth));
                     match &q {
                         Err(e) => {
-                            say!("request {i} from {peer}: {e:#}");
-                            let (status, cors, drain_cap) = match e.downcast_ref::<serve::BodyTooLarge>() {
-                                Some(big) => ("413 Content Too Large", serve::cors_lines(&big.origin, ""), big.limit.saturating_mul(2).clamp(serve::DRAIN_BYTES, 512 << 20)),
-                                None => ("400 Bad Request", String::new(), serve::DRAIN_BYTES),
+                            let refusal = e.downcast_ref::<serve::state_handoff::Rejected>();
+                            if refusal.is_none() { say!("request {i} from {peer}: {e:#}"); }
+                            let (status, cors, drain_cap) = match (refusal, e.downcast_ref::<serve::BodyTooLarge>()) {
+                                (Some(r), _) => (r.0, String::new(), serve::DRAIN_BYTES),
+                                (_, Some(big)) => ("413 Content Too Large", serve::cors_lines(&big.origin, ""), big.limit.saturating_mul(2).clamp(serve::DRAIN_BYTES, 512 << 20)),
+                                _ => ("400 Bad Request", String::new(), serve::DRAIN_BYTES),
                             };
-                            let b = json!({"error": {"message": format!("{e:#}"), "type": "invalid_request_error"}}).to_string();
+                            let b = refusal.map_or_else(|| json!({"error": {"message": format!("{e:#}"), "type": "invalid_request_error"}}),
+                                |r| session_error(r.1)).to_string();
                             let resp = format!(
                                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}",
                                 b.len()
@@ -5861,7 +5900,7 @@ struct Routed { alias: String, path: PathBuf, engine: Engine, ctx_given: bool, d
 
 /// What `serve` keeps across model loads.
 struct Serving {
-    handoff_cap: Option<usize>,
+    handoff_cap: Option<serve::state_handoff::Limits>,
     sessions: std::sync::Arc<serve::sessions::Sessions>,
     /// Complete requests, with their key's place when `--max-per-key` counts it (freed once answered).
     rx: std::sync::Mutex<std::sync::mpsc::Receiver<(TcpStream, anyhow::Result<serve::Request>, usize, Option<serve::Hold>)>>,
@@ -6548,10 +6587,12 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     // Start deferred page-cache preload now that GPU upload (and warm-up, unless KITT_INFERENCE_WARMUP=0) finished.
     g.start_deferred_preload();
     let handoff = match (&r, s.handoff_cap) {
-        (Runner::Gpu(g), Some(cap)) if engine.prompt_cache.is_none() && g.handoff_supported() => {
+        (Runner::Gpu(g), Some(limits)) if engine.prompt_cache.is_none() && g.handoff_supported() => {
             g.handoff_layout_fingerprint().ok().and_then(|layout| {
-                let cap = g.handoff_max_bytes(cap);
+                let cap = g.handoff_max_bytes(limits.json);
+                let binary_cap = g.handoff_max_bytes(limits.binary);
                 (cap > 0).then(|| json!({"protocol":"kitt-state/1", "layout_fingerprint":layout, "max_state_bytes":cap,
+                    "binary_transport":serve::state_handoff::BINARY_PROTOCOL, "max_binary_state_bytes":binary_cap,
                     "max_prefill_tokens":serve::state_handoff::MAX_PREFILL_TOKENS.min(g.ctx().saturating_sub(1)),
                     "max_decode_tokens":serve::state_handoff::MAX_DECODE_TOKENS, "raw_prefill":true, "raw_decode":true, "owner":"admin", "slots":1}))
             })
@@ -6988,16 +7029,31 @@ fn session_error(code: &str) -> serde_json::Value {
     json!({"error": {"code": code, "message": code}})
 }
 
+enum StateHandoffResponse {
+    Json(serde_json::Value),
+    Binary { header: Vec<u8>, state: Vec<u8> },
+}
+
 // All state operations execute on the model-owner thread, never on a listener thread or a parallel worker.
-fn state_handoff(l: &mut Loaded<'_>, s: &Serving, operation: serve::state_handoff::Operation, body: &[u8]) -> (&'static str, serde_json::Value) {
+fn state_handoff(l: &mut Loaded<'_>, s: &Serving, operation: serve::state_handoff::Operation, body: &[u8]) -> (&'static str, StateHandoffResponse) {
     use base64::Engine as _;
-    use serve::state_handoff::{Operation, Request};
-    let error = |status, code| (status, session_error(code));
-    let Some(cap) = s.handoff_cap else { return error("404 Not Found", "state_handoff_disabled") };
-    let request = match Request::parse(operation, body, cap) {
-        Ok(v) => v,
-        Err(_) => return error("400 Bad Request", "invalid_state_handoff_request"),
+    use serve::state_handoff::{BINARY_PROTOCOL, BinaryMetadata, Operation, Request};
+    use StateHandoffResponse::{Binary, Json};
+    let error = |status, code| (status, Json(session_error(code)));
+    let Some(limits) = s.handoff_cap else { return error("404 Not Found", "state_handoff_disabled") };
+    let (request, binary_payload) = if operation == Operation::ImportBinary {
+        match BinaryMetadata::parse(body, limits.binary) {
+            Ok((meta, payload)) => (meta.request(), Some(payload)),
+            Err(_) => return error("400 Bad Request", "invalid_state_handoff_request"),
+        }
+    } else {
+        match Request::parse(operation, body, limits.json) {
+            Ok(v) => (v, None),
+            Err(_) => return error("400 Bad Request", "invalid_state_handoff_request"),
+        }
     };
+    let cap = if matches!(operation, Operation::ExportBinary | Operation::ImportBinary)
+        || request.transport.as_deref() == Some(BINARY_PROTOCOL) { limits.binary } else { limits.json };
     let fingerprint = {
         let st = s.stats.lock().unwrap();
         if st.handoff.is_none() { return error("501 Not Implemented", "state_handoff_unsupported"); }
@@ -7014,7 +7070,7 @@ fn state_handoff(l: &mut Loaded<'_>, s: &Serving, operation: serve::state_handof
     if request.layout_fingerprint.as_ref().is_some_and(|incoming| incoming != &layout) {
         return error("409 Conflict", "state_handoff_layout_mismatch");
     }
-    let result = (|| -> anyhow::Result<serde_json::Value> {
+    let result = (|| -> anyhow::Result<StateHandoffResponse> {
         // Only the administrator's non-session owner 0; a caller cannot provide or guess another owner ID.
         let owner = 0;
         let descriptor = |d| -> anyhow::Result<_> {
@@ -7024,24 +7080,34 @@ fn state_handoff(l: &mut Loaded<'_>, s: &Serving, operation: serve::state_handof
             Ok(value)
         };
         match operation {
-            Operation::Descriptor => descriptor(g.handoff_descriptor(0, owner, cap)?),
-            Operation::Export => {
+            Operation::Descriptor => Ok(Json(descriptor(g.handoff_descriptor(0, owner, cap)?)?)),
+            Operation::Export | Operation::ExportBinary => {
                 let prefix = request.prefix_sha256.as_deref().context("missing prefix")?;
-                let d = g.handoff_descriptor(0, owner, cap)?;
                 let bytes = g.export_handoff(0, owner, &layout, prefix, cap)?;
-                let mut value = descriptor(d)?;
-                value["state"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+                let response = if operation == Operation::ExportBinary {
+                    let meta = BinaryMetadata { model: l.name.clone(), model_fingerprint: fingerprint.clone(),
+                        layout_fingerprint: layout.clone(), prefix_sha256: prefix.into(), state_bytes: bytes.len() };
+                    Binary { header: meta.header(bytes.len(), cap)?, state: bytes }
+                } else {
+                    let mut value = descriptor(g.handoff_descriptor(0, owner, cap)?)?;
+                    value["state"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+                    Json(value)
+                };
                 s.stats.lock().unwrap().handoff_exports += 1;
-                Ok(value)
+                Ok(response)
             }
-            Operation::Import => {
-                let bytes = base64::engine::general_purpose::STANDARD.decode(request.state.as_deref().context("missing state")?)?;
+            Operation::Import | Operation::ImportBinary => {
+                let bytes = match binary_payload {
+                    Some(bytes) => std::borrow::Cow::Borrowed(bytes),
+                    None => std::borrow::Cow::Owned(base64::engine::general_purpose::STANDARD
+                        .decode(request.state.as_deref().context("missing state")?)?),
+                };
                 anyhow::ensure!(bytes.len() <= cap, "state exceeds cap");
                 let prefix = request.prefix_sha256.as_deref().context("missing prefix")?;
                 let n = g.import_handoff(owner, &layout, prefix, &bytes, cap)?;
                 s.stats.lock().unwrap().handoff_imports += 1;
-                Ok(json!({"imported_tokens": n, "model": l.name, "model_fingerprint": fingerprint,
-                    "layout_fingerprint": layout, "prefix_sha256": prefix}))
+                Ok(Json(json!({"imported_tokens": n, "model": l.name, "model_fingerprint": fingerprint,
+                    "layout_fingerprint": layout, "prefix_sha256": prefix})))
             }
             Operation::Prefill | Operation::Decode => {
                 let mut tokens = request.tokens.context("missing tokens")?;
@@ -7068,7 +7134,7 @@ fn state_handoff(l: &mut Loaded<'_>, s: &Serving, operation: serve::state_handof
                 if operation == Operation::Prefill {
                     let mut value = descriptor(g.handoff_descriptor(0, owner, cap)?)?;
                     value["reused_tokens"] = json!(reused);
-                    return Ok(value);
+                    return Ok(Json(value));
                 }
                 let generated = (|| -> anyhow::Result<serde_json::Value> {
                     anyhow::ensure!(reused == keep, "required prefix was not restored");
@@ -7080,7 +7146,7 @@ fn state_handoff(l: &mut Loaded<'_>, s: &Serving, operation: serve::state_handof
                         "text": l.tok.decode(&generated.token_ids).ok(), "finish_reason": generated.finish_reason}))
                 })();
                 if generated.is_err() { let _ = g.reset(); }
-                generated
+                generated.map(Json)
             }
         }
     })();
@@ -7106,7 +7172,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         Ok(write!(w, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(w))?)
     };
     // A malformed request gets a 400 (best effort: the client may be gone) and is still logged.
-    let serve::Request { method, path, host, auth, json, form, body, requested_model, received_at, parse_ms, mut session, .. } = match q {
+    let serve::Request { method, path, host, auth, json, binary_state, form, origin_present, body, requested_model,
+        received_at, parse_ms, mut session, handoff_hold: _handoff_hold, .. } = match q {
         Ok(q) => q,
         Err(err) => {
             let _ = send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
@@ -7121,11 +7188,13 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
     // With a key the check is not needed (a rebinding page has no key) and would refuse a reverse proxy's Host.
     // Claude Code adds `?beta=true`.
     let route = path.split('?').next().unwrap_or_default();
+    let handoff_operation = serve::state_handoff::route(route);
     let keys = s.keys.read().unwrap().clone();
     if !keys.any() && !serve::host_ok(&host, &s.addr, &s.allowed_hosts) { return send(&mut w, "403 Forbidden", json!({"error": {"message": "bad Host header: name this host with --allowed-hosts, or set --api-key", "type": "forbidden"}})); }
     // `/api/unload` also takes a form post or an empty body (a chat server's slash command), but only with a key:
     // without one, any web page could send that request from the browser of the person who runs the server.
-    if method == "POST" && !json && !(matches!(route, "/api/unload" | "/v1/models/unload" | "/models/unload") && keys.any() && (form || body.is_empty())) {
+    if method == "POST" && !json && handoff_operation != Some(serve::state_handoff::Operation::ImportBinary)
+        && !(matches!(route, "/api/unload" | "/v1/models/unload" | "/models/unload") && keys.any() && (form || body.is_empty())) {
         return send(&mut w, "415 Unsupported Media Type", json!({"error": {"message": "Content-Type must be application/json", "type": "invalid_request_error"}}));
     }
     let Some(who) = keys.who(&auth) else { return send(&mut w, "401 Unauthorized", json!({"error": {"message": "missing or wrong API key", "type": "invalid_api_key"}})) };
@@ -7146,15 +7215,29 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         && !serve::model_name_matches(want, Some(&model.name)) {
         return send(&mut w, "409 Conflict", json!({"error": {"code": "model_changed", "message": "model changed while the request was queued"}}));
     }
-    if let Some(operation) = serve::state_handoff::route(route) {
+    if let Some(operation) = handoff_operation {
         if method != "POST" || keys.admin.is_none() || !who.admin {
             return send(&mut w, "403 Forbidden", session_error("state_handoff_admin_required"));
         }
+        if origin_present || if operation == serve::state_handoff::Operation::ImportBinary { !binary_state } else { !json } {
+            return send(&mut w, "400 Bad Request", session_error("invalid_state_handoff_request"));
+        }
         if s.handoff_cap.is_none() { return send(&mut w, "404 Not Found", session_error("state_handoff_disabled")); }
         let Some(l) = l else { return send(&mut w, "503 Service Unavailable", session_error("no_model_loaded")); };
-        let (status, value) = state_handoff(l, s, operation, &body);
-        let response = value.to_string();
-        write!(&mut w, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len())?;
+        let (status, response) = state_handoff(l, s, operation, &body);
+        drop(body);
+        match response {
+            StateHandoffResponse::Json(value) => {
+                let response = value.to_string();
+                write!(&mut w, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len())?;
+            }
+            StateHandoffResponse::Binary { header, state } => {
+                write!(&mut w, "HTTP/1.1 {status}\r\nContent-Type: {}\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    serve::state_handoff::BINARY_MEDIA_TYPE, header.len() + state.len())?;
+                w.write_all(&header)?;
+                w.write_all(&state)?;
+            }
+        }
         return Ok(());
     }
     match (method.as_str(), route) {

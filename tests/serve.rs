@@ -2394,17 +2394,28 @@ impl HandoffServer {
         }
     }
     fn try_request(&self, method: &str, path: &str, key: &str, body: Option<&serde_json::Value>, origin: Option<&str>) -> Option<(u16, serde_json::Value)> {
-        use std::io::{Read, Write};
-        let mut c = std::net::TcpStream::connect(&self.addr).ok()?;
-        c.set_read_timeout(Some(std::time::Duration::from_secs(120))).unwrap();
         let body = body.map_or(String::new(), |v| v.to_string());
         let origin = origin.map_or(String::new(), |v| format!("Origin: {v}\r\n"));
-        write!(c, "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\n{origin}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", self.addr, body.len()).ok()?;
-        let mut answer = String::new();
-        c.read_to_string(&mut answer).ok()?;
-        let (header, body) = answer.split_once("\r\n\r\n")?;
+        let request = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\n{origin}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", self.addr, body.len());
+        let (status, _, body) = self.wire_request(request.as_bytes(), b"")?;
+        Some((status, serde_json::from_slice(&body).ok()?))
+    }
+    fn wire_request(&self, head: &[u8], body: &[u8]) -> Option<(u16, String, Vec<u8>)> {
+        use std::io::{Read, Write};
+        let mut c = std::net::TcpStream::connect(&self.addr).ok()?;
+        c.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        c.write_all(head).ok()?;
+        c.write_all(body).ok()?;
+        let mut answer = Vec::new();
+        c.read_to_end(&mut answer).ok()?;
+        let end = answer.windows(4).position(|b| b == b"\r\n\r\n")?;
+        let header = std::str::from_utf8(&answer[..end]).ok()?.to_owned();
         let status = header.split_whitespace().nth(1)?.parse().ok()?;
-        Some((status, serde_json::from_str(body).ok()?))
+        Some((status, header, answer.split_off(end + 4)))
+    }
+    fn binary_request(&self, path: &str, media_type: &str, body: &[u8]) -> (u16, String, Vec<u8>) {
+        let head = format!("POST /v1/kitt/state/{path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {HANDOFF_ADMIN}\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", self.addr, body.len());
+        self.wire_request(head.as_bytes(), body).expect("handoff response")
     }
     fn req(&self, method: &str, path: &str, key: &str, body: Option<&serde_json::Value>) -> (u16, serde_json::Value) {
         self.try_request(method, path, key, body, None).expect("server response")
@@ -2449,7 +2460,52 @@ fn state_handoff_auth_and_unsupported_cpu() {
 }
 
 #[test]
+fn state_handoff_binary_checks_headers_before_reading_the_body() {
+    use kitt_inference::serve::state_handoff::{BINARY_MEDIA_TYPE, BinaryMetadata};
+    use serde_json::json;
+    let state = TestState::new();
+    let model = state.0.join("tiny.gguf");
+    common::make_tokenized_qwen3(&model, 0);
+    let srv = HandoffServer::start(Some(&model), false);
+    let (_, props) = srv.req("GET", "/props", HANDOFF_ADMIN, None);
+    let headers = |key, ty, extra| format!("POST /v1/kitt/state/import-binary HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {key}\r\nContent-Type: {ty}\r\n{extra}\r\n", srv.addr);
+    let header_status = |key, media, extra| srv.wire_request(headers(key, media, extra).as_bytes(), b"").expect("early response without body").0;
+    assert_eq!(header_status("wrong", BINARY_MEDIA_TYPE, "Content-Length: 100000\r\n"), 401);
+    assert_eq!(header_status(HANDOFF_CUSTOMER, BINARY_MEDIA_TYPE, "Content-Length: 100000\r\n"), 401);
+    assert_eq!(header_status(HANDOFF_ADMIN, BINARY_MEDIA_TYPE, "Origin: https://other.invalid\r\nOrigin:\r\nContent-Length: 100000\r\n"), 400);
+    assert_eq!(header_status(HANDOFF_ADMIN, "application/json", "Content-Length: 100000\r\n"), 400);
+    assert_eq!(header_status(HANDOFF_ADMIN, BINARY_MEDIA_TYPE, "Content-Encoding: gzip\r\nContent-Length: 100000\r\n"), 400);
+    assert_eq!(header_status(HANDOFF_ADMIN, BINARY_MEDIA_TYPE, "Transfer-Encoding: chunked\r\n"), 400);
+    assert_eq!(header_status(HANDOFF_ADMIN, BINARY_MEDIA_TYPE, "Content-Length: 9999999\r\n"), 413);
+    let (status, head, bytes) = srv.binary_request("import-binary", BINARY_MEDIA_TYPE, b"not a binary state envelope");
+    assert_eq!(status, 400);
+    assert!(head.contains("Cache-Control: no-store"));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"]["code"], "invalid_state_handoff_request");
+    let state = b"KITTPC02\x01";
+    let metadata = BinaryMetadata {
+        model: "tiny".into(), model_fingerprint: props["model_fingerprint"].as_str().unwrap().into(),
+        layout_fingerprint: "a".repeat(64), prefix_sha256: "b".repeat(64), state_bytes: state.len(),
+    };
+    let mut packet = metadata.header(state.len(), 1024).unwrap();
+    packet.extend_from_slice(state);
+    assert_eq!(srv.binary_request("import-binary", BINARY_MEDIA_TYPE, &packet).0, 501);
+    let pull = json!({"model":"tiny", "model_fingerprint":props["model_fingerprint"],"slot":0,
+        "layout_fingerprint":"a".repeat(64), "prefix_sha256":"b".repeat(64)});
+    assert_eq!(srv.req("POST", "/v1/kitt/state/export-binary", HANDOFF_ADMIN, Some(&pull)).0, 501);
+}
+
+#[test]
 fn state_handoff_gpu_prefill_export_import_decode_parity() {
+    state_handoff_gpu_parity(false);
+}
+
+#[test]
+fn state_handoff_gpu_binary_prefill_export_import_decode_parity() {
+    state_handoff_gpu_parity(true);
+}
+
+fn state_handoff_gpu_parity(binary: bool) {
+    use kitt_inference::serve::state_handoff::{BINARY_MEDIA_TYPE, BINARY_PROTOCOL, BinaryMetadata};
     use serde_json::json;
     if !std::env::var("KITT_INFERENCE_TEST_BACKENDS").is_ok_and(|b| b.split(',').any(|v| v.trim() == "cuda")) {
         eprintln!("SKIP: CUDA backend not selected");
@@ -2467,14 +2523,33 @@ fn state_handoff_gpu_prefill_export_import_decode_parity() {
     let mut prefill = common.clone();
     prefill["tokens"] = json!([1,2,3]);
     prefill["anchor"] = json!(4);
+    if binary {
+        assert_eq!(props["kitt_state_handoff"]["binary_transport"], BINARY_PROTOCOL);
+        prefill["transport"] = json!(BINARY_PROTOCOL);
+    }
     let (status, saved) = source.req("POST", "/v1/kitt/state/prefill", HANDOFF_ADMIN, Some(&prefill));
     assert_eq!(status, 200, "{saved}");
     assert_eq!(saved["tokens"], 3);
     let mut pull = common.clone();
     pull["prefix_sha256"] = saved["prefix_sha256"].clone();
-    let (status, packet) = source.req("POST", "/v1/kitt/state/export", HANDOFF_ADMIN, Some(&pull));
-    assert_eq!(status, 200);
+    let (packet, legacy) = if binary {
+        let (status, headers, packet) = source.binary_request("export-binary", "application/json", &serde_json::to_vec(&pull).unwrap());
+        assert_eq!(status, 200);
+        assert!(headers.contains(&format!("Content-Type: {BINARY_MEDIA_TYPE}")));
+        assert!(headers.contains(&format!("Content-Length: {}", packet.len())));
+        assert!(headers.contains("Cache-Control: no-store"));
+        let (meta, state) = BinaryMetadata::parse(&packet, 32 << 20).unwrap();
+        assert_eq!(meta.state_bytes, saved["state_bytes"].as_u64().unwrap() as usize);
+        assert_eq!(meta.prefix_sha256, saved["prefix_sha256"].as_str().unwrap());
+        assert!(state.starts_with(b"KITTPC02"));
+        (packet, serde_json::Value::Null)
+    } else {
+        let (status, legacy) = source.req("POST", "/v1/kitt/state/export", HANDOFF_ADMIN, Some(&pull));
+        assert_eq!(status, 200);
+        (Vec::new(), legacy)
+    };
     let mut decode = prefill.clone();
+    decode.as_object_mut().unwrap().remove("transport");
     decode["prefix_sha256"] = saved["prefix_sha256"].clone();
     decode["max_tokens"] = json!(4);
     let (status, reference) = source.req("POST", "/v1/kitt/state/decode", HANDOFF_ADMIN, Some(&decode));
@@ -2485,10 +2560,19 @@ fn state_handoff_gpu_prefill_export_import_decode_parity() {
     let dest = HandoffServer::start(Some(&model), true);
     let (status, response) = dest.req("POST", "/v1/kitt/state/decode", HANDOFF_ADMIN, Some(&decode));
     assert_eq!(status, 409, "{response}"); // no cold fallback
-    let mut push = pull.clone();
-    push.as_object_mut().unwrap().remove("slot");
-    push["state"] = packet["state"].clone();
-    let (status, response) = dest.req("POST", "/v1/kitt/state/import", HANDOFF_ADMIN, Some(&push));
+    let (status, response) = if binary {
+        let mut corrupt = packet.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert_eq!(dest.binary_request("import-binary", BINARY_MEDIA_TYPE, &corrupt).0, 409);
+        assert_eq!(dest.req("POST", "/v1/kitt/state/decode", HANDOFF_ADMIN, Some(&decode)).0, 409);
+        let (status, _, response) = dest.binary_request("import-binary", BINARY_MEDIA_TYPE, &packet);
+        (status, serde_json::from_slice(&response).unwrap())
+    } else {
+        let mut push = pull.clone();
+        push.as_object_mut().unwrap().remove("slot");
+        push["state"] = legacy["state"].clone();
+        dest.req("POST", "/v1/kitt/state/import", HANDOFF_ADMIN, Some(&push))
+    };
     assert_eq!(status, 200, "{response}");
     assert_eq!(response["imported_tokens"], 3);
     let mut wrong = decode.clone();

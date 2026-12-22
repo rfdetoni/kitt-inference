@@ -94,6 +94,7 @@ mod host_share;
 mod prefill;
 pub mod pf_prof;
 pub mod rpc;
+mod xkv;
 
 use host_share::{HOST_BLOCKS, HostShare};
 
@@ -3532,6 +3533,18 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
+    fn checkpoint_identity(&self) -> &str {
+        self.checkpoint_identity.get_or_init(|| crate::xkv_layout::checkpoint_digest(self.m))
+    }
+
+    /// The physical layout used by a cold reference. Does not require an
+    /// enabled state-transfer budget, and never enables state transfer.
+    pub fn reference_layout_fingerprint(&self) -> anyhow::Result<String> {
+        ensure!(self.slots().max(1) == 1 && self.tail().mtp.is_none(),
+            "reference layout fingerprint requires one slot and no draft head");
+        self.prompt_cache_fingerprint()
+    }
+
     fn prompt_cache_fingerprint(&self) -> anyhow::Result<String> {
         // Only state represented by Parked may be saved. External draft
         // state, adapters and RPC worker state require an explicit portable
@@ -3540,16 +3553,7 @@ impl<'a> GpuModel<'a> {
             && self.tail().dflash.is_none() && self.tail().ext_draft.is_none()
             && self.tail().drafts_off.is_none() && self.m.draft_model.is_none(),
             "portable prompt-cache identity is unavailable for this state configuration");
-        let checkpoint = self.checkpoint_identity.get_or_init(|| {
-            let mut h = crate::identity::Sha256::new();
-            h.update(b"kitt-checkpoint/1");
-            self.m.w.g.hash_checkpoint(&mut h);
-            if let Some(aux) = self.m.w.aux_g {
-                h.update(b"aux");
-                aux.hash_checkpoint(&mut h);
-            } else { h.update(b"no-aux"); }
-            h.finish_hex()
-        });
+        let checkpoint = self.checkpoint_identity();
         let mut h = crate::identity::Sha256::new();
         h.update(b"kitt-local-cache/2");
         h.update(checkpoint.as_bytes());
@@ -3845,6 +3849,11 @@ impl<'a> GpuModel<'a> {
         let mut entries = self.decode_cache_entries(payload, payload.len(), Some(prefix_sha256))?;
         let mut pk = entries.pop().context("handoff contains no state")?;
         pk.owner = owner;
+        self.publish_handoff(pk)
+    }
+
+    fn publish_handoff(&mut self, pk: Parked) -> anyhow::Result<usize> {
+        let owner = pk.owner;
         // Never replace a locally computed matching or longer prefix with a
         // transferred state. Keep existing cache contents until decode finishes.
         ensure!(!self.parked.iter().any(|p| p.owner == owner && p.ids.starts_with(&pk.ids)
@@ -6523,6 +6532,54 @@ mod tests {
         assert_eq!(reused, 4);
         assert_eq!(cold, warm);
         drop(target);
+        drop(m);
+        drop(g);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Opt in on a CUDA or HIP device, with default F16 KV settings.
+    /// This exercises native GPU staging across the canonical XKV1 wire.
+    #[test]
+    #[ignore = "requires a physical CUDA or HIP device in F16 mode"]
+    fn xkv_gpu_import_matches_independent_cold_greedy() {
+        use crate::{reference, xkv};
+        let dir = std::env::temp_dir().join(format!("kitt-xkv-gpu-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let mut source = GpuModel::load(&m, test_device("xkv_source").expect("XKV GPU unavailable"), 128, 16, 0, 0).unwrap();
+        source.cache_ram = 64 << 20;
+        let req = reference::Request { prompt: vec![1, 2, 3, 4, 5], max_tokens: 8 };
+        let cap = 1 << 20;
+        let vocab = m.cfg.n_vocab;
+        let fingerprint = "0xdeadbeef01234567"; // Raw GGUF fixture has no tokenizer.
+        let prefix = super::handoff_prefix_sha256(&req.prompt);
+        let logits = source.prefill_xkv(&req.prompt, cap).unwrap();
+        let next_token = crate::ops::argmax(&logits) as u32;
+        let state = source.export_xkv("", fingerprint, &prefix, next_token, cap).unwrap();
+        let mut bytes = Vec::new();
+        xkv::write(&mut bytes, &state, xkv::Limits::default()).unwrap();
+        drop(source);
+        let mut target = GpuModel::load(&m, test_device("xkv_target").expect("XKV GPU unavailable"), 128, 16, 0, 0).unwrap();
+        target.cache_ram = 64 << 20;
+        let parse = || xkv::read(bytes.as_slice(), xkv::Limits::default()).unwrap();
+        assert!(target.import_xkv("", fingerprint, "wrong", parse(), cap).is_err());
+        assert!(target.parked.is_empty());
+        let restored = target.import_xkv("", fingerprint, &prefix, parse(), cap).unwrap();
+        let mut prompt = req.prompt.clone();
+        prompt.push(restored.next_token);
+        let (logits, reused) = target.prefill_cached(&prompt, 0, restored.tokens).unwrap();
+        assert_eq!(reused, req.prompt.len());
+        let tail = reference::decode_from_logits(logits, req.max_tokens - 1, vocab, &[], |token| target.step(token)).unwrap();
+        let mut actual = vec![restored.next_token];
+        actual.extend(tail.token_ids);
+        drop(target);
+        let mut cold = GpuModel::load(&m, test_device("xkv_cold").expect("XKV GPU unavailable"), 128, 16, 0, 0).unwrap();
+        let expected = reference::generate(&req, vocab, &[], |token| cold.step(token)).unwrap();
+        assert_eq!(actual, expected.token_ids);
+        drop(cold);
         drop(m);
         drop(g);
         std::fs::remove_dir_all(&dir).ok();

@@ -83,4 +83,5 @@ Transfer only if measured prefill savings exceed export + transfer + import +
 queue cost. A 7.5 GB state alone has a theoretical lower bound of 60 s on a
 1 Gbit/s link, even before serialization. Keeping a warm session on one engine
 is often cheaper. Validate on the actual pair before deploying; support for
-cross-engine XKV1, other NPU backends and GPU parity is not certified.
+the full cross-engine XKV1 contract, other NPU backends and GPU parity is not certified.
+See [experimental offline XKV1](XKV.md) for the bounded dense-f16 Qwen3 reader, writer and explicitly verified import path.

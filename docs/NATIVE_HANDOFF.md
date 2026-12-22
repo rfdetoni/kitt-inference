@@ -23,9 +23,10 @@ See [protocol fields and bounds](STATE_HANDOFF.md) for the wire contract.
 - Read the loaded capability from `/props` (`kitt_state_handoff`) or the model
   entry in the partial OECP discovery. A null/absent capability is unsupported.
   Compare full checkpoint/layout fingerprints as well as model identity. The
-  HTTP transport has a bounded JSON/base64 payload cap, reduced by configured
-  body size and measured host-memory headroom. A transfer that does not fit is
-  refused, not silently truncated or recomputed via another provider.
+  HTTP transport negotiates a bounded binary frame when both peers support it,
+  and otherwise uses the legacy JSON/base64 format. The cap is constrained by
+  configured body size and measured host-memory headroom. A transfer that does
+  not fit is refused, not truncated or recomputed via another provider.
 
 The Agent CLI's explicit `kitt inference placement` command compares measured
 source compute, target replay, serialized network transfer and fixed overhead;

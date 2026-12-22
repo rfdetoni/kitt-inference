@@ -55,6 +55,7 @@ pub struct Gguf {
     pub tensors: BTreeMap<String, TensorInfo>,
     /// Each shard's map and data offset (one entry unless the model is split).
     files: Vec<(Map, usize)>,
+    standalone_checkpoint_identity: std::sync::OnceLock<String>,
     /// Optional background sequential reader for `STRATA_PRELOAD_PLE=1`, cancelled non-blockingly on drop.
     ple_preload: Option<PlePreload>,
     /// Active / deferred background page-cache preload handles, cancelled non-blockingly on drop.
@@ -186,6 +187,18 @@ impl Gguf {
             h.update(&(bytes.len() as u64).to_le_bytes());
             h.update(bytes);
         }
+    }
+
+    /// Cached only after the full set of shards has been opened. Includes
+    /// all bytes of each mapped file and matches the no-aux KITT cache identity.
+    pub(crate) fn standalone_checkpoint_identity(&self) -> &str {
+        self.standalone_checkpoint_identity.get_or_init(|| {
+            let mut h = crate::identity::Sha256::new();
+            h.update(b"kitt-checkpoint/1");
+            self.hash_checkpoint(&mut h);
+            h.update(b"no-aux");
+            h.finish_hex()
+        })
     }
 
     /// Open a GGUF; for a split model (`split.count` > 1), pass the `-00001-of-0000N` shard and the others are
@@ -513,7 +526,7 @@ impl Gguf {
         if use_arena {
             mmap.0 = Bytes::Anon(read_anon(&f, mmap.0.len(), path)?);
         }
-        Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)], ple_preload: None, preloads: std::sync::Mutex::new(preload_state) })
+        Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)], standalone_checkpoint_identity: Default::default(), ple_preload: None, preloads: std::sync::Mutex::new(preload_state) })
     }
 
     pub fn get(&self, key: &str) -> anyhow::Result<&Value> {
@@ -1247,7 +1260,7 @@ mod tests {
         ].into_iter().map(|(name, dims)| {
             (name.into(), TensorInfo { name: name.into(), dims, ty: 0, offset: 0, file: 0 })
         }).collect();
-        let mut gguf = Gguf { moe: MoeOptions::default(), meta, tensors, files: Vec::new(), ple_preload: None, preloads: std::sync::Mutex::new(PreloadState::default()) };
+        let mut gguf = Gguf { moe: MoeOptions::default(), meta, tensors, files: Vec::new(), standalone_checkpoint_identity: Default::default(), ple_preload: None, preloads: std::sync::Mutex::new(PreloadState::default()) };
         assert!(ModelConfig::from_gguf(&gguf).is_ok());
 
         let bias = gguf.tensors.get_mut(BIAS).unwrap();

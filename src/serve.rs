@@ -17,6 +17,10 @@ pub struct Request {
     pub host: String,
     pub auth: String,
     pub json: bool,
+    /// Exact native binary handoff media type; no content encoding.
+    pub binary_state: bool,
+    /// Admission for an authorized bulk handoff, held until this request is dropped.
+    pub handoff_hold: Option<Hold>,
     /// `application/x-www-form-urlencoded`.
     pub form: bool,
     /// A reverse proxy's header is present (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`): the peer address is the
@@ -24,6 +28,7 @@ pub struct Request {
     pub proxied: bool,
     /// `Origin` and `Access-Control-Request-Headers`, for `--cors-origin`.
     pub origin: String,
+    pub origin_present: bool,
     pub cors_headers: String,
     pub body: Vec<u8>,
     /// Validated model name retained for a second check by the model owner.
@@ -118,6 +123,19 @@ pub fn read_request_with(r: &mut impl BufRead, big: &dyn Fn(&Request) -> bool) -
 /// [`read_request_with`] with a caller-supplied default body cap (`max_body`, from `--max-body`). Saved chats and
 /// sandbox files keep at least 256 MiB and 48 MiB when `big` passes.
 pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(&Request) -> bool) -> anyhow::Result<Request> {
+    read_request_bounded(r, |q, _| Ok(match q.path.split('?').next().unwrap_or_default() {
+        "/api/chat" if q.method == "POST" && big(q) => max_body.max(256 << 20),
+        "/api/sandbox/file" if q.method == "POST" && big(q) => max_body.max(48 << 20),
+        _ => max_body,
+    }))
+}
+
+/// Authorize headers and set the byte budget before consuming the body.
+/// The callback's length is Some only with a single explicit Content-Length.
+pub fn read_request_bounded(
+    r: &mut impl BufRead,
+    body_limit: impl FnOnce(&mut Request, Option<usize>) -> anyhow::Result<usize>,
+) -> anyhow::Result<Request> {
     let received_at = std::time::Instant::now();
     let mut h = r.take(64 << 10);
     let mut line = String::new();
@@ -131,8 +149,9 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
         && matches!(it.next(), Some("HTTP/1.0" | "HTTP/1.1")) && it.next().is_none(), "bad request line");
     let (mut len, mut host, mut auth, mut json, mut form, mut proxied, mut chunked) = (0, String::new(), String::new(), false, false, false, false);
     let mut has_length = false;
-    let (mut has_host, mut has_auth) = (false, false);
+    let (mut has_host, mut has_auth, mut has_content_type) = (false, false, false);
     let (mut origin, mut cors_headers) = (String::new(), String::new());
+    let (mut binary_state, mut content_encoding, mut origin_present) = (false, false, false);
     loop {
         line.clear();
         if h.read_line(&mut line)? == 0 || !line.ends_with("\r\n") { bail!("headers cut off or too long"); }
@@ -170,27 +189,26 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
                 auth = format!("Bearer {v}");
             }
             "content-type" => {
+                anyhow::ensure!(!has_content_type, "ambiguous Content-Type");
+                has_content_type = true;
                 let ty = v.split(';').next().unwrap_or_default().trim();
                 json = ty.eq_ignore_ascii_case("application/json");
                 form = ty.eq_ignore_ascii_case("application/x-www-form-urlencoded");
+                binary_state = v.eq_ignore_ascii_case(state_handoff::BINARY_MEDIA_TYPE);
             }
+            "content-encoding" => content_encoding = true,
             "forwarded" | "x-real-ip" => proxied = true,
-            "origin" => origin = v.to_string(),
+            "origin" => { origin_present = true; origin = v.to_string(); }
             "access-control-request-headers" => cors_headers = v.to_string(),
             _ if k.starts_with("x-forwarded-") => proxied = true,
             _ => {}
         }
     }
-    // A saved chat holds its images, and a file for the sandbox may be 32 MB as base64: those two routes take more,
-    // but only from someone the guard lets in.
-    let mut q = Request { session: None, method, path, host, auth, json, form, proxied, origin, cors_headers, body: Vec::new(), requested_model: None, queued: None, received_at, parse_ms: 0.0 };
-    let max: usize = match q.path.split('?').next().unwrap_or_default() {
-        "/api/chat" if q.method == "POST" && big(&q) => max_body.max(256 << 20),
-        "/api/sandbox/file" if q.method == "POST" && big(&q) => max_body.max(48 << 20),
-        _ => max_body,
-    };
-    // Never sized up front: memory follows the bytes that arrive, not the size the client claims. A short body is
-    // still io's UnexpectedEof, the error `read_exact` gave.
+    let mut q = Request { session: None, method, path, host, auth, json, binary_state: binary_state && !content_encoding, handoff_hold: None,
+        form, proxied, origin, origin_present, cors_headers, body: Vec::new(), requested_model: None, queued: None, received_at, parse_ms: 0.0 };
+    let max = body_limit(&mut q, has_length.then_some(len))?;
+    // Except for an explicitly authenticated, fixed-length state upload,
+    // memory follows the bytes that arrive, not the size the client claims.
     let mut body = Vec::new();
     if chunked {
         // Each chunk: a hex size (extensions after ';' are ignored), CRLF, the bytes, CRLF. Size 0 ends the body;
@@ -219,6 +237,10 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
     } else {
         if len > max {
             return Err(BodyTooLarge { size: Some(len), limit: max, chunked: false, origin: q.origin }.into());
+        }
+        if q.binary_state && state_handoff::route(q.path.split('?').next().unwrap_or_default())
+            == Some(state_handoff::Operation::ImportBinary) {
+            body.try_reserve_exact(len).context("cannot reserve binary request body")?;
         }
         r.by_ref().take(len as u64).read_to_end(&mut body)?;
         if body.len() != len { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "body cut off").into()); }
