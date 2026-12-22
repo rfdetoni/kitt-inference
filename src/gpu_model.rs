@@ -364,20 +364,20 @@ struct DFlashConv {
     proj: GpuTensor,
 }
 
-struct DFlash2Selector {
+struct DFlash2Selector<'a> {
     hidden_proj: GpuTensor,
     h_proj: Buf,
-    pred_raw: Vec<u8>,
+    pred_raw: &'a [u8],
     pred_ty: GgmlType,
-    succ_raw: Vec<u8>,
+    succ_raw: &'a [u8],
     succ_ty: GgmlType,
     rank: usize,
     top_k: usize,
 }
 
-struct DSparkMarkov {
+struct DSparkMarkov<'a> {
     w1_ty: GgmlType,
-    w1_raw: Vec<u8>,
+    w1_raw: &'a [u8],
     w2: GpuTensor,
     rank: usize,
     w1buf: Buf,
@@ -389,7 +389,7 @@ struct DSparkMarkov {
     conf: Option<(Vec<f32>, f32)>,
 }
 
-impl DFlash2Selector {
+impl DFlash2Selector<'_> {
     fn dequant_codebook_row(raw: &[u8], ty: GgmlType, tok: u32, rank: usize, dst: &mut [f32]) {
         let rb = ty.row_bytes(rank as u64);
         let off = tok as usize * rb;
@@ -430,7 +430,7 @@ impl DFlash2Selector {
 
         for pos in 0..k_eff {
             let row_cands = &topk[pos * k_top..(pos + 1) * k_top];
-            Self::dequant_codebook_row(&self.pred_raw, self.pred_ty, pred, rank, pred_vec);
+            Self::dequant_codebook_row(self.pred_raw, self.pred_ty, pred, rank, pred_vec);
             let hp = &h_proj[pos * rank..(pos + 1) * rank];
             for r in 0..rank {
                 q_vec[r] = pred_vec[r] * hp[r];
@@ -440,7 +440,7 @@ impl DFlash2Selector {
             for (j, &(idx_u32, u)) in row_cands.iter().enumerate() {
                 let idx = idx_u32 as usize;
                 let tok_id = short_ids.map_or(idx_u32, |ids| ids[idx]);
-                Self::dequant_codebook_row(&self.succ_raw, self.succ_ty, tok_id, rank, succ_vec);
+                Self::dequant_codebook_row(self.succ_raw, self.succ_ty, tok_id, rank, succ_vec);
                 let dot: f32 = q_vec.iter().zip(succ_vec.iter()).map(|(&a, &b)| a * b).sum();
                 let s = u * out_mult + dot;
                 scores[j] = s;
@@ -503,7 +503,7 @@ impl DFlash2Selector {
                 row_cands.select_nth_unstable_by(k_top - 1, |a, b| b.1.total_cmp(&a.1));
                 row_cands.truncate(k_top);
             }
-            Self::dequant_codebook_row(&self.pred_raw, self.pred_ty, pred, rank, &mut pred_vec);
+            Self::dequant_codebook_row(self.pred_raw, self.pred_ty, pred, rank, &mut pred_vec);
             let hp = &h_proj[pos * rank..(pos + 1) * rank];
             for r in 0..rank {
                 q_vec[r] = pred_vec[r] * hp[r];
@@ -512,7 +512,7 @@ impl DFlash2Selector {
             let mut best_s = f32::NEG_INFINITY;
             for (j, &(idx, u)) in row_cands.iter().enumerate() {
                 let tok_id = short_ids.map_or(idx as u32, |ids| ids[idx]);
-                Self::dequant_codebook_row(&self.succ_raw, self.succ_ty, tok_id, rank, &mut succ_vec);
+                Self::dequant_codebook_row(self.succ_raw, self.succ_ty, tok_id, rank, &mut succ_vec);
                 let dot: f32 = q_vec.iter().zip(&succ_vec).map(|(&a, &b)| a * b).sum();
                 let s = u * out_mult + dot;
                 scores[j] = s;
@@ -565,7 +565,7 @@ struct DFlashLayer {
 }
 
 /// Standalone DFlash parallel block-diffusion draft model GPU weights, KV cache, and scratch.
-struct DFlashGpu {
+struct DFlashGpu<'a> {
     cfg: crate::config::DFlashConfig,
     fc: GpuTensor,
     hidden_norm: GpuTensor,
@@ -594,8 +594,8 @@ struct DFlashGpu {
     ctx_step: Buf,
     step_swa: Buf,
     step_full: Buf,
-    selector: Option<DFlash2Selector>,
-    markov: Option<DSparkMarkov>,
+    selector: Option<DFlash2Selector<'a>>,
+    markov: Option<DSparkMarkov<'a>>,
     /// Number of verified target tokens already committed into `layers[*].kc/vc`.
     pos: usize,
     /// Number of verified target rows (`0..=TMAX`) in `th` waiting to be committed to `layers[*].kc/vc`.
@@ -971,12 +971,12 @@ pub struct GpuModel<'a> {
     bt: Option<Batch>,
     mtp: Option<MtpHead>,
     /// Standalone DFlash parallel block-diffusion draft model (loaded via `--draft-model`).
-    dflash: Option<DFlashGpu>,
+    dflash: Option<DFlashGpu<'a>>,
     /// Standalone external causal LM draft model (e.g. `nvidia/Qwen3.5-4B-Qwen3.8-27B-Draft`, loaded via `--draft-model`).
     ext_draft: Option<Box<GpuModel<'a>>>,
     ext_draft_pend: Vec<u32>,
     /// The drafters an image prompt set aside (`prefill_image_with`); the next text prompt takes them back.
-    drafts_off: Option<(Option<MtpHead>, Option<DFlashGpu>, Option<Box<GpuModel<'a>>>)>,
+    drafts_off: Option<(Option<MtpHead>, Option<DFlashGpu<'a>>, Option<Box<GpuModel<'a>>>)>,
     mhc_ones: Option<Buf>,
     /// Gyro files (`config::Hadamard`): the signs of a hidden row and of an expert's inner row, as floats.
     hada: Option<[Buf; 3]>,
@@ -1658,7 +1658,7 @@ impl<'a> GpuModel<'a> {
                     };
                     Some(DSparkMarkov {
                         w1_ty: w1t.ty,
-                        w1_raw: w1t.data.to_vec(),
+                        w1_raw: w1t.data,
                         w2: up("dflash.markov_w2.weight")?,
                         rank,
                         w1buf: gpu.zeros::<f32>(rank)?,
@@ -1677,9 +1677,9 @@ impl<'a> GpuModel<'a> {
                     Some(DFlash2Selector {
                         hidden_proj: up("dflash.selector.hidden_proj.weight")?,
                         h_proj: gpu.zeros::<f32>(TMAX * dc.selector_rank)?,
-                        pred_raw: pt.data.to_vec(),
+                        pred_raw: pt.data,
                         pred_ty: pt.ty,
-                        succ_raw: st.data.to_vec(),
+                        succ_raw: st.data,
                         succ_ty: st.ty,
                         rank: dc.selector_rank,
                         top_k: dc.selector_top_k.max(1),

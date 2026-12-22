@@ -7734,7 +7734,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let mut cached = 0;
             let mut k = 0;  // tokens decoded
             let mut hold = Hold::new(tools, req.stop);
-            if tpl == Template::MiniCpm5 { hold = hold.tagged(tpl.call_tag()); }
+            if tpl == Template::MiniCpm5 || muse { hold = hold.tagged(tpl.call_tag()); }
             let mut streamed = Vec::new();  // the tool-call arguments a stream has sent
             // A prompt that ends in an open think block makes the reply start with reasoning, up to `</think>`.
             let think_open = canonical_meta.as_ref().map_or_else(|| prompt.trim_end().ends_with("<think>"), |p| p.0);
@@ -7820,7 +7820,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 let think_cap = Some((think_open, req.thinking_budget.unwrap_or(e.thinking_budget), tpl.think_close_newlines()));
                 let result = decode(r, tok, e.mtp() > 0, &mut smp, logits, n, if muse { None } else { think_cap }, &mut |raw| {
                     let normalized;
-                    let t = if muse { normalized = muse_output.push(raw, &req.tools, false)?; &normalized } else { raw };
+                    let t = if muse { normalized = muse_output.push(raw, if tools { &req.tools } else { &[] }, false)?; &normalized } else { raw };
                     s.stats.lock().unwrap().live_tokens += 1;
                     // A client that left stops the reply (a stream notices on the next write; held text writes nothing).
                     k += 1;
@@ -7854,7 +7854,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     Ok(hold.stopped)
                 })?;
                 if muse && !hold.stopped {
-                    let tail = muse_output.push("", &req.tools, true)?;
+                    let tail = muse_output.push("", if tools { &req.tools } else { &[] }, true)?;
                     let t = hold.push(&tail);
                     if req.stream && !t.is_empty() {
                         if anth { blocks.feed(&mut w, t)?; } else if resp { rstream.feed(&mut w, t)?; }
@@ -7937,7 +7937,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 (false, None)
             };
             let unsent_text = match &calls {
-                Some((content, _)) if tpl == Template::MiniCpm5 => hold.rest_of(content),
+                Some((content, _)) if tpl == Template::MiniCpm5 || muse => hold.rest_of(content),
                 Some(_) => "",
                 None => hold.rest(),
             };

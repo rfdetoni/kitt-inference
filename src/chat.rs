@@ -990,7 +990,7 @@ impl Template {
     }
 
     /// The text that starts a tool call in a reply.
-    pub fn call_tag(&self) -> &'static str { match self { Template::Ds => DS_CALLS, Template::MiniCpm5 => MINICPM5_CALL, _ => TAG } }
+    pub fn call_tag(&self) -> &'static str { match self { Template::Ds => DS_CALLS, Template::MiniCpm5 => MINICPM5_CALL, Template::Muse { .. } => crate::muse::CALL_TAG, _ => TAG } }
 
     /// Tool calls in a reply: the visible text and the name and arguments (JSON text) of each call.
     /// None when the reply has no call or a call is malformed; the reply then goes out as plain text.
@@ -1000,7 +1000,7 @@ impl Template {
         if let Template::MiniCpm5 = self { return minicpm5_calls(text, tools, false); }
         if let Template::Ds = self { return ds_calls(text); }
         if let Template::Flint = self { return flint_calls(text); }
-        if matches!(self, Template::Json { .. } | Template::Muse { .. }) { return parse_json_calls(text, false); }
+        if matches!(self, Template::Json { .. } | Template::Muse { .. }) { return parse_json_calls(text, false, self.call_tag()); }
         let start = text.find(TAG)?;
         let mut rest = &text[start..];
         let mut calls = Vec::new();
@@ -1018,7 +1018,7 @@ impl Template {
     pub fn finished_calls(&self, text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
         if let Template::MiniCpm5 = self { return minicpm5_calls(text, tools, true); }
         if matches!(self, Template::Ds | Template::Flint) { return None; }
-        if matches!(self, Template::Json { .. } | Template::Muse { .. }) { return parse_json_calls(text, true); }
+        if matches!(self, Template::Json { .. } | Template::Muse { .. }) { return parse_json_calls(text, true, self.call_tag()); }
         let end = text.rfind("</tool_call>")? + "</tool_call>".len();
         self.parse_calls(&text[..end], tools)
     }
@@ -1031,7 +1031,7 @@ impl Template {
         if let Template::MiniCpm5 = self { return self.finished_calls(text, tools).map_or_else(Vec::new, |(_, calls)| calls); }
         let mut out = Vec::new();
         if matches!(self, Template::Ds | Template::Flint) { return out; }
-        if matches!(self, Template::Json { .. } | Template::Muse { .. }) { return parse_json_calls(text, true).map_or(out, |(_, c)| c); }
+        if matches!(self, Template::Json { .. } | Template::Muse { .. }) { return parse_json_calls(text, true, self.call_tag()).map_or(out, |(_, c)| c); }
         let Some(start) = text.find(TAG) else { return out };
         let mut rest = &text[start..];
         while let Some(r) = rest.trim_start().strip_prefix(TAG) {
@@ -1048,7 +1048,7 @@ impl Template {
 
 /// A Jinja chat template (`--chat-template FILE`, `--jinja`), rendered with the context llama.cpp gives it. The prompt
 /// comes from it; tool calls and thinking still follow the family `Template` detected from the GGUF.
-pub struct Jinja { env: minijinja::Environment<'static>, name: String, bos: String, eos: String, add_bos: bool, muse: bool }
+pub struct Jinja { env: minijinja::Environment<'static>, name: String, bos: String, eos: String, add_bos: bool, muse: bool, flat_muse: Option<String> }
 
 impl Jinja {
     /// Compiles `src` (named `name` in errors) and renders a one-message chat with it, so that syntax and render
@@ -1074,7 +1074,13 @@ impl Jinja {
         env.add_filter("string", |v: Value| py(&v).map_or_else(|| v.to_string(), str::to_string));
         env.add_template_owned(name.to_string(), no_generation(&src)).map_err(|e| jinja_err(name, &e))?;
         let muse = matches!(Template::detect(Some(&src)), Template::Muse { .. });
-        let j = Jinja { env, name: name.into(), bos: bos.into(), eos: eos.into(), add_bos, muse };
+        let flat_muse = if muse { crate::muse::flat_example_template(&src) } else { None }
+            .and_then(|flat| {
+                let flat_name = format!("{name}#flat-muse");
+                env.add_template_owned(flat_name.clone(), no_generation(&flat)).ok()?;
+                Some(flat_name)
+            });
+        let j = Jinja { env, name: name.into(), bos: bos.into(), eos: eos.into(), add_bos, muse, flat_muse };
         j.render(&[Msg::new("user", "hi")], &[], true, false, None, true)?;
         Ok(j)
     }
@@ -1114,7 +1120,8 @@ impl Jinja {
         ];
         if !tools.is_empty() { ctx.push(("tools".into(), Json::Arr(tools.to_vec()))); }
         if let Some(e) = effort { ctx.push(("reasoning_effort".into(), s(e))); }
-        let out = self.env.get_template(&self.name).and_then(|t| t.render(jinja_value(&Json::Obj(ctx)))).map_err(|e| jinja_err(&self.name, &e))?;
+        let template = self.flat_muse.as_deref().filter(|_| crate::muse::flat_tools(tools)).unwrap_or(&self.name);
+        let out = self.env.get_template(template).and_then(|t| t.render(jinja_value(&Json::Obj(ctx)))).map_err(|e| jinja_err(&self.name, &e))?;
         Ok(if self.add_bos && !self.bos.is_empty() && !out.starts_with(&self.bos) { format!("{}{out}", self.bos) } else { out })
     }
 }
@@ -1271,16 +1278,25 @@ fn json_call_value(v: &Json) -> Option<(String, String)> {
     Some((name.to_string(), args.dump()))
 }
 
-fn parse_json_calls(text: &str, allow_trailing: bool) -> Option<(String, Vec<(String, String)>)> {
-    parse_after_think(text, "<think>", "</think>", |from| {
-        let start = from + text[from..].find(TAG)?;
+fn parse_json_calls(text: &str, allow_trailing: bool, tag: &str) -> Option<(String, Vec<(String, String)>)> {
+    let parse = |from| {
+        let start = from + text[from..].find(tag)?;
         let mut rest = &text[start..];
         let mut calls = Vec::new();
         let mut end = start;
+        let muse = tag == crate::muse::CALL_TAG;
+        let mut content = text[..start].to_string();
         loop {
-            rest = rest.trim_start();
-            if rest.is_empty() { break; }
-            let Some(after_open) = rest.strip_prefix(TAG) else {
+            if muse {
+                // Commentary between tool-channel frames is ordinary text, not another tool call.
+                let Some(next) = rest.find(tag) else { content.push_str(rest); break; };
+                content.push_str(&rest[..next]);
+                rest = &rest[next..];
+            } else {
+                rest = rest.trim_start();
+                if rest.is_empty() { break; }
+            }
+            let Some(after_open) = rest.strip_prefix(tag) else {
                 if allow_trailing { break; }
                 return None;
             };
@@ -1301,8 +1317,11 @@ fn parse_json_calls(text: &str, allow_trailing: bool) -> Option<(String, Vec<(St
             calls.push(call);
             rest = after_close;
         }
-        (!calls.is_empty()).then(|| (start, end, (text[..start].trim_end().to_string(), calls)))
-    })
+        (!calls.is_empty()).then(|| (start, end, (content.trim_end().to_string(), calls)))
+    };
+    // Muse boundaries are generated only after validating a complete tool-channel frame.
+    if tag == crate::muse::CALL_TAG { parse(0).map(|(_, _, value)| value) }
+    else { parse_after_think(text, "<think>", "</think>", parse) }
 }
 
 /// Opening tag of an XML tool parameter: standard `<parameter=key>` (`bare = false`), or tolerant `<key>`
@@ -1434,7 +1453,12 @@ impl Hold {
         if self.stopped { return ""; }
         self.text += piece;
         // A stop string starts in the unsent text: a tail that could start one is never sent.
-        if let Some(p) = self.stops.iter().filter_map(|s| self.text[from..].find(s.as_str())).min() {
+        // Muse emits already validated tool frames atomically. A textual stop inside the
+        // internal JSON must not truncate its arguments or expose its private boundary.
+        let searchable = if self.tag() == crate::muse::CALL_TAG && !self.no_tag {
+            self.text[from..].split(self.tag()).next().unwrap_or("")
+        } else { &self.text[from..] };
+        if let Some(p) = self.stops.iter().filter_map(|s| searchable.find(s.as_str())).min() {
             self.text.truncate(from + p);
             self.stopped = true;
         }

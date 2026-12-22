@@ -10,6 +10,16 @@ use crate::model::Model;
 use crate::weights::Prefetch;
 use super::pf_prof::{self, Pp};
 
+/// A phase holds one contiguous range per participating prompt; expand only
+/// the rows for the next forward rather than tripling the entire prompt.
+type PrefillRange<'a> = (usize, &'a [u32], std::ops::Range<usize>);
+
+fn prefill_phase_rows<'a>(phase: &'a [PrefillRange<'a>]) -> impl Iterator<Item = (usize, u32, bool)> + 'a {
+    phase.iter().flat_map(|(sl, tokens, range)| {
+        range.clone().map(|i| (*sl, tokens[i], i + 1 == tokens.len()))
+    })
+}
+
 /// What one part of a pipelined prefill hands the next: the chunk's `n` hidden-row values in `buf` (pinned, reused)
 /// or else in `xs`, and the PLE input.
 #[derive(Default)]
@@ -656,15 +666,22 @@ impl GpuModel<'_> {
             self.pos = n;
             let cut = if dense { [n, n, n] } else { [n, sys.max(n), keep.max(n)] };
             for (ph, w) in phases.iter_mut().zip([cut[0]..cut[1], cut[1]..cut[2], cut[2]..tokens.len()]) {
-                ph.extend(w.map(|i| (sl, tokens[i], i + 1 == tokens.len())));
+                if !w.is_empty() { ph.push((sl, tokens, w)); }
             }
             reused.push(n);
         }
         // The attention partials hold `cap` rows at ATT_SPLITS splits; short prompts need fewer splits a row.
         let splits = jobs.iter().map(|j| j.2.len()).max().unwrap().div_ceil(256).clamp(1, ATT_SPLITS);
         let (mut out, mut first) = (vec![], true);
-        for (p, rows) in phases.iter().enumerate() {
-            for ch in rows.chunks(max.min(cap * ATT_SPLITS / splits)) {
+        let chunk_rows = max.min(cap * ATT_SPLITS / splits);
+        anyhow::ensure!(chunk_rows > 0, "prefill_slots: empty batch row capacity");
+        let mut chunk = Vec::new();
+        for (p, ranges) in phases.iter().enumerate() {
+            let mut rows = prefill_phase_rows(ranges);
+            loop {
+                chunk.clear();
+                chunk.extend(rows.by_ref().take(chunk_rows));
+                if chunk.is_empty() { break; }
                 if !first {
                     let cur = self.cur;
                     let r = between(self);
@@ -672,12 +689,12 @@ impl GpuModel<'_> {
                     r?;
                 }
                 first = false;
-                out.extend(self.batch_rows(ch, false)?);
+                out.extend(self.batch_rows(&chunk, false)?);
             }
-            if rows.is_empty() || p == 2 { continue; }
+            if ranges.is_empty() || p == 2 { continue; }
             for &(sl, owner, tokens, sys, keep) in jobs {
                 let at = if p == 0 { sys } else { keep };
-                if !rows.iter().any(|r| r.0 == sl) { continue; }
+                if !ranges.iter().any(|r| r.0 == sl) { continue; }
                 self.use_slot(sl);
                 self.owner = owner;
                 anyhow::ensure!(self.pos == at, "prefill_slots: slot {sl} at {} after phase {p}, not {at}", self.pos);
@@ -1743,6 +1760,35 @@ impl GpuModel<'_> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn prefill_phase_stream_preserves_rows_and_chunk_boundaries() {
+        let prompts: [(&[u32], [usize; 4]); 3] = [
+            (&[10, 11, 12, 13, 14, 15], [1, 2, 4, 6]),
+            (&[21, 22, 23], [1, 1, 2, 3]),
+            (&[31, 32, 33, 34, 35, 36, 37], [4, 4, 4, 7]),
+        ];
+        for p in 0..3 {
+            let mut ranges = Vec::new();
+            let mut expected = Vec::new();
+            for (slot, (tokens, cuts)) in prompts.iter().enumerate() {
+                let range = cuts[p]..cuts[p + 1];
+                if !range.is_empty() { ranges.push((slot, *tokens, range.clone())); }
+                expected.extend(range.map(|i| (slot, tokens[i], i + 1 == tokens.len())));
+            }
+            for cap in 1..=8 {
+                let mut rows = super::prefill_phase_rows(&ranges);
+                let mut chunk = Vec::new();
+                for old_chunk in expected.chunks(cap) {
+                    chunk.clear();
+                    chunk.extend(rows.by_ref().take(cap));
+                    assert_eq!(chunk, old_chunk);
+                    assert!(chunk.len() <= cap);
+                }
+                assert_eq!(rows.next(), None);
+            }
+        }
+    }
     use super::{GpuModel, pack_expert_rows, split_cpu_experts};
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::gguf::Gguf;

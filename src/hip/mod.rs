@@ -1164,12 +1164,55 @@ fn compile_cached(rtc: &ffi::Rtc, src: &str, arch: &str, tag: &str) -> anyhow::R
     Ok(b)
 }
 
+/// Linux TTM bounds pinned GTT pages globally. The GTT usage counts existing allocations,
+/// so reserve 15% of the limit rather than applying a percentage independently to every request.
+#[cfg(any(test, target_os = "linux"))]
+fn ttm_room(limit: &str, page: usize, used: usize) -> Option<usize> {
+    let pages = limit.trim().parse::<usize>().ok()?;
+    if pages == 0 || page == 0 || !page.is_power_of_two() { return None; }
+    let bytes = pages.checked_mul(page)?;
+    Some((bytes / 100 * 85 + bytes % 100 * 85 / 100).saturating_sub(used))
+}
+
+#[cfg(target_os = "linux")]
+fn system_page_size() -> Option<usize> {
+    static SIZE: LazyLock<Option<usize>> = LazyLock::new(|| {
+        // AT_PAGESZ in the native ELF auxiliary vector. No assumption of a 4 KiB host page.
+        let raw = std::fs::read("/proc/self/auxv").ok()?;
+        let word = size_of::<usize>();
+        for pair in raw.chunks_exact(word * 2) {
+            let key = usize::from_ne_bytes(pair[..word].try_into().ok()?);
+            if key == 6 { return Some(usize::from_ne_bytes(pair[word..].try_into().ok()?)); }
+            if key == 0 { break; }
+        }
+        None
+    });
+    *SIZE
+}
+
+fn gtt_room(used: usize) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let limit = std::fs::read_to_string("/sys/module/ttm/parameters/pages_limit").ok()?;
+        // Count physical DRM cards (not connector/render aliases) so two GPUs do not share the same
+        // supposedly free pinned budget. A missing counter cannot reduce the known device usage.
+        let all_used = std::fs::read_dir("/sys/class/drm").ok().into_iter().flatten().flatten()
+            .filter(|e| e.file_name().to_str().and_then(|n| n.strip_prefix("card"))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+            .filter_map(|e| std::fs::read_to_string(e.path().join("device/mem_info_gtt_used")).ok()?.trim().parse::<usize>().ok())
+            .fold(0usize, usize::saturating_add);
+        ttm_room(&limit, system_page_size()?, used.max(all_used))
+    }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = used; None }
+}
+
 /// Free VRAM as the kernel driver counts it, for the amdgpu card at PCI address `bus`. When the runtime gives no
 /// address or no card has it, the card whose VRAM size is `total` (to 256 MiB; with two cards of one size that may be
 /// the other card). `hipMemGetInfo` counts only compute allocations, so the desktop and other graphics clients look
 /// free to it and a budget taken from it squeezes them out (the compositor then fails to pin its framebuffer).
 /// Vulkan's memory budget already counts them.
-fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
+fn drm_free(total: usize, bus: Option<&str>) -> Option<(usize, usize)> {
     static SHOWN_IGPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let read = |p: std::path::PathBuf| std::fs::read_to_string(p).ok()?.trim().parse::<usize>().ok();
     let free_where = |ours: &dyn Fn(&std::path::Path, usize) -> bool| std::fs::read_dir("/sys/class/drm").ok()?.flatten().find_map(|e| {
@@ -1180,17 +1223,17 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
         // from the GTT pool, which is system RAM. Free is then what GTT has left, capped by what the host can give.
         // MemAvailable counts the pages of the model this process maps, so a pool sized from it over-allocates by
         // that much; HIP.md says so where it explains the pool's placement.
-        if total > t + (1 << 30) && let (Some(gt), Some(gu)) = (read(dev.join("mem_info_gtt_total")), read(dev.join("mem_info_gtt_used"))) {
-            let avail = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| s.lines()
-                .find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse::<usize>().ok())).map_or(usize::MAX, |k| k << 10);
+        if total > t.saturating_add(1 << 30) && let (Some(gt), Some(gu)) = (read(dev.join("mem_info_gtt_total")), read(dev.join("mem_info_gtt_used"))) {
+            let avail = crate::memory::available_ram().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
+            let hard_cap = avail.min(gtt_room(gu).unwrap_or(usize::MAX));
             // Once per process: this runs on every mem_info, and the numbers are the load's, not each query's.
             if std::env::var_os("STRATA_VERBOSE").is_some() && !SHOWN_IGPU.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 crate::say!("hip: integrated GPU, runtime total {} MiB, carve-out {} MiB, GTT {} of {} MiB used, host available {} MiB",
                             total >> 20, t >> 20, gu >> 20, gt >> 20, avail >> 20);
             }
-            return Some(gt.saturating_sub(gu).min(avail));
+            return Some((gt.saturating_sub(gu), hard_cap));
         }
-        Some(t.saturating_sub(read(dev.join("mem_info_vram_used"))?))
+        Some((t.saturating_sub(read(dev.join("mem_info_vram_used"))?), usize::MAX))
     });
     let at_bus = |dev: &std::path::Path, _| bus.is_some_and(|b| std::fs::canonicalize(dev).ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase())).is_some_and(|n| n == b));
@@ -1245,6 +1288,14 @@ impl Gpu {
 /// stay coherent; otherwise the GPU is the only reader and the non-coherent allocation is used (with the portable,
 /// mapped one as the fallback for runtimes that reject the flag).
 fn alloc_host_buf(hip: &Arc<ffi::Hip>, bytes: usize, cpu_reads: bool) -> anyhow::Result<Buf> {
+    // Mapped cache allocations are infrequent. Serialize their headroom check and allocation
+    // to avoid concurrent requests racing past the same measured host/pinned budget.
+    static MAPPED_ALLOC: Mutex<()> = Mutex::new(());
+    let _guard = MAPPED_ALLOC.lock().map_err(|_| anyhow::anyhow!("HIP mapped allocation lock poisoned"))?;
+    let host = crate::memory::available_ram().and_then(|n| usize::try_from(n).ok());
+    let limit = gtt_room(0);
+    let room = host.unwrap_or(usize::MAX).min(limit.unwrap_or(usize::MAX));
+    anyhow::ensure!(bytes.max(1) <= room, "HIP mapped host allocation of {} MiB exceeds measured RAM/TTM headroom of {} MiB", bytes.div_ceil(1 << 20), room >> 20);
     let flags = if cpu_reads { ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED } else { ffi::HOST_MALLOC_NONCOHERENT };
     match host_malloc_buf(hip, bytes, flags) {
         Ok(b) => Ok(b),
@@ -1314,11 +1365,11 @@ impl Backend for Gpu {
     /// `STRATA_KV_HOST` on HIP: the K/V cache in pinned host memory mapped into the device address space, so the
     /// GPU kernels read it over PCIe and the VRAM it would take is free for experts. The CPU attention reads and
     /// writes this cache when the layer decodes on the CPU, so the pages stay CPU-coherent.
-    fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { alloc_host_buf(&self.hip, bytes, true) }
+    fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { self.use_dev(); alloc_host_buf(&self.hip, bytes, true) }
 
     /// A host cache only the GPU reads (a sparse layer's K/V): allocated non-coherent, which lets the GPU cache the
     /// pages and makes the scattered per-cell reads noticeably cheaper (gfx11: 433-461 -> 151-194 us a launch).
-    fn alloc_host_gpu_reads(&self, bytes: usize) -> anyhow::Result<Buf> { alloc_host_buf(&self.hip, bytes, false) }
+    fn alloc_host_gpu_reads(&self, bytes: usize) -> anyhow::Result<Buf> { self.use_dev(); alloc_host_buf(&self.hip, bytes, false) }
 
     /// `htod_on` the kernels' stream, or the copy queue inside `beside`: a copy inside it runs beside the kernels.
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
@@ -1394,7 +1445,7 @@ impl Backend for Gpu {
         // The driver's figure counts the desktop and other processes, which HIP's does not; it lags our own frees.
         // Our own recent frees are added back only with `--vram-margin`, whose floor needs the figure to be current.
         let back = if crate::backend::margin_floor() { self.freed.sum_at(std::time::Instant::now()) } else { 0 };
-        let drm = drm_free(total, self.pci.as_deref()).map(|d| d + back);
+        let drm = drm_free(total, self.pci.as_deref()).map(|(d, cap)| d.saturating_add(back).min(cap));
         Ok((free.min(drm.unwrap_or(usize::MAX)), total))
     }
 
@@ -3013,6 +3064,17 @@ mod tests {
     }
 
     #[test]
+    fn ttm_budget_preserves_usage_and_unknown_limits() {
+        assert_eq!(ttm_room("100\n", 4096, 0), Some(85 * 4096));
+        assert_eq!(ttm_room("100", 65536, 40 * 65536), Some(45 * 65536));
+        assert_eq!(ttm_room("100", 4096, 90 * 4096), Some(0));
+        assert_eq!(ttm_room("0", 4096, 0), None);
+        assert_eq!(ttm_room("invalid", 4096, 0), None);
+        assert_eq!(ttm_room("100", 3, 0), None);
+        assert_eq!(ttm_room(&usize::MAX.to_string(), 4096, 0), None);
+    }
+
+    #[test]
     fn drm_free_finds_the_device_by_its_pci_address() {
         let g = match Gpu::new(0) {
             Ok(g) => g,
@@ -3021,12 +3083,14 @@ mod tests {
         let Some(bus) = g.pci.clone() else { eprintln!("skipping: no PCI address from the runtime"); return };
         let (mut free, mut total) = (0usize, 0usize);
         g.hip.check(unsafe { (g.hip.mem_get_info)(&mut free, &mut total) }, "hipMemGetInfo").unwrap();
-        let drm = drm_free(total, Some(&bus)).unwrap_or_else(|| panic!("no amdgpu card at {bus} in /sys/class/drm"));
+        let (drm, cap) = drm_free(total, Some(&bus)).unwrap_or_else(|| panic!("no amdgpu card at {bus} in /sys/class/drm"));
+        let drm = drm.min(cap);
         eprintln!("{bus}: {:.2} GB free by the driver, {:.2} GB by HIP", drm as f64 / 1e9, free as f64 / 1e9);
         assert!(drm <= total);
         // The same card in another PCI function, which no card has: the size match finds the card.
         let other = format!("{}{}", &bus[..bus.len() - 1], if bus.ends_with('7') { '6' } else { '7' });
-        let by_size = drm_free(total, Some(&other)).expect("the VRAM size finds the card when no card has the address");
+        let (by_size, cap) = drm_free(total, Some(&other)).expect("the VRAM size finds the card when no card has the address");
+        let by_size = by_size.min(cap);
         assert!(by_size.abs_diff(drm) < 256 << 20, "{other}: {by_size} free, {bus}: {drm}");
     }
 

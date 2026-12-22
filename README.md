@@ -66,6 +66,14 @@ State, cache, and data use separate KITT Inference directories. Existing Rusting
 
 See [adaptive speculation, cache, OECP discovery and performance validation](docs/NEURALSPLICE.md). Hardware-specific results require a measured reference run.
 
+### Version 0.2.2
+
+- Harden Muse ATEM framing against ambiguous tool names, incomplete calls, typed JSON delimiters and literal tool-call examples in model prose. Correct the built-in namespaced examples for flat tool lists. Multiple invocations are accepted only for the declared recipient.
+- Stream multi-slot prefill planning into bounded row buffers instead of building all token triples in advance, preserving the exact phase and slot order.
+- Borrow DFlash-2 selector and DSpark Markov quantized tensors from the mapped checkpoint instead of making full host-side copies.
+- Bound AMD integrated GPU GTT estimates by cgroup-aware host RAM and Linux TTM pinned-page headroom, including the driver's existing allocations; reject a mapped host allocation beyond measured headroom before invoking HIP. Unknown limits fall back to existing observations.
+- Inspired by [Strata upstream](https://github.com/Niko1221/Strata/tree/dcdffb052c29d7268b7ada8e3e761ba32f438170); no new GPU kernels or hardware throughput claims. Dedicated Strata CUDA/HIP repacks, Intel SYCL, Apple Metal, new model families and Muse host-mapped attention require separate native implementation and physical raw-token/logit, memory and throughput validation before enablement.
+
 ### Version 0.2.1
 
 - Recover the known legacy Ryzen preset from bundled tuning when its former checkout is absent, and document portable model selection.
