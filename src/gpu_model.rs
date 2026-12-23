@@ -27,6 +27,31 @@ fn lazy_scratch(c: &crate::config::ModelConfig, chunk_rows: usize) -> usize {
 const KV_START: usize = 512;
 /// Bound pinned weights so models far outside VRAM retain the CPU/GPU fallback.
 pub const MAX_MAPPED_DENSE_BYTES: usize = 1536 << 20;
+/// CUDA host attention also lazily retains a shared pinned query/partial-result
+/// mailbox (~16 MiB). Reserve extra headroom before any host allocation.
+pub const HOST_KV_RAM_RESERVE: usize = 32 << 20;
+/// Measured remaining VRAM shortfall after the entire load, distinct from an early allocator OOM.
+#[derive(Debug)]
+pub struct VramFloorShortfall { free: usize, margin: usize }
+impl VramFloorShortfall {
+    pub fn missing_bytes(&self) -> usize { self.margin.saturating_sub(self.free) }
+}
+impl std::fmt::Display for VramFloorShortfall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the model, KV cache and prefill scratch leave {} MB of VRAM free, under the {} MB margin: lower --ctx or --parallel, use --kv q8 or a smaller --chunk (--vram-margin 0 skips this check)", self.free >> 20, self.margin >> 20)
+    }
+}
+impl std::error::Error for VramFloorShortfall {}
+
+/// Reserve one full cache layer of VRAM for shared prefill staging, plus the
+/// measured shortage. Count every pinned layer against the independent RAM cap.
+fn dense_host_layer_count(layers: usize, device_bytes: usize, pinned_bytes: usize, shortage: usize, budget: usize) -> Option<usize> {
+    if shortage == 0 { return Some(0); }
+    if device_bytes == 0 || pinned_bytes == 0 { return None; }
+    let count = shortage.div_ceil(device_bytes).checked_add(1)?;
+    (count <= layers && count.checked_mul(pinned_bytes)? <= budget).then_some(count)
+}
+
 /// The start when the slots do not all fit at `KV_START`.
 const KV_MIN: usize = 256;
 /// Growth attempts at smaller sizes after a slot's K/V found no VRAM for the size it wanted (`GpuModel::kv_reserve`):
@@ -907,6 +932,8 @@ pub struct GpuModel<'a> {
     /// Keep this much host headroom before allocating an optional parked snapshot.
     pub cache_ram_margin: usize,
     pub mapped_weight_bytes: usize,
+    /// Host-resident KV storage (including CUDA's pinned page rounding), per part.
+    host_kv_bytes: usize,
     /// Optional disk path for persisting `parked` / `saved` conversation states across restarts (Warm Start).
     pub prompt_cache_path: Option<std::path::PathBuf>,
     checkpoint_identity: std::sync::OnceLock<String>,
@@ -1326,6 +1353,81 @@ impl<'a> GpuModel<'a> {
     /// `load_part` with explicit verify snapshots and a mapped host-weight budget.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_part_snap(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool, host_budget: usize) -> anyhow::Result<GpuModel<'a>> {
+        Self::load_part_placement(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, snap, host_budget, None)
+    }
+
+    /// Automatic placement is currently restricted to the native dense Qwen3
+    /// forward on a single discrete CUDA device, no auxiliary head or LoRA.
+    pub fn supports_adaptive_host_kv(m: &Model<'_>, gpu: &dyn Backend) -> bool {
+        let c = &m.cfg;
+        gpu.name() == "cuda" && !gpu.is_igpu() && gpu.cache_layout_modes().is_some()
+            && c.arch == "qwen3" && !c.is_moe() && c.n_nextn == 0
+            && c.dflash.is_none() && c.eagle3.is_none() && m.draft_model.is_none()
+            && m.loras.is_empty() && c.hadamard.is_none() && c.mrope_sections.is_none()
+            && c.hc_n == 0 && c.mhc_streams == 0 && c.n_embd_ple == 0
+            && c.idx_top_k == 0 && !c.attn_sinks && !c.swa.iter().any(|v| *v)
+            && c.layers.len() == c.n_layer && c.layers.iter().all(|kind| *kind == LayerKind::Attn)
+            && !std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0")
+            && !std::env::var_os("KITT_CUDA_PAGED_KV").is_some_and(|v| v == "1")
+            && !std::env::var_os("STRATA_KV_GROW_MOE").is_some_and(|v| v != "0")
+    }
+
+    /// Exact logical K/V bytes per layer for the already-selected device cache modes,
+    /// and the independently rounded pinned allocation sizes used by CUDA.
+    fn dense_kv_layer_bytes(m: &Model<'_>, gpu: &dyn Backend, ctx: usize) -> anyhow::Result<(usize, usize)> {
+        let c = &m.cfg;
+        let n = ctx.checked_mul(c.n_head_kv).and_then(|n| n.checked_mul(c.head_dim)).context("KV size overflow")?;
+        let k = gpu.kv_words(n, c.head_dim).checked_mul(2).context("key cache size overflow")?;
+        let v = gpu.kv_words_v(n, c.head_dim).checked_mul(2).context("value cache size overflow")?;
+        let round = |bytes: usize| bytes.checked_add((2 << 20) - 1).map(|n| n & !((2 << 20) - 1));
+        let pinned = round(k).and_then(|k| round(v).and_then(|v| k.checked_add(v))).context("pinned KV size overflow")?;
+        Ok((k.checked_add(v).context("KV size overflow")?, pinned))
+    }
+
+    /// A bounded fallback plan after a normal GPU load failed with insufficient VRAM.
+    /// Prefer a measured final VRAM floor deficit; estimate whole-load memory only
+    /// for earlier allocation failures where there is no final observation.
+    pub fn plan_dense_host_layers(m: &Model<'_>, gpu: &dyn Backend, ctx: usize, chunk: usize, margin: usize,
+        host_ram_budget: usize, measured_shortage: Option<usize>) -> anyhow::Result<usize>
+    {
+        ensure!(Self::supports_adaptive_host_kv(m, gpu), "adaptive host KV is unavailable on this model/backend");
+        let (device_bytes, pinned_bytes) = Self::dense_kv_layer_bytes(m, gpu, ctx)?;
+        let (free, _) = gpu.mem_info()?;
+        let shortage = measured_shortage.unwrap_or_else(|| {
+            let estimated = part_weight_bytes(m, 0..m.cfg.n_layer, true)
+                .saturating_add(device_bytes.saturating_mul(m.cfg.n_layer))
+                .saturating_add(prefill::Scratch::bytes_for(m, chunk.min(ctx)))
+                .saturating_add(lazy_scratch(&m.cfg, chunk.min(ctx)))
+                .saturating_add(128 << 20);
+            estimated.saturating_sub(free.saturating_sub(margin)).max(1)
+        });
+        let needed = shortage.saturating_add(64 << 20);
+        dense_host_layer_count(m.cfg.n_layer, device_bytes, pinned_bytes, needed,
+            host_ram_budget.saturating_sub(HOST_KV_RAM_RESERVE))
+            .with_context(|| format!("adaptive host KV cannot recover {} MiB of VRAM within the {} MiB RAM budget and {} layers (includes prefill staging and slack)", needed.div_ceil(1 << 20), host_ram_budget >> 20, m.cfg.n_layer))
+    }
+
+    /// Load a measured or planned suffix of dense attention layers in host RAM.
+    /// The context, cache encoding, actual CUDA backend and all weights stay unchanged.
+    pub fn load_dense_host_layers(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize,
+        margin: usize, host_layers: usize, host_ram_budget: usize) -> anyhow::Result<Self>
+    {
+        ensure!(Self::supports_adaptive_host_kv(m, &*gpu), "adaptive host KV is unavailable on this model/backend");
+        ensure!(std::env::var_os("STRATA_KV_HOST").is_none(), "explicit STRATA_KV_HOST must not be overridden");
+        ensure!(host_layers <= m.cfg.n_layer, "host layer count {host_layers} exceeds model layer count {}", m.cfg.n_layer);
+        let (_, pinned_bytes) = Self::dense_kv_layer_bytes(m, &*gpu, ctx)?;
+        ensure!(host_layers.checked_mul(pinned_bytes)
+            .and_then(|bytes| bytes.checked_add(if host_layers > 0 { HOST_KV_RAM_RESERVE } else { 0 }))
+            .is_some_and(|bytes| bytes <= host_ram_budget), "selected host KV layers exceed the RAM budget");
+        Self::load_part_placement(m, gpu, ctx, chunk, margin, 0, 0..m.cfg.n_layer, 1, None,
+            std::env::var_os("STRATA_SPEC_SNAP").is_some(), 0, Some(host_layers))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_part_placement(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize,
+        range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool, host_budget: usize,
+        host_layers: Option<usize>) -> anyhow::Result<GpuModel<'a>>
+    {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         if m.cfg.is_muse() {
             ensure!(gpu.name() == "cuda" && ns == 1, "Muse native GPU forward currently requires CUDA and one sequence");
@@ -1346,8 +1448,14 @@ impl<'a> GpuModel<'a> {
             anyhow::bail!("tensor {} has type {}, which the {} backend does not support yet", t.name, GgmlType::from_u32(t.ty)?.name(), gpu.name());
         }
         let c = &m.cfg;
-        let mut kv_host = crate::host_attn::placement(&std::env::var("STRATA_KV_HOST").unwrap_or_default(), c.n_layer)
-            .context("STRATA_KV_HOST expects all, an integer, or layers:0,3,5")?;
+        let mut kv_host = if let Some(count) = host_layers {
+            let mut host = vec![false; c.n_layer];
+            host[c.n_layer - count..].fill(true);
+            host
+        } else {
+            crate::host_attn::placement(&std::env::var("STRATA_KV_HOST").unwrap_or_default(), c.n_layer)
+                .context("STRATA_KV_HOST expects none/off, all, an integer, or layers:0,3,5")?
+        };
         for (il, selected) in kv_host.iter_mut().enumerate() {
             *selected &= range.contains(&il) && c.layers.get(il) == Some(&LayerKind::Attn);
         }
@@ -1490,7 +1598,7 @@ impl<'a> GpuModel<'a> {
             }
         } else { None };
         if ns < requested { crate::say!("--parallel {requested}: the state of {ns} slots fits in VRAM; the other requests wait for a free slot"); }
-        if host_cache {
+        let host_kv_bytes = if host_cache {
             // CUDA registers huge-page rounded ranges; count those pinned pages
             // rather than the logical tensor lengths. Other backends enforce
             // their device-specific pinned-memory budget on allocation.
@@ -1507,7 +1615,8 @@ impl<'a> GpuModel<'a> {
                     bytes.div_ceil(1 << 20), available.saturating_sub(512 << 20) >> 20);
             }
             crate::say!("host KV: {} attention layers, {} MiB reserved", kv_host.iter().filter(|&&host| host).count(), bytes.div_ceil(1 << 20));
-        }
+            bytes
+        } else { 0 };
         let qsa_on = c.idx_top_k > 0 && (0..c.n_layer).any(|il| m.w.layer(il, "indexer.k_proj.weight").is_ok());
         if qsa_on { ensure!(c.idx_head_dim == QSA_D && c.idx_n_head == QSA_H, "QSA indexer: {} heads of {} (the GPU kernels take {QSA_H} of {QSA_D})", c.idx_n_head, c.idx_head_dim); }
 
@@ -2133,8 +2242,7 @@ impl<'a> GpuModel<'a> {
         // floor does: a cap at 512 MB here let a run start below the margin it was asked to keep free.
         // Without a `--vram-margin` on the command line only the first 512 MB are checked, as before the floor.
         let floor = if floor_on { vram_margin } else if crate::backend::margin_floor() { 0 } else { vram_margin.min(512 << 20) };
-        ensure!(free1 >= floor, "the model, KV cache and prefill scratch leave {} MB of VRAM free, under the {} MB \
-            margin: lower --ctx or --parallel, use --kv q8 or a smaller --chunk (--vram-margin 0 skips this check)", free1 >> 20, floor >> 20);
+        ensure!(free1 >= floor, VramFloorShortfall { free: free1, margin: floor });
 
         let cache = if let Some(c) = arena_cache {
             Some(c)
@@ -2257,7 +2365,7 @@ impl<'a> GpuModel<'a> {
             crate::say!("CUDA dense weights: {} MiB mapped from host RAM", mapped_bytes.get() >> 20);
         }
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache_ram_margin: 0, mapped_weight_bytes: mapped_bytes.get(), cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, checkpoint_identity: Default::default(), bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache_ram_margin: 0, mapped_weight_bytes: mapped_bytes.get(), host_kv_bytes, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, checkpoint_identity: Default::default(), bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, kv_page: paged, kv_shared: if paged > 0 { vec![0; ns] } else { vec![] },
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, kv_host, hand: Vec::new() })
@@ -2868,6 +2976,16 @@ impl<'a> GpuModel<'a> {
     /// Layers per part: the split of the layers over the devices.
     pub fn part_layers(&self) -> Vec<usize> { self.parts().map(|p| p.layers.len()).collect() }
     pub fn parts(&self) -> impl Iterator<Item = &GpuModel<'a>> { std::iter::successors(Some(self), |p| p.next.as_deref()) }
+    /// Actual host and total attention-layer counts for this loaded part.
+    pub fn kv_placement_counts(&self) -> (usize, usize) {
+        let total = self.layers.iter().filter(|l| matches!(&l.mixer, Mixer::Attn { .. })).count();
+        let host = self.kv_host.iter().filter(|&&v| v).count();
+        (host, total)
+    }
+
+    /// Actual reserved bytes for the host KV of this part, including pin rounding.
+    pub fn host_kv_bytes(&self) -> usize { self.host_kv_bytes }
+
 
     /// `POST /v1/vram`: resize each part's expert cache so that `reserve` bytes of its device stay free, counting
     /// every program's use (`None`: the `--vram-margin` the part loaded with), between one slot a pool and the size
@@ -3690,6 +3808,27 @@ impl<'a> GpuModel<'a> {
             && self.tail().mtp.is_none() && self.tail().dflash.is_none() && self.tail().ext_draft.is_none()
             && !self.kv_host.iter().any(|&host| host) && self.kv_page == 0 && !self.slot_shifted(0), "requires a native contiguous KV calibration slot");
         self.kv_bufs().iter().try_fold(0usize, |n,(buf,_)| n.checked_add(buf.len()).context("KV byte count overflow"))
+    }
+
+    /// Actual logical K/V bytes per placement for the calibration-only dense local slot.
+    /// Scratch/staging, pinned-page rounding and weights are not K/V bytes.
+    pub fn placement_calibration_kv_bytes(&self, expected_host_layers: usize) -> anyhow::Result<(usize, usize)> {
+        ensure!(self.gpu.name() == "cuda" && self.slots().max(1) == 1 && self.first == 0
+            && self.next.is_none() && self.rpc.is_empty() && self.tail().mtp.is_none()
+            && self.tail().dflash.is_none() && self.tail().ext_draft.is_none()
+            && self.kv_page == 0 && !self.slot_shifted(0) && self.layers.len() == self.kv_host.len()
+            && self.kv_host.iter().filter(|&&host| host).count() == expected_host_layers,
+            "requires the requested local contiguous K/V placement");
+        let mut bytes = [0usize; 2];
+        for (layer, &host) in self.layers.iter().zip(&self.kv_host) {
+            let Mixer::Attn { kc, vc, qsa: None, .. } = &layer.mixer else {
+                bail!("placement qualification requires dense attention only");
+            };
+            bytes[usize::from(host)] = bytes[usize::from(host)]
+                .checked_add(kc[self.cur].len()).and_then(|n| n.checked_add(vc[self.cur].len()))
+                .context("KV byte count overflow")?;
+        }
+        Ok((bytes[0], bytes[1]))
     }
 
     fn checkpoint_identity(&self) -> &str {
@@ -6423,6 +6562,25 @@ mod tests {
     };
     use crate::gguf::Gguf;
     use crate::model::Model;
+
+    #[test]
+    fn adaptive_dense_kv_uses_minimum_suffix_with_staging_and_ram_cap() {
+        use super::dense_host_layer_count;
+        let mb = 1 << 20;
+        // RTX2060-class case: 187 MiB under the requested floor plus 64 MiB slack,
+        // 16 MiB per F16 KV layer, and one shared staging layer.
+        let need = (187 + 64) * mb;
+        assert_eq!(dense_host_layer_count(36, 16 * mb, 16 * mb, need, 512 * mb), Some(17));
+        assert_eq!(dense_host_layer_count(36, 16 * mb, 16 * mb, need, 271 * mb), None);
+        assert_eq!(dense_host_layer_count(16, 16 * mb, 16 * mb, need, 512 * mb), None);
+        assert_eq!(dense_host_layer_count(36, 16 * mb, 16 * mb, 0, 0), Some(0));
+        // Quantized logical KV may require a larger pinned allocation than its GPU byte count.
+        assert_eq!(dense_host_layer_count(8, 3 * mb, 4 * mb, 6 * mb, 11 * mb), None);
+        assert_eq!(dense_host_layer_count(8, 3 * mb, 4 * mb, 6 * mb, 12 * mb), Some(3));
+        assert_eq!(dense_host_layer_count(usize::MAX, 1, usize::MAX, usize::MAX, usize::MAX), None);
+        let err = anyhow::Error::new(super::VramFloorShortfall { free: 325 * mb, margin: 512 * mb });
+        assert_eq!(err.downcast_ref::<super::VramFloorShortfall>().unwrap().missing_bytes(), 187 * mb);
+    }
 
     #[test]
     fn dflash_shortens_after_misses_and_recovers_within_cap() {

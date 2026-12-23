@@ -430,7 +430,7 @@ pub unsafe extern "C" fn callback(user: *mut std::ffi::c_void) {
 /// A malformed selection is an error rather than silently allocating in VRAM.
 pub(crate) fn placement(value: &str, count: usize) -> anyhow::Result<Vec<bool>> {
     let mut host = vec![false; count];
-    if value.is_empty() { return Ok(host); }
+    if matches!(value, "" | "none" | "off") { return Ok(host); }
     if value == "all" { host.fill(true); }
     else if let Some(list) = value.strip_prefix("layers:") {
         for entry in list.split(',') {
@@ -866,6 +866,8 @@ mod tests {
     #[test]
     fn explicit_host_placement_is_global_and_strict() {
         assert_eq!(super::placement("", 4).unwrap(), [false; 4]);
+        assert_eq!(super::placement("none", 4).unwrap(), [false; 4]);
+        assert_eq!(super::placement("off", 4).unwrap(), [false; 4]);
         assert_eq!(super::placement("all", 4).unwrap(), [true; 4]);
         assert_eq!(super::placement("2", 4).unwrap(), [false, false, true, true]);
         assert_eq!(super::placement("layers:0, 3,3", 4).unwrap(), [true, false, false, true]);

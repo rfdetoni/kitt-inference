@@ -162,6 +162,8 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 #### KV cache in host RAM
 
+By default, plain dense Qwen3 on a single discrete CUDA GPU first attempts GPU-resident KV. On a genuine VRAM shortage after the existing chunk-reduction policy, it can retry once with the smallest estimated/measured suffix of host-backed KV layers, allowing for staging and checked host RAM headroom. This preserves the context, K/V precision and requested VRAM floor. It does not silently move ordinary dense weights or switch backend. `STRATA_KV_HOST=none` (or `off`/empty) disables this policy; an explicit placement always wins. [Quick placement qualification](KV_CALIBRATION.md#quick-kv-placement-qualification) can save a faster compatible host-backed configuration.
+
 `STRATA_KV_HOST=all` keeps the KV cache of every attention layer in host RAM instead of VRAM, and the VRAM it frees
 holds expert slots. `STRATA_KV_HOST=N` moves the layers from block N on, counted from 0 (`0` is the same as `all`).
 Use `STRATA_KV_HOST=layers:0,3,5` to select individual global attention
@@ -599,7 +601,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_PRELOAD_PLE=1` | Reads a separate PLE n-gram table shard sequentially into the evictable OS page cache in the background when the model and the table fit in RAM with 4 GB to spare, so decode does not wait on the drive for table rows. |
 | `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. |
 | `STRATA_HUGEPAGE=1` | Asks for huge pages on the model map. |
-| `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N`, `STRATA_KV_HOST=layers:0,3,5` | The KV cache in host RAM: all, a suffix, or explicit global attention layers (counted from 0). CUDA, HIP and Vulkan (GPU reads over PCIe; no CPU decode attention). See [KV cache in host RAM](#kv-cache-in-host-ram). |
+| `STRATA_KV_HOST=none`, `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N`, `STRATA_KV_HOST=layers:0,3,5` | The KV cache in host RAM: all, a suffix, or explicit global attention layers (counted from 0). CUDA, HIP and Vulkan (GPU reads over PCIe; no CPU decode attention). See [KV cache in host RAM](#kv-cache-in-host-ram). |
 | `STRATA_HA_THREADS=N` | Threads of the CPU decode attention over a host-RAM KV cache. Default: every logical core. |
 | `STRATA_HA_NO_STAGE=1` | Prefill reads a host-RAM KV cache over PCIe instead of a VRAM copy. |
 | `STRATA_HA_MAILBOX=1` | The CPU attention waits on a spinning thread instead of a stream host function (measured the same). |

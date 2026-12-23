@@ -1800,6 +1800,7 @@ mod tests {
     struct StubBackend {
         next_addr: AtomicU64,
         attention_tokens: Option<std::sync::Arc<AtomicU64>>,
+        host_bytes: Option<std::sync::Arc<AtomicU64>>,
     }
 
     impl StubBackend {
@@ -1807,7 +1808,7 @@ mod tests {
             Self::with_attention_count(None)
         }
         fn with_attention_count(attention_tokens: Option<std::sync::Arc<AtomicU64>>) -> Box<dyn Backend> {
-            Box::new(StubBackend { next_addr: AtomicU64::new(0x1000), attention_tokens })
+            Box::new(StubBackend { next_addr: AtomicU64::new(0x1000), attention_tokens, host_bytes: None })
         }
         fn count_attention(&self, nt: usize) {
             if let Some(n) = &self.attention_tokens { n.fetch_add(nt as u64, Ordering::Relaxed); }
@@ -1815,7 +1816,11 @@ mod tests {
     }
 
     impl Backend for StubBackend {
-        fn name(&self) -> &'static str { "stub" }
+        fn name(&self) -> &'static str { if self.host_bytes.is_some() { "cuda" } else { "stub" } }
+        fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> {
+            if let Some(n) = &self.host_bytes { n.fetch_add(bytes as u64, Ordering::Relaxed); }
+            self.alloc(bytes)
+        }
         fn cache_layout_modes(&self) -> Option<(u32, u32)> { Some((0, 0)) }
         fn device(&self) -> String { "stub".into() }
         fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
@@ -1957,6 +1962,27 @@ mod tests {
         let path = std::env::temp_dir().join(format!("strata_prefill_slots_{}_{}.gguf", tag, std::process::id()));
         std::fs::write(&path, &gg).unwrap();
         TempFile(path)
+    }
+
+    #[test]
+    fn adaptive_dense_host_loader_allocates_selected_attention_kv_and_reports_effect() -> anyhow::Result<()> {
+        // The stub provides allocation/scheduling contracts, not CUDA numerical parity.
+        if std::env::var_os("STRATA_KV_HOST").is_some() { return Ok(()); }
+        let file = TempFile(std::env::temp_dir().join(format!("kitt_adaptive_host_kv_{}.gguf", std::process::id())));
+        crate::testutil::make_qwen3(&file.0, 0);
+        let gguf = Gguf::open(&file.0)?;
+        let model = Model::load(&gguf)?;
+        let counter = std::sync::Arc::new(AtomicU64::new(0));
+        let stub = || Box::new(StubBackend { next_addr: AtomicU64::new(0x1000), attention_tokens: None, host_bytes: Some(counter.clone()) }) as Box<dyn Backend>;
+        assert!(GpuModel::supports_adaptive_host_kv(&model, &*stub()));
+        assert!(GpuModel::load_dense_host_layers(&model, stub(), 64, 4, 0, 1, 1 << 20).is_err());
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        let loaded = GpuModel::load_dense_host_layers(&model, stub(), 64, 4, 0, 1, 40 << 20)?;
+        assert_eq!(loaded.kv_placement_counts(), (1, 1));
+        assert_eq!(loaded.host_kv_bytes(), 4 << 20); // CUDA 2 MiB pin rounding per K/V half
+        assert_eq!(counter.load(Ordering::Relaxed), 2 * 64 * 64 * 2); // actual logical K and V allocs
+        assert_eq!(loaded.mapped_weight_bytes, 0);
+        Ok(())
     }
 
     #[test]

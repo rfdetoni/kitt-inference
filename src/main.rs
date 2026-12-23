@@ -1167,29 +1167,76 @@ impl Engine {
         };
         let mut auto = auto_given.then(|| (auto_min_chunk(self.ctx), auto_max_chunk().max(auto_min_chunk(self.ctx))));
         let mut bk = Some(bk);
+        let mut profile_tried = false;
         let mut g = loop {
-            match GpuModel::load_split_from(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto, start) {
-                // The prefill scratch grows with the chunk: when the default or calibrated chunk runs VRAM out or
-                // leaves it under the margin, halve it (down to 512) and load again on freshly opened devices.
-                Err(e) if auto_chunk && vram_short(&e) => {
+            let mut devices = bk.take().unwrap();
+            let adaptive = start == 0 && self.rpc.is_empty() && devices.len() == 1 && ns == 1 && k == 0
+                && std::env::var_os("STRATA_KV_HOST").is_none()
+                && GpuModel::supports_adaptive_host_kv(m, &*devices[0]);
+            // A one-shot qualification profile may choose host KV even when the GPU could
+            // hold it all. Explicit placement/dynamic chunk and changed workload take precedence.
+            // On any failed profile load, reopen CUDA and use the normal memory-safe policy.
+            if adaptive && !auto_given && !profile_tried {
+                let chunk = self.load_chunk(m, ns);
+                if let Some(layers) = kv_calibration_cli::recommended_host_layers(
+                    model, m, &*devices[0], self.device[0], self.ctx, chunk, margins[0],
+                ).filter(|&n| n > 0) {
+                    profile_tried = true;
+                    let budget = adaptive_kv_budget(cap_room_mb, memory::available_ram(), self.ram_margin);
+                    say!("calibrated host KV: {layers}/{} layers for this model and workload", m.cfg.n_layer);
+                    match GpuModel::load_dense_host_layers(m, devices.remove(0), self.ctx, chunk, margins[0], layers, budget) {
+                        Ok(loaded) => { self.chunk = Some(ChunkArg::Fixed(chunk)); break loaded; }
+                        Err(err) => {
+                            say!("calibrated host KV unavailable ({err:#}); using adaptive memory policy");
+                            devices = backend::open_all(Some("cuda"), &self.device)?;
+                        }
+                    }
+                }
+            }
+            let before_free = if adaptive { devices[0].mem_info().ok().map(|v| v.0) } else { None };
+            match GpuModel::load_split_from(m, devices, self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto, start) {
+                // Prefer the normal device-resident forward and existing chunk reduction; automatic host
+                // placement is a bounded fallback only after a real VRAM shortage, even for a fixed chunk.
+                Err(e) if vram_short(&e) => {
                     let mut retried = false;
-                    if let Some((min, max)) = auto.as_mut() {
-                        let next = ((*max / 2) / 256 * 256).max(*min);
-                        if next < *max {
-                            say!("prefill buffer for {max} tokens leaves too little VRAM, loading again with {next} (STRATA_CHUNK_MAX bounds it): {e:#}");
-                            *max = next;
+                    if auto_chunk {
+                        if let Some((min, max)) = auto.as_mut() {
+                            let next = ((*max / 2) / 256 * 256).max(*min);
+                            if next < *max {
+                                say!("prefill buffer for {max} tokens leaves too little VRAM, loading again with {next} (STRATA_CHUNK_MAX bounds it): {e:#}");
+                                *max = next;
+                                retried = true;
+                            }
+                        }
+                        if !retried && self.load_chunk(m, ns) > 512 {
+                            let half = self.load_chunk(m, ns) / 2;
+                            say!("prefill chunk {} leaves too little VRAM, loading again with {half} (--chunk sets it)", self.load_chunk(m, ns));
+                            self.chunk = Some(ChunkArg::Fixed(half));
+                            auto = None;
                             retried = true;
                         }
                     }
-                    if !retried && self.load_chunk(m, ns) > 512 {
-                        let half = self.load_chunk(m, ns) / 2;
-                        say!("prefill chunk {} leaves too little VRAM, loading again with {half} (--chunk sets it)", self.load_chunk(m, ns));
-                        self.chunk = Some(ChunkArg::Fixed(half));
-                        auto = None;
-                        retried = true;
+                    if retried {
+                        // Once we observed CUDA for this single device, do not let a retry select another backend.
+                        bk = Some(backend::open_all(if adaptive { Some("cuda") } else { self.backend.as_deref() }, &self.device)?);
+                        continue;
                     }
-                    if !retried { break Err(e).context(LOAD_HINT)? }
-                    bk = Some(backend::open_all(self.backend.as_deref(), &self.device)?);
+                    if !adaptive { break Err(e).context(LOAD_HINT)? }
+                    let chunk = self.load_chunk(m, ns);
+                    let gpu = backend::open_all(Some("cuda"), &self.device)?.into_iter().next().context("CUDA retry has no device")?;
+                    let (free, _) = gpu.mem_info()?;
+                    let shortage = e.downcast_ref::<kitt_inference::gpu_model::VramFloorShortfall>()
+                        .map(|s| s.missing_bytes().saturating_add(before_free.unwrap_or(free).saturating_sub(free)));
+                    // Current host/cgroup headroom, never a reclaimable file-cache estimate; also respect
+                    // the configured RAM cap after model-owned bytes. Unknown availability disables auto.
+                    let host_budget = adaptive_kv_budget(cap_room_mb, memory::available_ram(), self.ram_margin);
+                    let layers = GpuModel::plan_dense_host_layers(m, &*gpu, self.ctx, chunk, margins[0], host_budget, shortage)
+                        .with_context(|| format!("{LOAD_HINT}; original GPU load: {e:#}"))?;
+                    say!("adaptive host KV: {layers}/{} attention layers after GPU memory shortage; keeping ctx {}, chunk {chunk}, cache format and CUDA backend", m.cfg.n_layer, self.ctx);
+                    let loaded = GpuModel::load_dense_host_layers(m, gpu, self.ctx, chunk, margins[0], layers, host_budget)
+                        .with_context(|| format!("adaptive host KV retry failed; original GPU load: {e:#}"))?;
+                    self.chunk = Some(ChunkArg::Fixed(chunk));
+                    break loaded;
                 }
                 r => break r.context(LOAD_HINT)?,
             }
@@ -1218,6 +1265,14 @@ impl Engine {
         }
         // ponytail: no host copies of saved states with --rpc, the workers cannot take them back.
         let avail = memory::available_ram();
+        // Host-resident KV is process-owned pinned memory, not evictable GGUF pages.
+        // Subtract it from an explicit/derived RAM cap before allocating parked states.
+        let host_reserve = if g.parts().any(|part| part.gpu.name() == "cuda" && part.host_kv_bytes() > 0) {
+            kitt_inference::gpu_model::HOST_KV_RAM_RESERVE
+        } else { 0 };
+        let host_kv_mb = g.parts().map(|part| part.host_kv_bytes()).sum::<usize>()
+            .saturating_add(host_reserve).div_ceil(1 << 20);
+        let cap_room_mb = cap_room_mb.map(|room| room.saturating_sub(host_kv_mb));
         let cache_mb = resolve_cache_ram_mb(self.cache_ram, cap_room_mb, avail, self.ram_margin, !self.rpc.is_empty());
         if self.cache_ram.is_some() && !self.rpc.is_empty() {
             self.cache_ram = Some(0);
@@ -1956,6 +2011,30 @@ fn vram_short(e: &anyhow::Error) -> bool {
     ["out_of_memory", "out of memory", "outofmemory", "out_of_device_memory", "of vram free, under the"].iter().any(|k| s.contains(k))
 }
 const LOAD_HINT: &str = "loading the model onto the GPU failed (if VRAM ran out: lower --ctx, add --kv q8, or close programs using VRAM)";
+
+/// Auto-offload requires measured host headroom. Keep at least the loader's
+/// pinned-KV safety reserve even if the operator supplied a smaller RAM margin.
+fn adaptive_kv_budget(cap_room_mb: Option<usize>, available: Option<u64>, ram_margin_mb: usize) -> usize {
+    let margin = ram_margin_mb.max(512).saturating_mul(1 << 20);
+    let headroom = available.map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX).saturating_sub(margin));
+    headroom.min(cap_room_mb.map_or(usize::MAX, |n| n.saturating_mul(1 << 20)))
+}
+
+#[cfg(test)]
+mod adaptive_kv_budget_tests {
+    use super::adaptive_kv_budget;
+    #[test]
+    fn unknown_or_exhausted_headroom_fails_closed_and_caps_are_respected() {
+        let mb = 1 << 20;
+        assert_eq!(adaptive_kv_budget(None, None, 512), 0);
+        assert_eq!(adaptive_kv_budget(None, Some(256 * mb), 0), 0);
+        assert_eq!(adaptive_kv_budget(Some(64), Some(4096 * mb), 512), 64 * mb as usize);
+        assert_eq!(adaptive_kv_budget(None, Some(4096 * mb), 1024), 3072 * mb as usize);
+        assert_eq!(adaptive_kv_budget(Some(0), Some(4096 * mb), 512), 0);
+    }
+}
+
+
 
 /// Default speculative draft cap when routed MoE experts are partially offloaded: verifying 4 tokens (1 + 3 drafts)
 /// avoids the ~2x host expert miss jump seen at 8 tokens (1 + 7 drafts) on CUDA while keeping explicit `--mtp` and
@@ -4067,6 +4146,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                                 "loaded_model": if loaded { state.model.as_deref() } else { None },
                                 "model_fingerprint": if loaded { state.model_fingerprint.as_deref() } else { None },
                                 "backend": loaded.then_some(state.backend.as_str()), "device": loaded.then_some(state.device.as_str()),
+                                "memory_placement": if loaded { state.memory_placement } else { None },
                                 "capabilities": state.inference_capabilities(),
                                 "active": state.busy, "capacity": state.slots, "queued": null, "estimated_wait_ms": null,
                                 "prefill_tps": prefill, "decode_tps": decode, "sample_age_ms": age});
@@ -4117,6 +4197,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                                 "loaded_model": if loaded { state.model.as_deref() } else { None },
                                 "model_fingerprint": if loaded { state.model_fingerprint.as_deref() } else { None },
                                 "backend": loaded.then_some(state.backend.as_str()), "device": loaded.then_some(state.device.as_str()),
+                                "memory_placement": if loaded { state.memory_placement } else { None },
                                 "context_window": if loaded { state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0) } else { None },
                                 "kitt_state_handoff": if loaded { state.handoff.as_ref() } else { None }, "session_protocols": if loaded { vec!["kitt-session/1"] } else { Vec::new() }, "session_limits": serve::sessions::limits(), "capabilities": state.inference_capabilities(),
                                 "role": "model", "model_alias": state.model, "total_slots": state.slots.max(1),
@@ -6753,6 +6834,20 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
             Runner::Own(_) => { let d = kitt_inference::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), kitt_inference::ctx_limit(st.ctx_train.unwrap_or(0) as usize), 1) }
             Runner::Cpu(m, _) => { let d = m.matrix_device(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), engine.ctx, 1) },
             _ => ("cpu".into(), String::new(), engine.ctx, 1),
+        };
+        st.memory_placement = match &r {
+            Runner::Gpu(g) => {
+                let (host, total, pinned, weights) = g.parts().fold((0usize, 0usize, 0usize, 0usize), |(host, total, pinned, weights), p| {
+                    let (h, t) = p.kv_placement_counts();
+                    (host.saturating_add(h), total.saturating_add(t), pinned.saturating_add(p.host_kv_bytes()), weights.saturating_add(p.mapped_weight_bytes))
+                });
+                Some(serve::MemoryPlacement { local_kv_host_layers: host, local_kv_gpu_layers: total.saturating_sub(host), pinned_host_kv_bytes: Some(pinned), mapped_weight_bytes: weights })
+            }
+            Runner::Cpu(m, _) => Some(serve::MemoryPlacement {
+                local_kv_host_layers: m.cfg.layers.iter().filter(|&&kind| kind == kitt_inference::config::LayerKind::Attn).count(),
+                local_kv_gpu_layers: 0, pinned_host_kv_bytes: None, mapped_weight_bytes: 0,
+            }),
+            _ => None,
         };
         st.own = matches!(r, Runner::Own(_));
         st.oecp_arch = Some(arch.to_owned());

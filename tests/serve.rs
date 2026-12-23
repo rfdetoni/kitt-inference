@@ -1284,9 +1284,10 @@ fn serve_without_a_model() {
     let status: serde_json::Value = serde_json::from_str(&status).unwrap();
     assert_eq!(props["server_id"], status["server_id"]);
     assert_eq!(props["boot_id"], status["boot_id"]);
-    for key in ["state", "loaded_model", "backend", "device", "model_fingerprint", "capabilities"] {
+    for key in ["state", "loaded_model", "backend", "device", "model_fingerprint", "capabilities", "memory_placement"] {
         assert_eq!(status[key], props[key], "{key}");
     }
+    assert!(props["memory_placement"].is_null());
     assert_eq!(props["server_id"].as_str().unwrap().len(), 36);
     assert_eq!(props["boot_id"].as_str().unwrap().len(), 36);
     assert!(req("GET", "/metrics", "root-0123456789abcdef").1.contains("kitt_inference_up"));
@@ -2251,9 +2252,13 @@ fn tokenized_fixture_loads_and_sse_emits_timings_once_with_include_usage() {
     assert_eq!(status["state"], "ready");
     assert_eq!(status["loaded_model"], "tiny");
     assert_eq!(status["backend"], "cpu");
+    assert_eq!(status["memory_placement"]["local_kv_gpu_layers"], 0);
+    assert_eq!(status["memory_placement"]["mapped_weight_bytes"], 0);
+    assert!(status["memory_placement"]["pinned_host_kv_bytes"].is_null());
+    assert!(status["memory_placement"]["local_kv_host_layers"].as_u64().is_some_and(|n| n > 0));
     assert!(status["model_fingerprint"].is_string());
     assert_eq!(status["capabilities"], serde_json::json!(["sse", "full_chat", "grammar", "json_schema", "thinking"]));
-    for key in ["state", "loaded_model", "backend", "device", "model_fingerprint", "capabilities"] {
+    for key in ["state", "loaded_model", "backend", "device", "model_fingerprint", "capabilities", "memory_placement"] {
         assert_eq!(status[key], props[key], "{key}");
     }
     let model = get_json("/v1/models");

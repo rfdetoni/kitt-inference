@@ -1008,6 +1008,17 @@ pub struct SlotSnapshot {
     pub n_evaluated_tokens: u64,
 }
 
+/// Actual placement of the local main-engine attention caches, not an estimate or requested policy.
+/// Mapped weight bytes count pinned GPU-readable tensors, not all host model storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct MemoryPlacement {
+    pub local_kv_host_layers: usize,
+    pub local_kv_gpu_layers: usize,
+    /// Reserved pinned KV bytes, rounded for the backend; not applicable to CPU forward.
+    pub pinned_host_kv_bytes: Option<usize>,
+    pub mapped_weight_bytes: usize,
+}
+
 /// What the chat page's side panel shows about the server, kept by the request loop and answered by the reader
 /// threads (`GET /api/stats`), so it is current while a reply is generated or a model loads.
 #[derive(Clone, serde::Serialize)]
@@ -1056,6 +1067,8 @@ pub struct Stats {
     pub efforts: Vec<String>,
     /// Device memory in use and in total, measured after the load and after each request.
     pub vram: Option<(u64, u64)>,
+    #[serde(skip)]
+    pub memory_placement: Option<MemoryPlacement>,
     /// Host RAM cap in bytes (`total - --ram-margin`, or `--max-ram`); `None` if undetectable.
     pub ram_cap: Option<u64>,
     /// MoE expert cache hits and misses, and speculative drafts tried and accepted, since the model loaded.
@@ -1386,7 +1399,7 @@ impl Default for Stats {
         Stats {
             model: None, file: String::new(), loading: false, unloaded: false, backend: String::new(),
             session_epoch: None, model_fingerprint: None, oecp_arch: None, oecp_tokenizer: None, oecp_prefix_hits: 0, handoff: None, handoff_exports: 0, handoff_imports: 0, status_sample: None, device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
-            vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
+            vram: None, memory_placement: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
             slot_list: Vec::new(),
             state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
             prefill_base: 0, prefill_started: None,

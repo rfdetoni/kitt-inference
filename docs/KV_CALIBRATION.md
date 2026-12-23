@@ -54,3 +54,20 @@ cannot guarantee numerical equivalence on unseen inputs or concurrent
 traffic. If F16 doesn't fit, qualify at a smaller context or on a device
 where the reference fits. Do not extrapolate performance across GPU
 architectures. No recommendation is made on an unmeasured baseline.
+
+
+## Quick KV placement qualification
+
+The placement mode compares GPU-only KV, a half-host suffix, and all-host KV for the **same** local Qwen3 dense checkpoint on one CUDA device. Model weights stay on the GPU. Stop other inference processes using that GPU before the test. The built-in panel uses two deterministic, context-shaped token workloads, short decode runs and warmed median timings. For example, match the planned serve configuration:
+
+```sh
+kitt-inference calibrate-kv --model model.gguf --placement --kv q8 \
+  --device 0 --ctx 4096 --chunk 512 --vram-margin-mib 512 --persist
+
+kitt-inference serve --model model.gguf --gpu --backend cuda --device 0 \
+  --ctx 4096 --chunk 512 --vram-margin 512 --kv q8
+```
+
+Use `--kv f16` for an F16 cache. `--persist` is explicit and only accepts the built-in panel and strict quality thresholds. The recommendation requires exact raw token parity, bounded full-logit drift and a meaningful latency improvement, with no phase regression beyond the threshold. All-host must beat every valid compared placement. If GPU-only fails due to VRAM shortage, a successful half-host reference can qualify an all-host winner; the report explicitly avoids claiming a speed gain over an unmeasured GPU-only baseline. If only full host fits, that is a capacity diagnostic, not a performance qualification. The default allocator may still recover a memory shortage without a performance profile.
+
+The placement profile is stored atomically in the KITT Inference calibration cache. It applies only to a matching checkpoint, CUDA device identity, CPU/thread configuration, engine version/build, context, chunk, cache precision and VRAM margin. No profile is applied to incompatible settings; explicit `STRATA_KV_HOST` or `KITT_INFERENCE_IGNORE_CALIBRATION=1` overrides it. A later failed profile allocation returns to the ordinary adaptive memory policy. The quick comparison runs only when requested, not at every server startup. It compares KV placement, not all-model CPU execution. Results remain hardware- and workload-specific.
