@@ -1388,11 +1388,26 @@ impl Default for Stats {
 }
 
 impl Stats {
+    /// A model alias is discoverable during a load or auto-unload but cannot yet
+    /// begin inference. Keep all readiness/capability reporting on this predicate.
+    pub fn model_loaded(&self) -> bool {
+        self.model.is_some() && !self.loading && !self.unloaded
+    }
+
+    /// Machine-readable status, distinct from liveness and model discovery.
+    pub fn availability_state(&self) -> &'static str {
+        if self.loading { "loading" }
+        else if self.unloaded { "idle_unloaded" }
+        else if !self.model_loaded() { "unavailable" }
+        else if self.busy >= self.slots { "busy" }
+        else { "ready" }
+    }
+
     /// Advertise only the capabilities implemented by the currently loaded path.
     /// Dense Qwen3 uses the shared grammar sampler on CPU and GPU. Own-forward
     /// families and Muse are intentionally left on the full-chat baseline.
     pub fn inference_capabilities(&self) -> Vec<&'static str> {
-        if self.model.is_none() || self.loading || self.unloaded {
+        if !self.model_loaded() {
             return Vec::new();
         }
         let mut caps = vec!["sse", "full_chat"];
@@ -2348,6 +2363,30 @@ mod phase_request_tests {
 #[cfg(test)]
 mod inference_capability_tests {
     use super::Stats;
+
+    #[test]
+    fn readiness_distinguishes_discovery_from_loaded_model() {
+        let mut st = Stats::default();
+        assert!(!st.model_loaded());
+        assert_eq!(st.availability_state(), "unavailable");
+        st.unload(Some("alias".into()));
+        assert_eq!(st.model.as_deref(), Some("alias"));
+        assert_eq!(st.availability_state(), "loading");
+        assert!(!st.model_loaded());
+        st.loading = false;
+        st.slots = 1;
+        assert!(st.model_loaded());
+        assert_eq!(st.availability_state(), "ready");
+        st.busy = 1;
+        assert!(st.model_loaded());
+        assert_eq!(st.availability_state(), "busy");
+        st.unloaded = true;
+        assert!(!st.model_loaded());
+        assert_eq!(st.availability_state(), "idle_unloaded");
+        st.unload(None);
+        assert!(!st.model_loaded());
+        assert_eq!(st.availability_state(), "unavailable");
+    }
 
     #[test]
     fn capabilities_are_loaded_path_specific() {

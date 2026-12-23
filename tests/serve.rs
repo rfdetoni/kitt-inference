@@ -1256,12 +1256,23 @@ fn serve_without_a_model() {
     assert!(s.contains("200") && b.contains(r#""n_ctx":"#), "llama-server props: {s} {b}");
     let props: serde_json::Value = serde_json::from_str(&b).unwrap();
     assert_eq!(props["provider"], "kitt-inference");
+    assert_eq!(props["state"], "unavailable");
+    assert!(props["loaded_model"].is_null());
+    assert!(props["backend"].is_null());
+    assert!(props["device"].is_null());
+    assert!(props["model_fingerprint"].is_null());
+    assert_eq!(props["capabilities"], serde_json::json!([]));
+    assert_eq!(props["cpu_avx2"], serde_json::json!(cfg!(target_feature = "avx2")));
+    assert!(props.get("build_revision").is_some());
     assert!(props.get("model_path").is_none());
     assert_eq!(props["session_protocols"], serde_json::json!([]));
     let (_, status) = req("GET", "/v1/status", "acme-0123456789abcdef");
     let status: serde_json::Value = serde_json::from_str(&status).unwrap();
     assert_eq!(props["server_id"], status["server_id"]);
     assert_eq!(props["boot_id"], status["boot_id"]);
+    for key in ["state", "loaded_model", "backend", "device", "model_fingerprint", "capabilities"] {
+        assert_eq!(status[key], props[key], "{key}");
+    }
     assert_eq!(props["server_id"].as_str().unwrap().len(), 36);
     assert_eq!(props["boot_id"].as_str().unwrap().len(), 36);
     assert!(req("GET", "/metrics", "root-0123456789abcdef").1.contains("kitt_inference_up"));
@@ -2214,6 +2225,30 @@ fn tokenized_fixture_loads_and_sse_emits_timings_once_with_include_usage() {
         let (_, status) = req_http("GET", "/v1/status", None);
         if status.contains("\"state\":\"ready\"") { break; }
         std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    let get_json = |path: &str| {
+        let (status, body) = req_http("GET", path, None);
+        assert!(status.contains("200"), "{status} {body}");
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()
+    };
+    let status = get_json("/v1/status");
+    let props = get_json("/props");
+    assert_eq!(status["state"], "ready");
+    assert_eq!(status["loaded_model"], "tiny");
+    assert_eq!(status["backend"], "cpu");
+    assert!(status["model_fingerprint"].is_string());
+    assert_eq!(status["capabilities"], serde_json::json!(["sse", "full_chat", "grammar", "json_schema", "thinking"]));
+    for key in ["state", "loaded_model", "backend", "device", "model_fingerprint", "capabilities"] {
+        assert_eq!(status[key], props[key], "{key}");
+    }
+    let model = get_json("/v1/models");
+    let single_model = get_json("/v1/models/tiny");
+    assert_eq!(model["data"][0]["loaded"], true);
+    assert_eq!(single_model["loaded"], true);
+    for key in ["model_fingerprint", "capabilities"] {
+        assert_eq!(status[key], model["data"][0][key], "{key}");
+        assert_eq!(status[key], single_model[key], "{key}");
     }
 
     let (status, doc) = req_http("GET", "/.well-known/oecp", None);

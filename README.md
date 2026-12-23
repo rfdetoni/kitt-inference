@@ -20,7 +20,7 @@ Invoke-WebRequest https://raw.githubusercontent.com/rfdetoni/kitt-inference/main
 .\install.ps1
 ```
 
-Both resolve the current main commit once, fetch and verify that exact SHA, build with `cargo build --release --locked` and smoke-test the new executable before replacing the previous one. Pass `--rev FULL_SHA` (PowerShell: `-Rev FULL_SHA`) to reproduce an exact source revision or roll back deliberately. On Linux the destination is `~/.local/bin`; on Windows it is `%LOCALAPPDATA%\Programs\kitt-inference\bin`. Override with `--bin-dir` / `-BinDir` and add the selected directory to PATH manually. macOS can use the shell installer for source-build attempts, but macOS builds and acceleration are not yet qualified in CI.
+Both resolve the current main commit once, fetch and verify that exact SHA, build with `cargo build --release --locked` and smoke-test the new executable before replacing the previous one. The checkout's Cargo configuration targets the installing host's CPU (`target-cpu=native`), enabling AVX2 when available; explicitly supplied Rust flags can override it. Portable binaries may be much slower for CPU-side work. Pass `--rev FULL_SHA` (PowerShell: `-Rev FULL_SHA`) to reproduce an exact source revision or roll back deliberately. On Linux the destination is `~/.local/bin`; on Windows it is `%LOCALAPPDATA%\Programs\kitt-inference\bin`. Override with `--bin-dir` / `-BinDir` and add the selected directory to PATH manually. macOS can use the shell installer for source-build attempts, but macOS builds and acceleration are not yet qualified in CI.
 
 Stop running inference processes before updating. Re-running the installer replaces only the binary; it does not remove models, persistent data or user settings. `kitt-inference update --check` compares the recorded build revision with main, and `kitt-inference update` prints the pinned installer commands instead of replacing a running executable. These are source installs, not signed prebuilt releases.
 
@@ -40,7 +40,7 @@ With an existing local GGUF file, for example:
 
 Add `--gpu` and a compatible installed backend when appropriate. Only load files you are authorized to use. Model and architecture notes are in [docs/MODELS.md](docs/MODELS.md); [docs/SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md) and [docs/HIP.md](docs/HIP.md) describe upstream hardware support, which has not all been validated in this fork.
 
-The local API supports `/health`, `/props`, `/v1/status`, `/v1/models`, and inference endpoints including `/v1/chat/completions`. `/props` reports only the capabilities currently available. Configure a local key using `KITT_INFERENCE_API_KEY` rather than passing a secret in process arguments. See `serve --help` for the current flags. The inherited [usage guide](docs/USAGE.md) is still being migrated and is not remote deployment guidance.
+The local API supports `/health`, `/props`, `/v1/status`, `/v1/models`, and inference endpoints including `/v1/chat/completions`. `/health` checks listener liveness, not model readiness. Model discovery lists the selected alias even during compilation/loading, then marks it `loaded: true`. Wait for `/v1/status` to report `state: "ready"` and the expected `loaded_model` before timing an inference request; its `backend` reports the actual backend, not merely the requested one. `/props` reports the same loaded-path capabilities, build revision when known and compile-time AVX2 support. For isolated CUDA benchmark runs, point `KITT_INFERENCE_CUBIN_CACHE_DIR` to a persistent private cache directory (not writable by other users). This reuses cubins without importing other user state, credentials or calibration profiles. Configure a local key using `KITT_INFERENCE_API_KEY` rather than passing a secret in process arguments. See `serve --help` for the current flags. The inherited [usage guide](docs/USAGE.md) is still being migrated and is not remote deployment guidance.
 
 For LAN use, `tools/kitt_tls_proxy.py` provides a bounded bridge to a loopback listener. Set `KITT_INFERENCE_API_KEY` on both the listener and bridge to require authentication; omit it on both for access without a key. A configured key must contain at least 32 printable ASCII characters. HTTP exposes conversation contents to the network; use it only on a trusted network. HTTPS uses a certificate for the selected private IPv4 address; clients must trust it. The bridge accepts one request per connection and is not a session service. LAN connectivity has not been tested from another physical machine.
 
@@ -77,6 +77,12 @@ State, cache, and data use separate KITT Inference directories. Existing Rusting
 ## Local inference optimizations
 
 See [adaptive speculation, cache, OECP discovery and performance validation](docs/NEURALSPLICE.md). Hardware-specific results require a measured reference run.
+
+### Version 0.2.4
+
+- Distinguish liveness, model discovery and completed load. Status and model properties expose a consistent loaded model, actual backend and capabilities; readiness is only published after runner setup.
+- Expose build revision and AVX2 compilation in model properties to identify stale or portable binaries.
+- Document private persistent CUDA cubin caching for isolated benchmarks and host-native source installs. Physical GPU cache reuse and throughput require measurements on the target device.
 
 ### Version 0.2.3
 

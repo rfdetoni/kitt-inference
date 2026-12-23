@@ -4055,26 +4055,30 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             return reply(body, "200 OK");
                         }
                         Ok(r) if r.method == "GET" && r.path == "/v1/status" && (k.read().ok().is_some_and(|keys| keys.any()) || serve::host_ok(&r.host, &a, &allowed)) => {
-                            let (state, active, capacity, prefill_tps, decode_tps, sample_age_ms) = {
-                                let Ok(g) = st.lock() else {
-                                    return reply(json!({"error": {"message": "status unavailable", "type": "server_error"}}), "503 Service Unavailable");
-                                };
-                                let state = if g.loading { "loading" } else if g.unloaded { "idle_unloaded" }
-                                    else if g.model.is_none() { "unavailable" } else if g.busy >= g.slots { "busy" } else { "ready" };
-                                let (prefill, decode, age) = g.status_sample.map_or((None,None,None), |(at, p, d)|
-                                    (p, d, Some(u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX))));
-                                (state, g.busy, g.slots, prefill, decode, age)
+                            let Ok(state) = st.lock() else {
+                                return reply(json!({"error": {"message": "status unavailable", "type": "server_error"}}), "503 Service Unavailable");
                             };
-                            return reply(json!({"server_id": identity.server_id, "boot_id": identity.boot_id, "state": state,
-                                "active": active, "capacity": capacity, "queued": null, "estimated_wait_ms": null,
-                                "prefill_tps": prefill_tps, "decode_tps": decode_tps, "sample_age_ms": sample_age_ms}), "200 OK");
+                            let loaded = state.model_loaded();
+                            let (prefill, decode, age) = state.status_sample.map_or((None,None,None), |(at, p, d)|
+                                (p, d, Some(u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX))));
+                            // One snapshot binds readiness, exact model, actual backend and capabilities.
+                            // Discovery may still list the alias during load; /health is only liveness.
+                            let b = json!({"server_id": identity.server_id, "boot_id": identity.boot_id, "state": state.availability_state(),
+                                "loaded_model": if loaded { state.model.as_deref() } else { None },
+                                "model_fingerprint": if loaded { state.model_fingerprint.as_deref() } else { None },
+                                "backend": loaded.then_some(state.backend.as_str()), "device": loaded.then_some(state.device.as_str()),
+                                "capabilities": state.inference_capabilities(),
+                                "active": state.busy, "capacity": state.slots, "queued": null, "estimated_wait_ms": null,
+                                "prefill_tps": prefill, "decode_tps": decode, "sample_age_ms": age});
+                            drop(state);
+                            return reply(b, "200 OK");
                         }
                         // Clients list the models often; a model still loading is listed, as its chats wait for the load.
                         Ok(r) if r.method == "GET" && r.path.split('?').next() == Some("/v1/models") && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
                             let created = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                             let (m, n_ctx, n_ctx_train, efforts, loaded, actual_ctx, fp, caps) = {
                                 let state = st.lock().unwrap();
-                                (state.model.clone(), state.ctx, state.ctx_train, state.efforts.clone(), !state.loading && !state.unloaded,
+                                (state.model.clone(), state.ctx, state.ctx_train, state.efforts.clone(), state.model_loaded(),
                                  state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0), state.model_fingerprint.clone(), state.inference_capabilities())
                             };
                             let data: Vec<_> = m.iter().map(|id| json!({
@@ -4090,7 +4094,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             let created = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                             let (m, n_ctx, n_ctx_train, efforts, loaded, actual_ctx, fp, caps) = {
                                 let state = st.lock().unwrap();
-                                (state.model.clone(), state.ctx, state.ctx_train, state.efforts.clone(), !state.loading && !state.unloaded,
+                                (state.model.clone(), state.ctx, state.ctx_train, state.efforts.clone(), state.model_loaded(),
                                  state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0), state.model_fingerprint.clone(), state.inference_capabilities())
                             };
                             if m.as_deref() == Some(model_id) {
@@ -4107,13 +4111,18 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         // the context length here.
                         Ok(r) if r.method == "GET" && r.path.split('?').next() == Some("/props") && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
                             let state = st.lock().unwrap();
+                            let loaded = state.model_loaded();
                             let b = json!({"provider": "kitt-inference", "api_version": 1, "server_id": identity.server_id, "boot_id": identity.boot_id,
-                                "loaded_model": if state.unloaded || state.loading { None } else { state.model.clone() },
-                                "model_fingerprint": if state.unloaded || state.loading { None } else { state.model_fingerprint.clone() }, "context_window": if state.model.is_some() && !state.loading && !state.unloaded { state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0) } else { None },
-                                "kitt_state_handoff": if state.loading || state.unloaded { None } else { state.handoff.clone() }, "session_protocols": if state.model.is_some() && !state.loading && !state.unloaded { vec!["kitt-session/1"] } else { Vec::new() }, "session_limits": serve::sessions::limits(), "capabilities": state.inference_capabilities(),
+                                "state": state.availability_state(),
+                                "loaded_model": if loaded { state.model.as_deref() } else { None },
+                                "model_fingerprint": if loaded { state.model_fingerprint.as_deref() } else { None },
+                                "backend": loaded.then_some(state.backend.as_str()), "device": loaded.then_some(state.device.as_str()),
+                                "context_window": if loaded { state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0) } else { None },
+                                "kitt_state_handoff": if loaded { state.handoff.as_ref() } else { None }, "session_protocols": if loaded { vec!["kitt-session/1"] } else { Vec::new() }, "session_limits": serve::sessions::limits(), "capabilities": state.inference_capabilities(),
                                 "role": "model", "model_alias": state.model, "total_slots": state.slots.max(1),
                                 "default_generation_settings": {"n_ctx": state.ctx, "params": {}}, "n_ctx_train": state.ctx_train,
-                                "build_info": concat!("kitt-inference ", env!("CARGO_PKG_VERSION"))});
+                                "build_info": concat!("kitt-inference ", env!("CARGO_PKG_VERSION")), "build_revision": option_env!("KITT_INFERENCE_BUILD_REVISION"),
+                                "cpu_avx2": cfg!(target_feature = "avx2")});
                             drop(state);
                             return reply(b, "200 OK");
                         }
@@ -6725,8 +6734,6 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     };
     {
         let mut st = s.stats.lock().unwrap();
-        st.loading = false;
-        st.finish_request();
         (st.backend, st.device, st.ctx, st.slots) = match &r {
             Runner::Gpu(g) => (g.gpu.name().into(), g.parts().map(|p| p.gpu.device()).collect::<Vec<_>>().join(" + "), engine.ctx, g.slots()),
             Runner::Own(_) => { let d = kitt_inference::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), kitt_inference::ctx_limit(st.ctx_train.unwrap_or(0) as usize), 1) }
@@ -6754,7 +6761,14 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| ["low".to_string(), "medium".to_string(), "high".to_string()].to_vec())
     });
-    s.stats.lock().unwrap().efforts = effort_levels(arch, l.tpl, raon_names.as_deref());
+    {
+        let mut st = s.stats.lock().unwrap();
+        st.efforts = effort_levels(arch, l.tpl, raon_names.as_deref());
+        // Publish readiness only after the runner, fingerprints and all its
+        // advertised capabilities are established. A failed load stays unready.
+        st.loading = false;
+        st.finish_request();
+    }
     say!("loaded {}", l.name);
     if let Some(mut w) = w.take() {
         let b = json!({"loaded": l.name}).to_string();
