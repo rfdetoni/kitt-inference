@@ -1,4 +1,4 @@
-//! GPT-2 style byte-level BPE built from GGUF tokenizer metadata.
+//! GPT-2 byte-level BPE and scored SentencePiece BPE from GGUF metadata.
 
 use crate::gguf::Gguf;
 use anyhow::{Context, anyhow, bail};
@@ -11,13 +11,22 @@ use tokenizers::pre_tokenizers::sequence::Sequence;
 use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
 use tokenizers::{AddedToken, PreTokenizerWrapper, SplitDelimiterBehavior};
 
+mod spm;
+use spm::ScoredSpm;
+
+enum Backend { Hf(tokenizers::Tokenizer), ScoredSpm(ScoredSpm) }
+
+/// llama.cpp REFACT (Granite 3.1 / StarCoder style): isolate each digit,
+/// then the GPT-2 byte-level split (case-sensitive contractions).
+const REFACT_RE: [&str; 2] = [r"\p{N}", r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"];
+
 /// llama.cpp `LLAMA_VOCAB_PRE_TYPE_QWEN35` pre-tokenizer regex.
 const QWEN35_RE: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// llama.cpp `LLAMA_VOCAB_PRE_TYPE_QWEN2` pre-tokenizer regex (qwen3, qwen3moe, qwen3next).
 const QWEN2_RE: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
-/// llama.cpp `LLAMA_VOCAB_PRE_TYPE_CHATGLM4` (GLM-4/5): digits in groups of up to 3.
+/// llama.cpp Llama-3/SMAUG/CHATGLM4 pre-tokenizer: digits in groups of up to 3.
 const GLM4_RE: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// MiniCPM5 first isolates groups of up to three digits, then applies the model's word split.
@@ -45,11 +54,13 @@ const RAON_RE: &str = " ?[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+|
 
 pub struct Tokenizer {
     cache_id: u64,
-    inner: tokenizers::Tokenizer,
+    inner: Backend,
     eos: Vec<u32>,
     /// The BOS id when the GGUF asks for one at the start (`tokenizer.ggml.add_bos_token`).
     bos: Option<u32>,
-    /// Control and user-defined tokens (types 3 and 4).
+    /// The automatic EOS id, when requested by scored SPM metadata.
+    add_eos: Option<u32>,
+    /// Control and user-defined tokens (types 3 and 4; unknown type 2 for SPM).
     special: Vec<bool>,
     /// Non-empty strings of all registered special tokens (for exact boundary proofs).
     special_strs: Vec<String>,
@@ -72,7 +83,10 @@ fn next_cache_id() -> u64 {
 
 /// The BOS id when the GGUF asks for one at the start of a prompt.
 fn add_bos(g: &Gguf) -> Option<u32> {
-    let on = g.meta.get("tokenizer.ggml.add_bos_token").and_then(|v| v.as_u64()) == Some(1);
+    let pre = g.meta.get("tokenizer.ggml.pre").and_then(|v| v.as_str());
+    // llama.cpp's Llama-3 BPE defaults to BOS when the GGUF has no flag.
+    let on = g.meta.get("tokenizer.ggml.add_bos_token").and_then(|v| v.as_u64())
+        .map_or(matches!(pre, Some("llama-bpe" | "llama3" | "llama-v3")), |v| v == 1);
     on.then(|| g.meta.get("tokenizer.ggml.bos_token_id").and_then(|v| v.as_u64()).map(|v| v as u32)).flatten()
 }
 
@@ -100,13 +114,16 @@ impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> anyhow::Result<Tokenizer> {
         let model = g.get("tokenizer.ggml.model")?.as_str().unwrap_or("");
         if model == "gemma4" { return Self::gemma4(g); }
+        if model == "llama" { return Self::scored_spm(g); }
         if model != "gpt2" { bail!("unsupported tokenizer model '{model}'"); }
         let pre = g.get("tokenizer.ggml.pre")?.as_str().unwrap_or("");
+        let llama3 = matches!(pre, "llama-bpe" | "llama3" | "llama-v3");
         let res: &[&str] = match pre {
             "qwen35" | "qwen4" => &[QWEN35_RE], "qwen2" => &[QWEN2_RE], "joyai-llm" | "hy_v4" => &JOYAI_RE,
             "flint" => &FLINT_RE,
+            "refact" => &REFACT_RE,
             "minicpm5" => &MINICPM5_RE, // tokenizer.ggml.pre, independent of general.architecture = minicpm5_moe
-            "glm4" | "glm5" | "chatglm-bpe" => &[GLM4_RE],
+            "glm4" | "glm5" | "chatglm-bpe" | "llama-bpe" | "llama3" | "llama-v3" | "smaug-bpe" => &[GLM4_RE],
             "inkling2" | "gigachat4" => &[GPT4O_RE],
             "raon" => &[RAON_RE],
             _ => bail!("unsupported pre-tokenizer '{pre}'"),
@@ -123,7 +140,9 @@ impl Tokenizer {
         let vocab: HashMap<String, u32> = tokens.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
         let merges = known_merges(&vocab, merges);
         // llama.cpp `qwen4`: the QWEN35 split, and a piece already in the vocabulary is one token (`ignore_merges`).
-        let bpe = BPE::builder().vocab_and_merges(vocab, merges).ignore_merges(pre == "qwen4").build().map_err(|e| anyhow!("{e}"))?;
+        // Llama-3 also treats a complete pre-tokenizer piece in vocab as
+        // one token, but SMAUG shares only the split regex, not this flag.
+        let bpe = BPE::builder().vocab_and_merges(vocab, merges).ignore_merges(pre == "qwen4" || llama3).build().map_err(|e| anyhow!("{e}"))?;
 
         let mut inner = tokenizers::Tokenizer::new(bpe);
         if pre == "raon" {
@@ -140,6 +159,7 @@ impl Tokenizer {
         inner.with_decoder(Some(ByteLevelDecoder::default()));
 
         let types = g.get("tokenizer.ggml.token_type")?.as_arr().context("token_type")?;
+        anyhow::ensure!(types.len() == tokens.len(), "token_type length differs from vocabulary");
         let special_strs: Vec<String> = types.iter().enumerate()
             .filter(|(_, t)| matches!(t.as_u64(), Some(3 | 4)))
             .map(|(i, _)| tokens[i].clone())
@@ -158,6 +178,13 @@ impl Tokenizer {
         for t in ["<|im_end|>", "<|endoftext|>"] {
             if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
         }
+        if llama3 {
+            for t in ["<|end_of_text|>", "<|eot_id|>", "<|eom_id|>"] {
+                if let Some(id) = inner.token_to_id(t)
+                    && matches!(types.get(id as usize).and_then(|v| v.as_u64()), Some(3 | 4))
+                    && !eos.contains(&id) { eos.push(id); }
+            }
+        }
         if g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("muse-glimmer") {
             if let Some(id) = g.meta.get("tokenizer.ggml.eot_token_id").and_then(|v| v.as_u64()).map(|v| v as u32) {
                 if !eos.contains(&id) { eos.push(id); }
@@ -172,7 +199,7 @@ impl Tokenizer {
                 if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
             }
         }
-        Ok(Tokenizer { cache_id: next_cache_id(), inner, eos, bos: add_bos(g), special, special_strs, spm: false, bytes: Default::default() })
+        Ok(Tokenizer { cache_id: next_cache_id(), inner: Backend::Hf(inner), eos, bos: add_bos(g), add_eos: None, special, special_strs, spm: false, bytes: Default::default() })
     }
 
     /// Gemma 4: SPM-style BPE. Spaces become U+2581, merges run over each newline-free run of raw UTF-8, unknown bytes fall back to <0xXX>.
@@ -211,21 +238,62 @@ impl Tokenizer {
         for t in ["<turn|>", "<eos>"] {
             if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
         }
-        Ok(Tokenizer { cache_id: next_cache_id(), inner, eos, bos: add_bos(g), special, special_strs, spm: true, bytes: Default::default() })
+        Ok(Tokenizer { cache_id: next_cache_id(), inner: Backend::Hf(inner), eos, bos: add_bos(g), add_eos: None, special, special_strs, spm: true, bytes: Default::default() })
     }
 
-    pub fn token_id(&self, t: &str) -> Option<u32> { self.inner.token_to_id(t) }
+    fn scored_spm(g: &Gguf) -> anyhow::Result<Tokenizer> {
+        let inner = ScoredSpm::from_gguf(g)?;
+        let id = |key: &str, default: u32| -> anyhow::Result<u32> {
+            let n = g.meta.get(key).map(|v| v.as_u64().context(key.to_string()))
+                .transpose()?.unwrap_or(default as u64);
+            if n >= inner.len() as u64 { bail!("{key}: token ID {n} outside the vocabulary"); }
+            Ok(n as u32)
+        };
+        let flag = |key: &str, default: bool| -> anyhow::Result<bool> {
+            g.meta.get(key).map(|v| v.as_u64().filter(|n| *n <= 1).map(|n| n != 0).context(key.to_string()))
+                .transpose().map(|v| v.unwrap_or(default))
+        };
+        let bos = flag("tokenizer.ggml.add_bos_token", true)?.then(|| id("tokenizer.ggml.bos_token_id", 1)).transpose()?;
+        let eos_id = id("tokenizer.ggml.eos_token_id", 2)?;
+        let add_eos = flag("tokenizer.ggml.add_eos_token", false)?.then_some(eos_id);
+        let mut eos = vec![eos_id];
+        if let Some(a) = g.meta.get("tokenizer.ggml.eog_token_ids") {
+            for v in a.as_arr().context("SPM eog token IDs")? {
+                let n = v.as_u64().filter(|&n| n < inner.len() as u64).context("SPM EOG token ID outside vocabulary")? as u32;
+                if !eos.contains(&n) { eos.push(n); }
+            }
+        }
+        for text in ["<|im_end|>", "<|endoftext|>"] {
+            if let Some(n) = inner.id(text) && !eos.contains(&n) { eos.push(n); }
+        }
+        let special = (0..inner.len() as u32).map(|n| inner.is_special(n)).collect();
+        let special_strs = inner.special_strings();
+        Ok(Tokenizer { cache_id: next_cache_id(), inner: Backend::ScoredSpm(inner),
+            eos, bos, add_eos, special, special_strs, spm: false, bytes: Default::default() })
+    }
+
+    pub fn token_id(&self, t: &str) -> Option<u32> {
+        match &self.inner { Backend::Hf(tk) => tk.token_to_id(t), Backend::ScoredSpm(tk) => tk.id(t) }
+    }
 
     pub(crate) fn cache_id(&self) -> u64 { self.cache_id }
 
+    /// Scored SPM's first-fragment metaspace normalization cannot use the
+    /// GPT-2 added-token split proof without an extra prefix-state proof.
+    pub(crate) fn uses_scored_spm(&self) -> bool { matches!(&self.inner, Backend::ScoredSpm(_)) }
+
     pub fn encode(&self, text: &str) -> anyhow::Result<Vec<u32>> {
-        Ok(self.inner.encode(text, false).map_err(|e| anyhow!("{e}"))?.get_ids().to_vec())
+        match &self.inner {
+            Backend::Hf(tk) => Ok(tk.encode(text, false).map_err(|e| anyhow!("{e}"))?.get_ids().to_vec()),
+            Backend::ScoredSpm(tk) => tk.encode(text),
+        }
     }
 
     /// `encode` with the BOS token in front when `add_special` and the model asks for one (llama.cpp `/tokenize`).
     pub fn encode_special(&self, text: &str, add_special: bool) -> anyhow::Result<Vec<u32>> {
         let mut ids = self.encode(text)?;
         if add_special && let Some(b) = self.bos { ids.insert(0, b); }
+        if add_special && let Some(e) = self.add_eos { ids.push(e); }
         Ok(ids)
     }
 
@@ -251,7 +319,11 @@ impl Tokenizer {
             let mut special = HashMap::new();
             let ordinary = (0..self.vocab_size() as u32).map(|id| {
                 if !self.is_special(id) { return self.bytes_of(id); }
-                if let Some(text) = self.inner.id_to_token(id) { special.insert(id, text); }
+                let text = match &self.inner {
+                    Backend::Hf(tk) => tk.id_to_token(id),
+                    Backend::ScoredSpm(tk) => tk.text(id).map(str::to_owned),
+                };
+                if let Some(text) = text { special.insert(id, text); }
                 vec![]
             }).collect();
             TokenBytes { ordinary: Arc::new(ordinary), special }
@@ -259,7 +331,10 @@ impl Tokenizer {
     }
 
     fn bytes_of(&self, id: u32) -> Vec<u8> {
-        let Some(t) = self.inner.id_to_token(id) else { return vec![] };
+        let t = match &self.inner {
+            Backend::Hf(tk) => match tk.id_to_token(id) { Some(t) => t, None => return vec![] },
+            Backend::ScoredSpm(tk) => return tk.bytes(id),
+        };
         if self.spm {
             if let Some(h) = t.strip_prefix("<0x").and_then(|h| h.strip_suffix('>')) && let Ok(b) = u8::from_str_radix(h, 16) { return vec![b]; }
             return t.replace('\u{2581}', " ").into_bytes();
@@ -272,13 +347,44 @@ impl Tokenizer {
         out
     }
 
+    /// Render token pieces without discarding spaces at a streaming boundary.
     pub fn decode(&self, ids: &[u32]) -> anyhow::Result<String> {
-        self.inner.decode(ids, false).map_err(|e| anyhow!("{e}"))
+        match &self.inner {
+            Backend::Hf(tk) => tk.decode(ids, false).map_err(|e| anyhow!("{e}")),
+            Backend::ScoredSpm(tk) => {
+                let mut bytes = Vec::new();
+                // Reuse the shared table when constraints or /tokenize already
+                // initialized it, without forcing a 166k-entry allocation.
+                for &id in ids {
+                    if id as usize >= tk.len() { bail!("token ID {id} outside the vocabulary"); }
+                    if self.bytes.get().is_some() {
+                        bytes.extend_from_slice(self.token_bytes(id));
+                    } else {
+                        tk.append_bytes(id, &mut bytes);
+                    }
+                }
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            }
+        }
+    }
+
+    /// Full-sequence detokenization (llama.cpp /detokenize semantics).
+    /// SPM strips the synthetic prefix once, never on streaming suffixes.
+    pub fn decode_text(&self, ids: &[u32]) -> anyhow::Result<String> {
+        let mut text = self.decode(ids)?;
+        if let Backend::ScoredSpm(tk) = &self.inner && tk.strip_initial_space()
+            && ids.first().is_some_and(|&id| tk.bytes(id).first() == Some(&b' '))
+            && text.starts_with(' ') {
+            text.remove(0);
+        }
+        Ok(text)
     }
 
     pub fn eos_ids(&self) -> Vec<u32> { self.eos.clone() }
 
-    pub fn vocab_size(&self) -> usize { self.inner.get_vocab_size(true) }
+    pub fn vocab_size(&self) -> usize {
+        match &self.inner { Backend::Hf(tk) => tk.get_vocab_size(true), Backend::ScoredSpm(tk) => tk.len() }
+    }
 }
 
 #[cfg(test)]
@@ -289,7 +395,7 @@ mod tests {
         let vocab = [(String::from("a"), 0), (String::from("<special>"), 1), (String::from("end"), 2)];
         let model = BPE::builder().vocab_and_merges(vocab.into_iter().collect::<HashMap<_,_>>(), vec![]).build().unwrap();
         let tok = Tokenizer {
-            cache_id: next_cache_id(), inner: tokenizers::Tokenizer::new(model), eos: vec![2], bos: None,
+            cache_id: next_cache_id(), inner: Backend::Hf(tokenizers::Tokenizer::new(model)), eos: vec![2], bos: None, add_eos: None,
             special: vec![false, true, false], special_strs: vec!["<special>".into()], spm: false,
             bytes: OnceLock::new(),
         };

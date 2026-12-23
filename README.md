@@ -80,8 +80,14 @@ State, cache, and data use separate KITT Inference directories. Existing Rusting
 
 See [adaptive speculation, cache, OECP discovery and performance validation](docs/NEURALSPLICE.md). Hardware-specific results require a measured reference run.
 
-### Version 0.2.7
+### Version 0.2.8
 
+- Native Nanbeige4.3-3B GGUF support: shared physical weights, independent logical K/V, intermediate RMSNorm, scored SentencePiece and official Jinja template.
+- Add Qwen2.5-Coder, Llama 3.2, SmolLM3 and Granite 3.1 MoE: exact geometry checks, QKV biases where required, raw Q/K projections, adjacent rotary pairs and scaled Llama3 frequencies, NoPE layers and Granite routing/scaling. CUDA single-slot paths require physical hardware qualification.
+- N-gram speculation now grows only when measured cost shows benefit, backs off costly no-match scans and bounds reprobe pauses. A controlled synthetic sequence of 256 no-match rounds performs 7 searches versus 72 before; this is not a GPU benchmark.
+- [Pinned small-model panel](docs/LOCAL_SMALL_MODELS.md) includes quantizations through 9B and selected MoE architectures, supported paths and research candidates.
+
+### Version 0.2.7
 - Default memory-pressure recovery for plain dense Qwen3 on one discrete CUDA device: first use GPU-resident KV and existing bounded prefill chunk reductions; if real VRAM shortage remains, select a bounded host-backed suffix of attention layers, preserve the requested context, cache precision and VRAM/RAM margins. Explicit `STRATA_KV_HOST` settings override the automatic policy. This moves K/V, not general dense weights.
 - A short, opt-in `calibrate-kv --placement --persist` comparison uses identical F16 or Q8 K/V, workloads, raw token IDs, logits and phase timings. The surviving profile is bound to the checkpoint, device, CPU, build and workload shape and automatically applied on compatible subsequent loads; failed or incompatible profiles fall back to the normal memory policy. See [placement qualification](docs/KV_CALIBRATION.md#quick-kv-placement-qualification).
 - `/props` and `/v1/status` report actual local host/GPU KV layer counts, pinned host KV reservation and explicitly mapped weight bytes. Tests exercise planning and allocation contracts without claiming physical CUDA throughput gains.

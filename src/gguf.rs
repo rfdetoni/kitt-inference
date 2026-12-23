@@ -1233,6 +1233,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn granite_moe_checks_original_scales_and_expert_geometry() {
+        use crate::config::ModelConfig;
+        let meta = [
+            ("general.architecture", Value::Str("granitemoe".into())),
+            ("granitemoe.block_count", Value::U32(1)),
+            ("granitemoe.embedding_length", Value::U32(64)),
+            ("granitemoe.feed_forward_length", Value::U32(32)),
+            ("granitemoe.attention.head_count", Value::U32(2)),
+            ("granitemoe.attention.head_count_kv", Value::U32(1)),
+            ("granitemoe.attention.layer_norm_rms_epsilon", Value::F32(1e-6)),
+            ("granitemoe.rope.freq_base", Value::F32(1.5e6)),
+            ("granitemoe.expert_count", Value::U32(4)),
+            ("granitemoe.expert_used_count", Value::U32(2)),
+            ("granitemoe.embedding_scale", Value::F32(12.0)),
+            ("granitemoe.attention.scale", Value::F32(0.015625)),
+            ("granitemoe.residual_scale", Value::F32(0.22)),
+            ("granitemoe.logit_scale", Value::F32(6.0)),
+        ].into_iter().map(|(k, v)| (k.into(), v)).collect();
+        let tensors = [
+            ("token_embd.weight", vec![64, 8]), ("output_norm.weight", vec![64]),
+            ("blk.0.attn_norm.weight", vec![64]), ("blk.0.ffn_norm.weight", vec![64]),
+            ("blk.0.attn_q.weight", vec![64, 64]), ("blk.0.attn_k.weight", vec![64, 32]),
+            ("blk.0.attn_v.weight", vec![64, 32]), ("blk.0.attn_output.weight", vec![64, 64]),
+            ("blk.0.ffn_gate_inp.weight", vec![64, 4]),
+            ("blk.0.ffn_gate_exps.weight", vec![64, 32, 4]),
+            ("blk.0.ffn_up_exps.weight", vec![64, 32, 4]),
+            ("blk.0.ffn_down_exps.weight", vec![32, 64, 4]),
+        ].into_iter().map(|(name, dims)| {
+            (name.into(), TensorInfo { name: name.into(), dims, ty: 0, offset: 0, file: 0 })
+        }).collect();
+        let mut gguf = Gguf { moe: MoeOptions::default(), meta, tensors, files: Vec::new(), standalone_checkpoint_identity: Default::default(), ple_preload: None, preloads: std::sync::Mutex::new(PreloadState::default()) };
+        let c = ModelConfig::from_gguf(&gguf).unwrap();
+        let scales = c.granite_scales.unwrap();
+        assert_eq!((scales.embedding, scales.logit_divisor, c.attention_scale(), c.residual_scale()), (12.0, 6.0, 0.015625, 0.22));
+        assert!(!c.qk_norm());
+        assert_eq!(c.n_ff_exp, 32);
+        assert_eq!(c.gpu_expert_weights_scale(), 0.22);
+        gguf.meta.insert("granitemoe.logit_scale".into(), Value::F32(0.0));
+        assert!(ModelConfig::from_gguf(&gguf).unwrap_err().to_string().contains("granitemoe.logit_scale"));
+        gguf.meta.insert("granitemoe.logit_scale".into(), Value::F32(6.0));
+        gguf.tensors.get_mut("blk.0.ffn_down_exps.weight").unwrap().dims[2] = 3;
+        assert!(ModelConfig::from_gguf(&gguf).unwrap_err().to_string().contains("ffn_down_exps.weight"));
+    }
+
+    #[test]
     fn minicpm5_rejects_incompatible_gate_router_and_bias_at_load() {
         use crate::config::ModelConfig;
 

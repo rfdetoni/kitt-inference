@@ -453,6 +453,12 @@ pub trait Backend: Send {
     fn rope_neox(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
         self.rope_pairs(x, stride, heads, per, n_rot, step, base, 0, n_rot / 2)
     }
+    /// Adjacent-pair RoPE for Llama-family GGUF projections. `freq` holds
+    /// n_rot/2 precomputed f64 inverse frequencies including scaling factors.
+    fn rope_adjacent(&self, _x: u64, _stride: usize, _heads: usize, _per: usize,
+                     _n_rot: usize, _step: u64, _freq: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: adjacent-pair RoPE not implemented", self.name())
+    }
     /// `rope_neox` of pairs `lo..hi` only (M-RoPE: one call per section, each with its own position buffer).
     fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32, lo: usize, hi: usize) -> anyhow::Result<()>;
     /// M-RoPE (`ops::rope_mrope`): section s of the pairs turns by position `pos[2 * s]` (`pos`: four [position, _]

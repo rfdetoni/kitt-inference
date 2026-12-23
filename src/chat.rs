@@ -254,6 +254,8 @@ pub enum Template {
     Flint,
     /// MiniCPM5 uses a BOS token and `<function name="...">` calls with named `<param>` elements.
     MiniCpm5,
+    /// Llama-3 Instruct uses its embedded Jinja; no native tool protocol or reasoning mode is advertised.
+    Llama3,
     /// Muse Spark Open framing and ATEM tools; prompt rendering uses the original GGUF Jinja template.
     Muse { effort: Option<&'static str> },
     /// Loyal's Qwen XML protocol with xhigh/medium/low effort and an independent thinking switch.
@@ -789,12 +791,14 @@ impl Template {
             Template::Qwen4 { effort } => { 6u8.hash(&mut h); effort.hash(&mut h); }
             Template::Muse { effort } => { 7u8.hash(&mut h); effort.hash(&mut h); }
             Template::Loyal { effort } => { 8u8.hash(&mut h); effort.hash(&mut h); }
+            Template::Llama3 => 9u8.hash(&mut h),
         }
         h.finish()
     }
     /// The family of a GGUF's `tokenizer.chat_template`. Files without one get Qwen3.6's format.
     pub fn detect(src: Option<&str>) -> Template {
         match src {
+            Some(s) if s.contains("<|start_header_id|>") && s.contains("<|end_header_id|>") && s.contains("<|eot_id|>") => Template::Llama3,
             Some(s) if s.contains("<atem:function_calls>") && s.contains("<|start|>assistant") => Template::Muse { effort: None },
             Some(s) if s.contains("resolved_reasoning_effort") && s.contains("('xhigh', 'medium', 'low')") && s.contains("<function=") => Template::Loyal { effort: None },
             // Qwen4 GGUFs in the wild contain equivalent templates with different
@@ -820,7 +824,7 @@ impl Template {
     pub fn render(&self, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool) -> String {
         let mut s = String::new();
         match *self {
-            Template::Muse { .. } | Template::Loyal { .. } => return String::new(), // requires the GGUF Jinja template (see prompt)
+            Template::Muse { .. } | Template::Loyal { .. } | Template::Llama3 => return String::new(), // requires the GGUF Jinja template (see prompt)
             Template::MiniCpm5 => s += &render_minicpm5(msgs, tools, think, generate),
             Template::Flint => s += &render_flint(msgs, tools, generate),
             Template::Ds => s += &render_ds(msgs, tools, think, preserve, generate),
@@ -868,6 +872,7 @@ impl Template {
         match *self {
             Template::Muse { .. } => return Err("muse_requires_full_jinja_render"),
             Template::Loyal { .. } => return Err("loyal_requires_full_jinja_render"),
+            Template::Llama3 => return Err("llama_requires_full_jinja_render"),
             Template::Qwen4 { effort } => {
                 if !preserve { return Err("preserve_false_mutates_history"); }
                 let effort = effort.unwrap_or(if think { "high" } else { "off" });
@@ -916,6 +921,7 @@ impl Template {
     /// thinking is off when either the level or `enable_thinking` (or a grammar) says so. Other templates are
     /// returned as they are.
     pub fn with_effort(self, effort: Option<&str>, think: Option<bool>) -> (Template, Option<bool>) {
+        if matches!(self, Template::Llama3) { return (self, Some(false)); }
         if let Template::Muse { .. } = self {
             let level = if think == Some(false) { Some("low") } else { match effort.unwrap_or("") {
                 "none" | "off" | "minimal" | "low" => Some("low"),
@@ -963,6 +969,12 @@ impl Template {
                 anyhow::ensure!(j.is_some(), "Loyal requires its embedded Jinja chat template");
                 *effort
             }
+            Template::Llama3 => {
+                anyhow::ensure!(j.is_some(), "Llama-3 requires its embedded Jinja chat template");
+                anyhow::ensure!(tools.is_empty() && msgs.iter().all(|m| m.calls.is_empty() && m.role != "tool" && m.role != "ipython"),
+                    "Llama-3 native tool-call protocol is not implemented; use a structured text response instead");
+                None
+            }
             Template::Muse { effort } => {
                 anyhow::ensure!(j.is_some(), "Muse Glimmer requires its embedded Jinja chat template");
                 Some(effort.unwrap_or(if think { "xhigh" } else { "low" }))
@@ -997,6 +1009,7 @@ impl Template {
     // ponytail: a literal `<tool_call>` inside the thinking part makes the reply plain text; strip the think block
     // first if thinking with tools matters.
     pub fn parse_calls(&self, text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
+        if matches!(self, Template::Llama3) { return None; }
         if let Template::MiniCpm5 = self { return minicpm5_calls(text, tools, false); }
         if let Template::Ds = self { return ds_calls(text); }
         if let Template::Flint = self { return flint_calls(text); }
@@ -1089,6 +1102,8 @@ impl Jinja {
     /// and `tool_calls` when present), `tools` when there are any, `add_generation_prompt`, `bos_token`,
     /// `eos_token`, `enable_thinking`, `preserve_thinking` and `reasoning_effort` when given.
     pub fn render(&self, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, effort: Option<&str>, generate: bool) -> anyhow::Result<String> {
+        anyhow::ensure!(!self.name.starts_with("SmolLM3 GGUF") || tools.is_empty(),
+            "SmolLM3 native tool formatting is not yet qualified; use text/structured shell");
         let s = |x: &str| Json::Str(x.into());
         let muse = self.muse;
         let msg = |m: &Msg| {

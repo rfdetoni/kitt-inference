@@ -1427,15 +1427,23 @@ impl Stats {
     }
 
     /// Advertise only the capabilities implemented by the currently loaded path.
-    /// Dense Qwen3 uses the shared grammar sampler on CPU and GPU. Own-forward
-    /// families and Muse are intentionally left on the full-chat baseline.
+    /// Dense Qwen2/Qwen3 use the shared grammar sampler on CPU and GPU.
+    /// CPU reference-qualified additional families also support structured output.
+    /// Only Qwen3 advertises thinking; own-forward families and Muse are
+    /// intentionally left on the full-chat baseline.
     pub fn inference_capabilities(&self) -> Vec<&'static str> {
         if !self.model_loaded() {
             return Vec::new();
         }
         let mut caps = vec!["sse", "full_chat"];
-        if !self.own && self.oecp_arch.as_deref() == Some("qwen3") {
-            caps.extend(["grammar", "json_schema", "thinking"]);
+        if !self.own {
+            match self.oecp_arch.as_deref() {
+                Some("qwen3") => caps.extend(["grammar", "json_schema", "thinking"]),
+                Some("qwen2") => caps.extend(["grammar", "json_schema"]),
+                Some("nanbeige" | "llama" | "smollm3" | "granitemoe") if self.backend == "cpu" =>
+                    caps.extend(["grammar", "json_schema"]),
+                _ => {}
+            }
         }
         caps
     }
@@ -1651,7 +1659,7 @@ pub fn detokenize(tok: &crate::tokenizer::Tokenizer, body: &[u8]) -> anyhow::Res
             .with_context(|| format!("tokens: {t} is not a token id"))).collect::<anyhow::Result<Vec<_>>>()?,
         _ => bail!("tokens: an array of ids is required"),
     };
-    Ok(serde_json::json!({"content": tok.decode(&ids)?}))
+    Ok(serde_json::json!({"content": tok.decode_text(&ids)?}))
 }
 
 /// An Anthropic Messages API request (`POST /v1/messages`, what Claude Code sends) as the OpenAI chat request
@@ -2418,6 +2426,8 @@ mod inference_capability_tests {
         st.model = Some("alias".into());
         st.oecp_arch = Some("qwen3".into());
         assert_eq!(st.inference_capabilities(), vec!["sse", "full_chat", "grammar", "json_schema", "thinking"]);
+        st.oecp_arch = Some("qwen2".into());
+        assert_eq!(st.inference_capabilities(), vec!["sse", "full_chat", "grammar", "json_schema"]);
         st.loading = true;
         assert!(st.inference_capabilities().is_empty());
         st.loading = false;
@@ -2429,5 +2439,12 @@ mod inference_capability_tests {
         st.own = false;
         st.oecp_arch = Some("muse-glimmer".into());
         assert_eq!(st.inference_capabilities(), vec!["sse", "full_chat"]);
+        for arch in ["nanbeige", "llama", "smollm3", "granitemoe"] {
+            st.oecp_arch = Some(arch.into());
+            st.backend = "cpu".into();
+            assert_eq!(st.inference_capabilities(), vec!["sse", "full_chat", "grammar", "json_schema"]);
+            st.backend = "cuda".into();
+            assert_eq!(st.inference_capabilities(), vec!["sse", "full_chat"]);
+        }
     }
 }

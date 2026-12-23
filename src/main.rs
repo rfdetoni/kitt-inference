@@ -696,7 +696,7 @@ impl Engine {
         }
         // A model without an MTP head takes the head file next to it, unless a draft file is given or `--mtp 0`.
         if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
-            && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !kitt_inference::config::OWN_ARCHS.contains(&a))
+            && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| a != "nanbeige" && !kitt_inference::config::OWN_ARCHS.contains(&a))
             && let Some(p) = find_mtp_head(path, &g) {
             say!("MTP head: {}", p.display());
             self.mtp_model = Some(p);
@@ -929,6 +929,10 @@ impl Engine {
     }
 
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
+        if m.cfg.arch == "nanbeige" {
+            anyhow::ensure!(self.parallel <= 1 && self.rpc.is_empty() && self.mtp.unwrap_or(0) == 0,
+                "Nanbeige currently requires a single sequence without RPC or external drafts");
+        }
         let cap_room_mb = if let Some(cap) = self.ram_cap() {
             let kv = if m.cfg.supports_matrix_offload() {
                 let rows = m.cfg.layers.iter().zip(&m.cfg.swa).filter(|(kind, _)| matches!(kind, kitt_inference::config::LayerKind::Attn))
@@ -3598,6 +3602,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let n_attn = c.layers.len() - n_delta;
                 println!("check: sensenova_loop ok: {} virtual layers ({phys_layers} physical, mhc_streams={}, {} DeltaNet, {} Attn), {} tensors", c.n_layer, c.mhc_streams, n_delta, n_attn, g.tensors.len());
             }
+            if g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("nanbeige") {
+                let c = ModelConfig::from_gguf(&g)?;
+                let tok = Tokenizer::from_gguf(&g)?;
+                anyhow::ensure!(tok.vocab_size() == c.n_vocab, "Nanbeige tokenizer/vocabulary mismatch");
+                let physical = c.phys_layer.iter().copied().max().map_or(0, |i| i + 1);
+                println!("check: nanbeige ok: {physical} physical / {} logical layers, {} vocabulary, {} tensors", c.n_layer, c.n_vocab, g.tensors.len());
+                if backend.is_none() { return Ok(()); }
+            }
             let types = kitt_inference::gpu_model::gpu_weight_types(&g);
             let b = backend::open(backend.as_deref(), device)?;
             if b.name() != "vulkan" {
@@ -5955,20 +5967,31 @@ fn template(g: &Gguf, e: &Engine) -> anyhow::Result<(Template, Option<Jinja>)> {
     let t = Template::detect(own);
     let muse = g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("muse-glimmer");
     let loyal = matches!(t, Template::Loyal { .. });
+    let llama = g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("llama");
+    if llama { anyhow::ensure!(matches!(t, Template::Llama3), "Llama-3 chat requires a matching embedded Llama-3 Instruct template"); }
+    let nanbeige = g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("nanbeige");
     let t = if muse { Template::Muse { effort: None } } else { t };
     detail!("chat template: {t:?}");
     let (name, src) = match (&e.chat_template, e.jinja) {
         (Some(f), _) => (f.display().to_string(), std::fs::read_to_string(f).with_context(|| format!("cannot read {}", f.display()))?),
         (None, true) => ("of the model".into(), own.context("the model has no chat template")?.to_string()),
         (None, false) if muse => ("Muse Glimmer GGUF".into(), own.context("Muse Glimmer requires a chat template")?.to_string()),
+        (None, false) if nanbeige => ("Nanbeige GGUF".into(), own.context("Nanbeige requires its GGUF chat template")?.to_string()),
         (None, false) if loyal => ("explicit-post GGUF".into(), own.context("Loyal-style GGUF requires a chat template")?.to_string()),
+        (None, false) if llama => ("Llama-3 GGUF".into(), own.context("Llama-3 requires a chat template")?.to_string()),
+        (None, false) if g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("smollm3") =>
+            ("SmolLM3 GGUF".into(), own.context("SmolLM3 requires its chat template")?.to_string()),
+        (None, false) if g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("granitemoe") =>
+            ("Granite 3.1 GGUF".into(), own.context("Granite 3.1 requires its chat template")?.to_string()),
+        (None, false) if g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("qwen2") =>
+            ("Qwen2 GGUF".into(), own.context("Qwen2 requires its embedded or explicitly supplied chat template")?.to_string()),
         (None, false) => return Ok((t, None)),
     };
     let arch = g.meta.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
     anyhow::ensure!(!kitt_inference::config::OWN_ARCHS.contains(&arch), "--chat-template and --jinja work only with Qwen-family models");
     let token = |k: &str| g.meta.get(k).and_then(|v| v.as_u64())
         .and_then(|id| g.meta.get("tokenizer.ggml.tokens")?.as_arr()?.get(id as usize)?.as_str().map(str::to_string)).unwrap_or_default();
-    let add_bos = g.meta.get("tokenizer.ggml.add_bos_token").and_then(|v| v.as_u64()) == Some(1);
+    let add_bos = g.meta.get("tokenizer.ggml.add_bos_token").and_then(|v| v.as_u64()).map_or(llama, |v| v == 1);
     let name = if muse && !name.contains("Muse Glimmer") { format!("Muse Glimmer: {name}") } else { name };
     let j = Jinja::new(&name, src, &token("tokenizer.ggml.bos_token_id"), &token("tokenizer.ggml.eos_token_id"), add_bos)?;
     detail!("chat template {name}: Jinja");
@@ -5990,6 +6013,7 @@ fn effort_levels(arch: &str, tpl: Template, names: Option<&[String]>) -> Vec<Str
         kitt_inference::inkling2::ARCH | kitt_inference::inkling2::ARCH_RUNS => lv(&["none", "minimal", "low", "medium", "high", "xhigh"]),
         kitt_inference::kolibri::ARCH => lv(&["none", "low", "medium", "high"]),
         "muse-glimmer" => lv(&["low", "medium", "high", "xhigh"]),
+        "llama" => lv(&["none"]),
         _ => match tpl { Template::Qwen4 { .. } => lv(&["off", "low", "high", "xhigh"]), Template::Loyal { .. } => lv(&["none", "low", "medium", "xhigh"]), _ => lv(&["none", "high"]) },
     }
 }

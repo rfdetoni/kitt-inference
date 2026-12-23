@@ -27,6 +27,9 @@ impl BoundaryProof {
     ///    its left inside `left` by an earlier special token; AND
     /// 2. No registered special token spans across the `left | right` boundary.
     pub fn is_safe_split(tok: &Tokenizer, left: &str, right: &str) -> bool {
+        if tok.uses_scored_spm() && !left.is_empty() && !right.is_empty() {
+            return false; // A fresh SPM fragment may acquire a synthetic space.
+        }
         Self::is_safe_split_with_tokens(tok.special_tokens(), left, right)
     }
 

@@ -3248,6 +3248,26 @@ extern "C" __global__ void rope_neox(float* x, int stride, int per, int n_rot, c
     }
 }
 
+// Llama GGUF projections are arranged as adjacent rotary pairs. Frequencies
+// are prepared once per loaded model (including Llama3 frequency divisors),
+// avoiding an expensive pow per token and per layer. Keep positions in device
+// memory so this kernel is compatible with captured decode graphs.
+extern "C" __global__ void rope_adjacent(float* x, int stride, int per, int n_rot,
+                                          const int* step, const double* freq) {
+    int i = threadIdx.x;
+    if (i >= n_rot / 2) return;
+    double theta = ((double)step[0] + (double)blockIdx.x) * freq[i];
+    double sd, cd;
+    sincos(theta, &sd, &cd);
+    float s = (float)sd, c = (float)cd;
+    for (int hd = 0; hd < per; hd++) {
+        float* h = x + (size_t)(blockIdx.x * per + hd) * stride;
+        float a = h[2 * i], b = h[2 * i + 1];
+        h[2 * i] = a * c - b * s;
+        h[2 * i + 1] = a * s + b * c;
+    }
+}
+
 extern "C" __global__ void add(float* x, const float* y, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] += y[i];

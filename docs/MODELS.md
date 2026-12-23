@@ -2,7 +2,7 @@
 
 > This guide is inherited from upstream. Model and GPU support has not yet been validated for this KITT Inference fork.
 
-Which GGUF files the upstream project runs, with which command, and what is limited per model. Flags are in
+Which GGUF families the engine implements, with which command, and what is limited per model. The [small-model benchmark panel](LOCAL_SMALL_MODELS.md) collects pinned GGUFs and validation scope. Flags are in
 [USAGE.md](USAGE.md). Speed tables are in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Architectures
@@ -11,11 +11,16 @@ Which GGUF files the upstream project runs, with which command, and what is limi
 |---|---|---|---|---|
 | [Muse Glimmer 1.5](#muse-glimmer-15) | `muse-glimmer` | CPU / CUDA native, experimental matrix offload | sampling / DFlash-2 | text, image, video; experimental |
 | Qwen3 | `qwen3`, `qwen3moe` | CUDA or Vulkan with `--gpu`, CPU without it | sampling | |
+| Qwen2.5 Coder | `qwen2` | CPU; single-slot CUDA (hardware validation pending) | sampling | Q/K/V projection bias; no per-head QK norm |
+| Llama 3.2 Instruct | `llama` | CPU; single-slot CUDA adjacent RoPE (hardware validation pending) | sampling | Llama3 BPE, explicit rotary divisors, embedded Jinja |
+| SmolLM3 | `smollm3` | CPU; single-slot CUDA adjacent RoPE (hardware validation pending) | sampling | NoPE every fourth layer, Smaug BPE, embedded Jinja |
+| Granite 3.1 MoE | `granitemoe` | CPU; single-slot CUDA (hardware validation pending) | sampling | full-attention MoE, embedding/attention/residual/logit scaling |
 | Qwen3-Next | `qwen3next` | same | sampling | |
 | [Loyal-6GB](#loyal-6gb) | `qwen35` | CPU / CUDA, Vulkan, HIP (experimental), hybrid matrix offload | sampling | text, XML tools; no built-in MTP |
 | Qwen3.5 / Qwen3.6, [Ternary Bonsai 2](#ternary-bonsai-2-2b-and-9b-ptq1_0) | `qwen35`, `qwen35moe` | same | sampling | |
 | Qwen3.8-Flash-Next, [Qwen4-35B-A3B](#qwen4-35b-a3b-ud-q5_k_m-395-gb) | `qwen4exp` | same | sampling | pass the first shard |
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | `minicpm5_moe` | CUDA with `--gpu`, CPU without it | sampling | text; `--mtp 0` |
+| [Nanbeige4.3-3B](#nanbeige43-3b) | `nanbeige` | CPU; single-slot CUDA implementation (hardware unqualified) | sampling | 22 shared-weight physical blocks, 44 distinct KV layers |
 | SenseNova-Loop | `sensenova_loop` | same | sampling | |
 | Recursive Flint | `flint` | same | sampling | |
 | [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | attention runs on the CPU |
@@ -48,6 +53,32 @@ VRAM variables of these models:
 `STRATA_DS_GPU_FRACTION` defaults to 0.9 for Gemma 4, GLM and Inkling 2, and to 0.95 for DeepSeek and GigaChat 4. On
 a card with less than 8 GB free it is 0.6 for Inkling 2 and 0.8 for DeepSeek and GigaChat 4. A pair such as
 `0.6,0.9` sets both values.
+
+## Nanbeige4.3-3B
+
+Use the official [GGUF repository](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF). The
+recommended initial test checkpoint for a 6 GiB device is
+`Nanbeige4.3-3B-Q4_K_M.gguf` (2,793,675,360 bytes; publisher SHA-256
+`13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8`).
+The BF16, Q6_K and Q8_0 files are larger. Start with a 4096-token context and explicit
+model selection rather than reserving the model's entire training context of 524288.
+
+```sh
+kitt-inference serve --model Nanbeige4.3-3B-Q4_K_M.gguf --fast-cpu --ctx 4096 --mtp 0 --addr 127.0.0.1:8080
+# GPU path (validate on your hardware):
+kitt-inference serve --model Nanbeige4.3-3B-Q4_K_M.gguf --gpu --backend cuda --ctx 4096 --chunk 256 --vram-margin 512 --mtp 0 --addr 127.0.0.1:8080
+```
+
+Native execution follows the model's `nanbeige.num_loops` and `skip_loop_final_norm`
+metadata. Every loop reuses its physical block weights but has independent causal K/V;
+the model's output RMSNorm also runs between loops when prescribed. Its 48 query heads
+are wider than the residual and attend eight key/value heads. No Q/K RMSNorm or query
+gate is inserted. The GGUF's scored SentencePiece tokenizer and embedded chat template
+are used automatically (XML tool calls and the model's thinking controls).
+Single-slot CPU/GPU text generation only; split GPU/RPC, LoRA and external draft
+models are rejected rather than silently changing execution. GPU hardware parity and
+performance are not established by synthetic CPU tests; tune and verify on the
+actual device before relying on longer contexts.
 
 ## Muse Glimmer 1.5
 

@@ -186,7 +186,7 @@ enum Mixer {
         snap: Option<(Buf, Buf, Buf, Buf, Buf)>,
     },
     /// `kc`, `vc`: the KV cache per slot.
-    Attn { q: GpuTensor, k: GpuTensor, v: GpuTensor, qn: Option<GpuTensor>, kn: Option<GpuTensor>, gate: Option<GpuTensor>, o: GpuTensor, kc: Vec<Buf>, vc: Vec<Buf>, qsa: Option<Qsa>, sink: Option<GpuTensor> },
+    Attn { q: GpuTensor, k: GpuTensor, v: GpuTensor, bias: Option<[GpuTensor; 3]>, qn: Option<GpuTensor>, kn: Option<GpuTensor>, gate: Option<GpuTensor>, o: GpuTensor, kc: Vec<Buf>, vc: Vec<Buf>, qsa: Option<Qsa>, sink: Option<GpuTensor> },
 }
 
 /// QSA indexer of an attention layer (qwen4exp, see `Model::qsa`): projections and norms, the pooled keys (128 floats
@@ -894,6 +894,7 @@ pub struct GpuModel<'a> {
     step_buf: Buf,
     /// [RoPE position, seq] for the current token when the RoPE position differs from the KV row (image prompts).
     rope_buf: Buf,
+    adjacent_freq: Option<Buf>,
     /// RoPE position minus KV row for the next token (0 for text-only).
     pub rope_offset: i32,
     /// Set during an image token's `step_embed`: its M-RoPE positions [t, y, x, z] are in `mrope_buf`.
@@ -1254,6 +1255,17 @@ fn image_reuse_keys(tokens: &[u32], keep: usize, draft_head: bool) -> &[u32] {
 }
 
 impl<'a> GpuModel<'a> {
+    /// Text RoPE uses the GGUF projection layout. Adjacent frequencies were
+    /// uploaded once at load, so decoding/prefill incur no per-step copies.
+    fn text_rope(&self, x: u64, stride: usize, heads: usize, per: usize, step: u64) -> anyhow::Result<()> {
+        let c = &self.m.cfg;
+        if let Some(freq) = &self.adjacent_freq {
+            self.gpu.rope_adjacent(x, stride, heads, per, c.n_rot, step, freq.addr())
+        } else {
+            self.gpu.rope_neox(x, stride, heads, per, c.n_rot, step, c.rope_base)
+        }
+    }
+
     /// `chunk`: prefill batch in tokens (0 = no batched prefill). `mtp`: load the MTP draft head (needs `nextn`).
     pub fn load(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize) -> anyhow::Result<GpuModel<'a>> {
         Self::load_part(m, gpu, ctx, chunk, vram_margin, k, 0..m.cfg.n_layer, 1, None)
@@ -1429,6 +1441,11 @@ impl<'a> GpuModel<'a> {
         host_layers: Option<usize>) -> anyhow::Result<GpuModel<'a>>
     {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
+        if m.cfg.adjacent_inv_freq.is_some() {
+            ensure!(gpu.name() == "cuda" && range.start == 0 && range.end == m.cfg.n_layer && ns == 1
+                && k == 0 && !snap && m.draft_model.is_none() && m.cfg.dflash.is_none() && m.loras.is_empty(),
+                "Adjacent RoPE GPU currently requires unsplit single-slot CUDA without drafts or LoRA");
+        }
         if m.cfg.is_muse() {
             ensure!(gpu.name() == "cuda" && ns == 1, "Muse native GPU forward currently requires CUDA and one sequence");
             ensure!(k == 0 || m.cfg.dflash.as_ref().is_some_and(|d| d.is_dflash2()), "Muse speculative GPU forward requires DFlash-2");
@@ -1448,6 +1465,22 @@ impl<'a> GpuModel<'a> {
             anyhow::bail!("tensor {} has type {}, which the {} backend does not support yet", t.name, GgmlType::from_u32(t.ty)?.name(), gpu.name());
         }
         let c = &m.cfg;
+        if c.granite_scales.is_some() {
+            ensure!(gpu.name() == "cuda" && range.start == 0 && range.end == c.n_layer && ns == 1
+                && k == 0 && !snap && m.draft_model.is_none() && c.dflash.is_none() && m.loras.is_empty(),
+                "Granite 3.1 currently requires single-slot unsplit CUDA without speculative drafts");
+        }
+        if c.qkv_bias() {
+            ensure!(gpu.name() == "cuda" && range.start == 0 && range.end == c.n_layer && ns == 1
+                && k == 0 && !snap && m.draft_model.is_none() && c.dflash.is_none()
+                && m.loras.is_empty(), "Qwen2 currently requires single-slot unsplit CUDA without speculative drafts");
+        }
+        if c.arch == "nanbeige" {
+            ensure!(range.start == 0 && range.end == c.n_layer && last && ns == 1,
+                "Nanbeige currently requires an unsplit single GPU slot");
+            ensure!(m.draft_model.is_none() && c.dflash.is_none() && c.eagle3.is_none() && m.loras.is_empty(),
+                "Nanbeige draft and LoRA paths are not yet qualified");
+        }
         let mut kv_host = if let Some(count) = host_layers {
             let mut host = vec![false; c.n_layer];
             host[c.n_layer - count..].fill(true);
@@ -1666,10 +1699,15 @@ impl<'a> GpuModel<'a> {
                     && !std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0");
                 Mixer::Attn {
                     q: lt(il, "attn_q.weight")?, k: lt(il, "attn_k.weight")?, v: lt(il, "attn_v.weight")?,
-                    qn: if c.arch == "minicpm5_moe" { None } else { Some(lt(il, "attn_q_norm.weight")?) },
-                    kn: if c.arch == "minicpm5_moe" { None } else { Some(lt(il, "attn_k_norm.weight")?) },
+                    bias: if c.qkv_bias() { Some([lt(il, "attn_q.bias")?, lt(il, "attn_k.bias")?, lt(il, "attn_v.bias")?]) } else { None },
+                    qn: if !c.qk_norm() { None } else { Some(lt(il, "attn_q_norm.weight")?) },
+                    kn: if !c.qk_norm() { None } else { Some(lt(il, "attn_k_norm.weight")?) },
                     gate: if c.separate_attention_gate() { Some(lt(il, "attn_gate.weight")?) } else { None },
-                    o: lt(il, "attn_output.weight")?,
+                    o: {
+                        let mut t = lt(il, "attn_output.weight")?;
+                        t.scale *= c.residual_scale();
+                        t
+                    },
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
                     kc: alloc_kv(il, gpu.kv_words(kv0 * kv, c.head_dim) * 2, head, cpu_reads, false)?,
                     vc: alloc_kv(il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2, head, cpu_reads, true)?,
@@ -1727,7 +1765,11 @@ impl<'a> GpuModel<'a> {
             Some((0..ns).map(|_| Ok((gpu.zeros::<f32>(16 * hcn * c.n_embd)?, gpu.zeros::<f32>(16 * hcn * c.n_embd)?))).collect::<anyhow::Result<Vec<_>>>()?)
         } else { None };
         ensure!(mapped_bytes.get() >= spill_bytes, "insufficient eligible FFN weights for the native GPU memory budget");
-        let output = if last { Some(up("output.weight").or_else(|_| up("token_embd.weight"))?) } else { None };
+        let output = if last {
+            let mut t = up("output.weight").or_else(|_| up("token_embd.weight"))?;
+            if let Some(granite) = c.granite_scales { t.scale /= granite.logit_divisor; }
+            Some(t)
+        } else { None };
         let dflash = if k > 0 && last && ns == 1 {
             if let Some(dc) = c.dflash.clone() {
                 dflash_check(m, &dc, gpu.name())?;
@@ -1888,6 +1930,7 @@ impl<'a> GpuModel<'a> {
                         q: lt(il, "attn_q.weight")?,
                         k: lt(il, "attn_k.weight")?,
                         v: lt(il, "attn_v.weight")?,
+                        bias: None,
                         qn: Some(lt(il, "nextn.enorm.weight")?),
                         kn: Some(lt(il, "nextn.hnorm.weight")?),
                         gate: None,
@@ -2040,6 +2083,12 @@ impl<'a> GpuModel<'a> {
         let amax = gpu.zeros::<i32>(TMAX)?;
         let (slots, step_buf) = (gpu.zeros::<i32>(TMAX * ke)?, gpu.zeros::<i32>(2 * TMAX)?);
         let rope_buf = gpu.zeros::<i32>(2 * TMAX)?;
+        let adjacent_freq = c.adjacent_inv_freq.as_ref().map(|freq| -> anyhow::Result<Buf> {
+            let bits: Vec<u64> = freq.iter().map(|v| v.to_bits()).collect();
+            let buffer = gpu.zeros::<u64>(bits.len())?;
+            gpu.put(&bits, &buffer, 0)?;
+            Ok(buffer)
+        }).transpose()?;
         let gpu_mrope = gpu.zeros::<i32>(8)?;
         let pf_min = chunk.min(ctx);
         let pf_slab_rest = prefill::Scratch::slab_bytes(m, pf_min);
@@ -2365,7 +2414,7 @@ impl<'a> GpuModel<'a> {
             crate::say!("CUDA dense weights: {} MiB mapped from host RAM", mapped_bytes.get() >> 20);
         }
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache_ram_margin: 0, mapped_weight_bytes: mapped_bytes.get(), host_kv_bytes, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, checkpoint_identity: Default::default(), bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, adjacent_freq, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache_ram_margin: 0, mapped_weight_bytes: mapped_bytes.get(), host_kv_bytes, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, checkpoint_identity: Default::default(), bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, kv_page: paged, kv_shared: if paged > 0 { vec![0; ns] } else { vec![] },
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, kv_host, hand: Vec::new() })
@@ -4495,6 +4544,10 @@ impl<'a> GpuModel<'a> {
                 }
             }
             res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il), false)?;
+            if c.loop_norm_after(il) {
+                if res != 0 { g.add(x, res, nt * ne)?; res = 0; }
+                g.rms_norm(x, ne, self.output_norm.as_ref().context("missing Nanbeige loop norm")?.ptr, x, ne, ne, nt, eps)?;
+            }
             if let Some(df) = &self.dflash {
                 if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
                     if res != 0 { g.add(x, res, nt * ne)?; res = 0; }
@@ -6038,12 +6091,14 @@ impl<'a> GpuModel<'a> {
                     }
                     g.kv_store(p("kraw"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
                     g.attn_decode_q(p("qg"), kc[self.cur].addr(), vc[self.cur].addr(), 0, p("att"), p("attp"), step,
-                        nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq, nt, 0, 0, 0, 0, win)?;
+                        nh, nkv, hd, c.attention_scale(), gq, nt, 0, 0, 0, 0, win)?;
                     g.sigmoid_mul(p("att"), p("q"), nt * nh * hd)?;
                     mv(o, "att", nh * hd, "mix", ne)?;
                 }
-                Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, .. } => {
-                    let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
+                Mixer::Attn { q, k, v, bias, qn, kn, o, kc, vc, qsa, .. } => {
+                    let norms = qn.as_ref().zip(kn.as_ref());
+                    let qbuf = if norms.is_some() { p("q") } else { p("qg") };
+                    let kbuf = if norms.is_some() { p("k") } else { p("kraw") };
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     if mixer_gemm {
                         g.gemm_dense(q, nt, p("h"), ne, p("qg"), nh * qs, 0)?;
@@ -6054,7 +6109,13 @@ impl<'a> GpuModel<'a> {
                     } else {
                         g.batch(&mut || { mv2(q, k, "qg", "kraw")?; mv(v, "h", ne, "v", kv) })?;
                     }
+                    if let Some([qb, kb, vb]) = bias {
+                        g.vit_bias(p("qg"), nh * qs, qb.ptr, nt, nh * qs, 0)?;
+                        g.vit_bias(p("kraw"), kv, kb.ptr, nt, kv, 0)?;
+                        g.vit_bias(p("v"), kv, vb.ptr, nt, kv, 0)?;
+                    }
                     if !self.rows.is_empty() {
+                        let (qn, kn) = norms.context("Q/K normalization required for batched slots")?;
                         // One token per slot (`step_rows`): each row reads and extends its own slot's KV.
                         let at = |n: &str, r: usize, w: usize| p(n) + (4 * r * w) as u64;
                         g.batch(&mut || {
@@ -6106,35 +6167,37 @@ impl<'a> GpuModel<'a> {
                         };
                         for (r, &(sl, pos)) in self.rows.iter().enumerate() {
                             g.attn_decode_q(at("q", r, nh * hd), kc[sl].addr(), vc[sl].addr(), if c.q_gate { at("qg", r, nh * qs) } else { 0 }, at("att", r, nh * hd),
-                                            p("attp"), step + 8 * r as u64, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq_min(pos, 1), 1, 0,
+                                            p("attp"), step + 8 * r as u64, nh, nkv, hd, c.attention_scale(), gq_min(pos, 1), 1, 0,
                                             if sel == 0 { 0 } else { sel + (4 * r * sst) as u64 }, sst, sink_addr, win)?;
                         }
                         mv(o, rot("att", nh * hd, 0)?, nh * hd, "mix", ne)?;
                     } else {
                     // The fused kernel turns by `step`, a row under a window: there RoPE takes the positions in `rope`.
-                    if use_rope && self.rope_offset == 0 && !self.mrope && kw == 0 {
+                    if let Some((qn, kn)) = norms.filter(|_| use_rope && self.rope_offset == 0 && !self.mrope && kw == 0) {
                         g.batch(&mut || g.rms_norm_rope_qk(p("qg"), qs, qn.ptr, p("q"), nt * nh, nh, p("kraw"), kn.ptr, p("k"), nt * nkv, nkv,
                                                            hd, eps, c.n_rot, step, c.rope_base, p("v"), kc[self.cur].addr(), vc[self.cur].addr()))?;
                     } else {
-                        g.batch(&mut || {
-                            g.rms_norm(p("qg"), qs, qn.ptr, p("q"), hd, hd, nt * nh, eps)?;
-                            g.rms_norm(p("kraw"), hd, kn.ptr, p("k"), hd, hd, nt * nkv, eps)?;
-                            Ok(())
-                        })?;
+                        if let Some((qn, kn)) = norms {
+                            g.batch(&mut || {
+                                g.rms_norm(p("qg"), qs, qn.ptr, qbuf, hd, hd, nt * nh, eps)?;
+                                g.rms_norm(p("kraw"), hd, kn.ptr, kbuf, hd, hd, nt * nkv, eps)?;
+                                Ok(())
+                            })?;
+                        }
                         if use_rope {
                             g.batch(&mut || {
                                 // An image token turns each section of pairs by its own position.
                                 if let (true, Some(sec)) = (self.mrope, c.mrope_sections) {
-                                    g.rope_mrope(p("q"), hd, nt * nh, nh, c.n_rot, self.mrope_buf.addr(), c.rope_base, sec)?;
-                                    return g.rope_mrope(p("k"), hd, nt * nkv, nkv, c.n_rot, self.mrope_buf.addr(), c.rope_base, sec);
+                                    g.rope_mrope(qbuf, hd, nt * nh, nh, c.n_rot, self.mrope_buf.addr(), c.rope_base, sec)?;
+                                    return g.rope_mrope(kbuf, hd, nt * nkv, nkv, c.n_rot, self.mrope_buf.addr(), c.rope_base, sec);
                                 }
                                 let rope = if self.mrope { self.mrope_buf.addr() } else { rope };
-                                g.rope_neox(p("q"), hd, nt * nh, nh, c.n_rot, rope, c.rope_base)?;
-                                g.rope_neox(p("k"), hd, nt * nkv, nkv, c.n_rot, rope, c.rope_base)?;
+                                self.text_rope(qbuf, hd, nt * nh, nh, rope)?;
+                                self.text_rope(kbuf, hd, nt * nkv, nkv, rope)?;
                                 Ok(())
                             })?;
                         }
-                        g.kv_store(p("k"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
+                        g.kv_store(kbuf, p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
                     }
                     if kv_only { return Ok(0) }
                     let (sel, sst) = match (qsa, &self.qsa) {
@@ -6158,9 +6221,9 @@ impl<'a> GpuModel<'a> {
                     // reads its host-backed KV through the device kernel.
                     let host = self.first == 0 && self.next.is_none() && self.rpc.is_empty()
                         && self.kv_page == 0 && sel == 0 && sink_addr == 0 && win == 0 && self.kv_host.get(il).copied().unwrap_or(false)
-                        && g.attn_host(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
-                    let aq = if host { 0 } else { g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
-                                             1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };
+                        && g.attn_host(qbuf, kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, c.attention_scale(), nt)?;
+                    let aq = if host { 0 } else { g.attn_decode_q(qbuf, kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
+                                             c.attention_scale(), gq, nt, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };
                     if out_gemm {
                         g.gemm_dense(o, nt, p("att"), nh * hd, p("mix"), ne, 0)?;
                     } else if aq != 0 {
@@ -6289,8 +6352,8 @@ impl<'a> GpuModel<'a> {
                         })?;
                     }
                     let route = || match bias {
-                        Some(bias) => g.minicpm5_moe_route(p("rl"), bias.ptr, c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, hid, hmin),
-                        None => g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, c.router_sigmoid, hid, hmin),
+                        Some(bias) => g.minicpm5_moe_route(p("rl"), bias.ptr, c.n_expert, k, c.gpu_expert_weights_scale(), lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, hid, hmin),
+                        None => g.moe_route(p("rl"), c.n_expert, k, c.gpu_expert_weights_scale(), lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, c.router_sigmoid, hid, hmin),
                     };
                     // With a CPU part the route (which raises the worker's request) goes right after the router, so the
                     // shared expert's gate/up and the rotation run while the CPU computes its experts: Qwen3.8-Flash-Next

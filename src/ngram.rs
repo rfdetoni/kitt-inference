@@ -928,9 +928,23 @@ struct LookupGate {
     sample_clock: u8,
     misses: u8,
     loss_streak: u8,
+    pause_level: u8,
+    /// None when no standalone comparison was measured (e.g. a hybrid draft).
+    profitable: Option<bool>,
 }
 
 impl LookupGate {
+    const BASE_PAUSE: u8 = 8;
+    const MAX_PAUSE_LEVEL: u8 = 3; // at most 64 scalar rounds before probing again
+
+    fn pause(&mut self) {
+        // A third lookup miss may already have scheduled a pause before the
+        // enclosing round's timing is observed. Never charge that round twice.
+        if self.cooldown != 0 { return; }
+        self.cooldown = Self::BASE_PAUSE << self.pause_level;
+        self.pause_level = (self.pause_level + 1).min(Self::MAX_PAUSE_LEVEL);
+    }
+
     /// Periodically time a real scalar round; a failed lookup would include search overhead.
     fn scalar_probe(&mut self) -> bool {
         let probe = self.sample_clock == 0;
@@ -954,21 +968,40 @@ impl LookupGate {
             self.misses += 1;
             if self.misses >= 3 {
                 self.misses = 0;
-                self.cooldown = 8;
+                self.pause();
             }
         }
     }
 
     fn feedback(&mut self, drafted: usize, accepted: usize, expensive: bool) {
+        let profitable = self.profitable.take().unwrap_or(true);
         if drafted == 0 { return; }
         let accepted = accepted.min(drafted);
         if accepted == 0 || expensive {
             self.depth = Some((drafted / 2).max(1));
-            if drafted == 1 || expensive { self.cooldown = 8; }
-        } else if accepted == drafted {
-            self.depth = Some(drafted.saturating_add(1));
+            if drafted == 1 || expensive { self.pause(); }
         } else {
-            self.depth = Some(accepted.saturating_add(1).min(drafted));
+            if profitable { self.pause_level = 0; }
+            if accepted < drafted {
+                self.depth = Some(accepted.saturating_add(1).min(drafted));
+            } else if profitable && let Some(depth) = self.depth && drafted >= depth {
+                self.depth = Some(depth.saturating_add(1));
+            }
+            // A short, fully accepted proposal only proves the offered prefix,
+            // not a smaller optimal depth. Keep the calibrated ceiling (None)
+            // or previously learned depth when room/host/match length capped it.
+            // A measured break-even round is not evidence to increase it.
+        }
+    }
+
+    /// Search returned no draft, but the host still paid for scanning history.
+    /// Do not let that cost contaminate the scalar baseline. A clearly costly
+    /// miss should pause immediately rather than requiring three more scans.
+    fn observe_miss(&mut self, elapsed_ns: u64) {
+        if let Some(plain) = self.plain_ns
+            && u128::from(elapsed_ns) * 2 > u128::from(plain) * 3 {
+            self.pause();
+            self.misses = 0;
         }
     }
 
@@ -988,6 +1021,7 @@ impl LookupGate {
         let Some(plain) = self.plain_ns else { return false };
         let cost = u128::from(elapsed_ns);
         let comparable = u128::from(plain) * (accepted.min(drafted) as u128 + 1);
+        self.profitable = Some(cost * 20 <= comparable.saturating_mul(19));
         if cost * 10 <= comparable.saturating_mul(11) {
             self.loss_streak = 0;
             return false;
@@ -1020,6 +1054,7 @@ pub struct NgramDrafter {
     gate: LookupGate,
     expensive_round: bool,
     sample_scalar: bool,
+    lookup_attempted: bool,
 }
 
 impl NgramDrafter {
@@ -1075,6 +1110,7 @@ impl NgramDrafter {
             gate: LookupGate::default(),
             expensive_round: false,
             sample_scalar: false,
+            lookup_attempted: false,
         })
     }
 
@@ -1103,6 +1139,7 @@ impl NgramDrafter {
         self.gate = LookupGate::default();
         self.expensive_round = false;
         self.sample_scalar = false;
+        self.lookup_attempted = false;
         if let Some(m) = &mut self.map_k {
             m.begin(&[]);
         }
@@ -1127,6 +1164,7 @@ impl NgramDrafter {
         self.gate = LookupGate::default();
         self.expensive_round = false;
         self.sample_scalar = false;
+        self.lookup_attempted = false;
         if let Some(m) = &mut self.map_k {
             m.begin(&self.history);
         }
@@ -1174,9 +1212,11 @@ impl NgramDrafter {
         self.last_matched_n = 0;
         self.expensive_round = false;
         self.sample_scalar = false;
+        self.lookup_attempted = false;
         if cap == 0 {
             return Vec::new();
         }
+        self.lookup_attempted = true;
         let mut out = Vec::new();
         for &ty in &self.cfg.types {
             let (res, mn) = match ty {
@@ -1284,13 +1324,17 @@ impl NgramDrafter {
         self.last_matched_n = 0;
         self.expensive_round = false;
         self.sample_scalar = false;
+        self.lookup_attempted = false;
     }
 
     /// Optional cost feedback, using only actual standalone lookup/scalar round durations.
     pub fn observe_round(&mut self, elapsed: std::time::Duration, accepted: usize) {
-        if self.adaptive && (self.last_draft_len > 0 || self.sample_scalar) {
-            let elapsed_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        if !self.adaptive { return; }
+        let elapsed_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        if self.last_draft_len > 0 || self.sample_scalar {
             self.expensive_round = self.gate.observe(elapsed_ns, self.last_draft_len, accepted);
+        } else if self.lookup_attempted {
+            self.gate.observe_miss(elapsed_ns);
         }
     }
 
@@ -1470,6 +1514,97 @@ mod tests {
         assert_eq!(gate.limit(8), 8);
         gate.lookup_result(true);
         assert_eq!(gate.misses, 0);
+    }
+
+    #[test]
+    fn lookup_gate_backoff_is_bounded_and_recovers_on_profitable_work() {
+        let mut gate = LookupGate::default();
+        assert!(!gate.observe(1000, 0, 0));
+        for pause in [8, 16, 32, 64, 64] {
+            assert_eq!(gate.limit(8), 8);
+            gate.lookup_result(false);
+            gate.observe_miss(1600); // costly history scan, no candidate
+            assert_eq!(gate.plain_ns, Some(1000)); // not a scalar sample
+            assert!((0..pause).all(|_| gate.limit(8) == 0));
+            assert_eq!(gate.cooldown, 0);
+        }
+        assert_eq!(gate.limit(8), 8);
+        gate.lookup_result(true);
+        assert!(!gate.observe(1500, 3, 3)); // 4 tokens in 1.5 scalar rounds
+        gate.feedback(3, 3, false);
+        assert_eq!(gate.pause_level, 0);
+        gate.observe_miss(1600);
+        assert!((0..8).all(|_| gate.limit(8) == 0));
+        assert_eq!(gate.limit(8), 8);
+    }
+
+    #[test]
+    fn lookup_gate_neutral_or_clipped_proposals_do_not_mislearn_depth() {
+        let mut gate = LookupGate::default();
+        assert!(!gate.observe(1000, 0, 0));
+        assert!(!gate.observe(1500, 1, 1));
+        gate.feedback(1, 1, false); // short match at calibrated 8
+        assert_eq!(gate.limit(8), 8);
+        gate.feedback(8, 0, false); // learn 4 from rejected proposal
+        assert_eq!(gate.limit(8), 4);
+        assert_eq!(gate.limit(1), 1); // temporary request/host bound
+        assert!(!gate.observe(1500, 1, 1));
+        gate.feedback(1, 1, false);
+        assert_eq!(gate.limit(8), 4); // do not shrink to 2 or grow untested
+        assert!(!gate.observe(5100, 4, 4)); // neutral/slightly slower
+        gate.feedback(4, 4, false);
+        assert_eq!(gate.limit(8), 4); // no expansion without measured win
+        assert!(!gate.observe(2500, 4, 4));
+        gate.feedback(4, 4, false);
+        assert_eq!(gate.limit(8), 5);
+    }
+
+    #[test]
+    fn lookup_gate_costly_misses_reduce_repeated_search_attempts() {
+        let mut gate = LookupGate::default();
+        let mut searches = 0;
+        assert!(!gate.observe(1000, 0, 0));
+        for _ in 0..256 {
+            if gate.limit(8) > 0 {
+                searches += 1;
+                gate.lookup_result(false);
+                gate.observe_miss(1600);
+            }
+        }
+        // Old fixed 8-round pause after 3 misses required 72 scans on
+        // this no-match workload. Adaptive cooldown remains bounded, probing
+        // 7 times rather than repeatedly spending more than scalar cost.
+        assert_eq!(searches, 7);
+    }
+
+    #[test]
+    fn standalone_expensive_miss_uses_cost_backoff_without_polluting_scalar_baseline() {
+        let cfg = NgramConfig {
+            types: vec![SpecType::NgramSimple],
+            size_n: 3, size_m: 8, draft_max: 8, ..Default::default()
+        };
+        let mut d = NgramDrafter::new(cfg, None).unwrap();
+        d.adaptive = true;
+        d.begin(&[1, 2, 3]);
+        assert!(d.draft_standalone(4, 8).is_empty()); // periodic scalar probe
+        d.observe_round(std::time::Duration::from_nanos(1000), 0);
+        d.accept(&[4]);
+        assert!(d.draft_standalone(5, 8).is_empty()); // actual no-match lookup
+        assert!(d.lookup_attempted && !d.sample_scalar);
+        d.observe_round(std::time::Duration::from_nanos(1600), 0);
+        d.accept(&[5]);
+        assert_eq!(d.gate.plain_ns, Some(1000));
+        assert_eq!(d.gate.cooldown, 8);
+        for t in 6..14 {
+            assert!(d.draft_standalone(t, 8).is_empty());
+            assert!(!d.lookup_attempted && d.sample_scalar);
+            d.observe_round(std::time::Duration::from_nanos(1000), 0);
+            d.accept(&[t]);
+        }
+        assert!(d.draft_standalone(14, 8).is_empty());
+        assert!(d.lookup_attempted); // bounded reprobe
+        d.begin(&[90, 91, 92]);
+        assert_eq!(d.gate.pause_level, 0); // new prompt does not inherit a poor policy
     }
 
     #[test]

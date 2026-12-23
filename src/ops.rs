@@ -63,6 +63,19 @@ pub fn rope_neox(x: &mut [f32], n_rot: usize, pos: usize, base: f32) {
     }
 }
 
+/// Llama-3 GGUF rotary embedding on adjacent pairs, using the explicit
+/// frequency factors (already folded into the inverse frequencies at load).
+pub fn rope_adjacent(x: &mut [f32], pos: usize, inv_freq: &[f64]) {
+    debug_assert_eq!(x.len(), inv_freq.len() * 2);
+    for (pair, &freq) in x.chunks_exact_mut(2).zip(inv_freq) {
+        let (s, c) = (pos as f64 * freq).sin_cos();
+        let (s, c) = (s as f32, c as f32);
+        let (a, b) = (pair[0], pair[1]);
+        pair[0] = a * c - b * s;
+        pair[1] = a * s + b * c;
+    }
+}
+
 /// LayerNorm over one row (`ggml_norm`, not RMS): mean/variance over all features, then `w`/`b`.
 pub fn layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32, out: &mut [f32]) {
     let n = x.len();
@@ -557,6 +570,15 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_rope_keeps_each_llama_pair_independent() {
+        let mut x = [1.0, 0.0, 0.0, 2.0];
+        // With a divisor 2 in the second pair, the angle there is pi/4.
+        rope_adjacent(&mut x, 1, &[std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_4]);
+        let want = [0.0, 1.0, -std::f32::consts::SQRT_2, std::f32::consts::SQRT_2];
+        assert!(x.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6));
+    }
 
     #[test]
     fn min_p_drops_the_unlikely_tokens() {

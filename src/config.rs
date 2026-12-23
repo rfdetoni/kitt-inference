@@ -83,7 +83,7 @@ fn arch(name: &str) -> Option<Arch> {
         // Recursive Flint: Qwen-style attention with sliding windows, per-head QK norms and attention sinks.
         "flint" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
         "muse-glimmer" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: &[] },
-        "qwen3" | "qwen3moe" | "minicpm5_moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
+        "qwen2" | "qwen3" | "qwen3moe" | "minicpm5_moe" | "nanbeige" | "llama" | "granitemoe" | "smollm3" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
         _ => return None,
     })
 }
@@ -322,8 +322,18 @@ fn hadamard_dense_draft_block_is_plain() {
     assert!(e.contains("MTP draft block"), "{e}");
 }
 
+/// Granite 3.1 uses explicit muP scales instead of Llama/Qwen's defaults.
+#[derive(Clone, Copy, Debug)]
+pub struct GraniteScales {
+    pub embedding: f32,
+    pub attention: f32,
+    pub residual: f32,
+    pub logit_divisor: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
+    pub granite_scales: Option<GraniteScales>,
     /// Muse Glimmer output multiplier and tanh cap, read from GGUF.
     pub muse_logits: Option<(f32, f32)>,
     pub arch: String,
@@ -337,6 +347,9 @@ pub struct ModelConfig {
     /// Qwen3-VL/3.5 M-RoPE section sizes (sum = `n_rot/2`); `None` uses 1-D RoPE.
     pub mrope_sections: Option<[usize; 4]>,
     pub rope_base: f32,
+    /// Llama-3 GGUF Q/K rows use adjacent pairs and per-pair frequency factors.
+    /// CPU inverse frequencies include the validated rope_freqs.weight divisor.
+    pub adjacent_inv_freq: Option<Vec<f64>>,
     pub eps: f32,
     pub n_vocab: usize,
     /// Dense FFN size (0 for MoE).
@@ -376,6 +389,8 @@ pub struct ModelConfig {
     pub mhc_layer_kinds: Vec<u8>,
     /// Physical weight layer index for each virtual execution layer `0..n_layer` (`phys_layer[il] == il` unless looped).
     pub phys_layer: Vec<usize>,
+    /// Physical block count for Nanbeige; intermediate loop boundaries apply output RMSNorm.
+    pub loop_norm_interval: usize,
     /// Per-layer (n-gram) embedding width (qwen4exp; 0 = none).
     pub n_embd_ple: usize,
     /// QSA sparse attention indexer (qwen4exp): heads, head size, and the number of cells kept per row
@@ -400,7 +415,7 @@ impl ModelConfig {
         let arch = g.get("general.architecture")?.as_str().context("general.architecture")?.to_string();
         let Some(a) = self::arch(&arch) else {
             ensure!(!OWN_ARCHS.contains(&arch.as_str()), "'{arch}' models run with chat, generate, bench and serve only");
-            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe, muse-glimmer)")
+            bail!("unsupported architecture '{arch}' (supported: qwen2, qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe, muse-glimmer, nanbeige, llama [Llama-3 BPE + explicit RoPE factors], granitemoe, smollm3)")
         };
         let opt = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let req = |k: &str| -> anyhow::Result<usize> {
@@ -409,7 +424,23 @@ impl ModelConfig {
         };
         let f = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_f32());
         let n_nextn = opt("nextn_predict_layers");
-        let n_layer = req("block_count")?.checked_sub(n_nextn).context("nextn exceeds block_count")?;
+        let n_phys = req("block_count")?.checked_sub(n_nextn).context("nextn exceeds block_count")?;
+        let nanbeige = arch == "nanbeige";
+        let (n_layer, loop_norm_interval) = if nanbeige {
+            let n_loops = match g.meta.get("nanbeige.num_loops") {
+                None => 1,
+                Some(v) => usize::try_from(v.as_u64().context("invalid nanbeige.num_loops")?)?,
+            };
+            let total = n_phys.checked_mul(n_loops).context("Nanbeige logical layer count overflow")?;
+            ensure!(n_phys > 0 && n_loops > 0 && total <= 512 && n_nextn == 0,
+                "unsupported Nanbeige physical/loop layer count");
+            let skip = match g.meta.get("nanbeige.skip_loop_final_norm") {
+                None | Some(crate::gguf::Value::Bool(false)) => false,
+                Some(crate::gguf::Value::Bool(true)) => true,
+                _ => bail!("invalid nanbeige.skip_loop_final_norm"),
+            };
+            (total, if n_loops > 1 && !skip { n_phys } else { 0 })
+        } else { (n_phys, 0) };
         // Loyal retains the upstream MTP count, but ships only the trunk.
         let n_nextn = if g.meta.get("prism.hadamard.sign_mode").and_then(|v| v.as_str()) == Some("explicit-post")
             && !g.tensors.contains_key(&format!("blk.{n_layer}.nextn.eh_proj.weight")) { 0 } else { n_nextn };
@@ -501,7 +532,7 @@ impl ModelConfig {
         };
         let first_missing = (0..n_layer).find(|&il| !has_blk(il));
         let phys_layer: Vec<usize> = (0..n_layer).map(|il| {
-            if has_blk(il) {
+            if nanbeige { il % n_phys } else if has_blk(il) {
                 il
             } else if let Some((st, en)) = loop_span {
                 st + (il.saturating_sub(st)) % (en - st)
@@ -517,12 +548,64 @@ impl ModelConfig {
         let swa = flags("attention.sliding_window_pattern")?.unwrap_or_else(|| {
             (0..n_layer).map(|i| muse && (i + 1) % 4 != 0).collect()
         });
-        let rope_layer = if muse { swa.clone() } else {
+        let rope_layer = if muse { swa.clone() } else if arch == "smollm3" {
+            // Official SmolLM3 uses position-free attention every fourth layer.
+            let expected: Vec<bool> = (0..n_layer).map(|il| (il + 1) % 4 != 0).collect();
+            if let Some(actual) = flags("attention.rope_pattern")? {
+                ensure!(actual == expected, "unsupported SmolLM3 NoPE layer pattern");
+            }
+            expected
+        } else {
             flags("attention.rope_pattern")?.unwrap_or_else(|| vec![true; n_layer])
         };
         let n_swa = opt("attention.sliding_window");
         anyhow::ensure!(!swa.contains(&true) || n_swa > 0, "sliding-window layers without attention.sliding_window");
         let emb = g.tensors.get("token_embd.weight").context("missing tensor token_embd.weight")?;
+        if nanbeige {
+            let nkv = req("attention.head_count_kv")?;
+            let ff = req("feed_forward_length")?;
+            let q = n_head.checked_mul(head_dim).context("Nanbeige Q width overflow")?;
+            let kv = nkv.checked_mul(head_dim).context("Nanbeige KV width overflow")?;
+            ensure!(n_embd > 0 && head_dim > 0 && head_dim % 2 == 0 && nkv > 0 && n_head % nkv == 0 && ff > 0
+                && n_expert == 0 && !has_delta && n_swa == 0 && !swa.iter().any(|r| *r)
+                && rope_layer.iter().all(|r| *r) && mhc_streams == 0 && opt("hyper_connection.count") == 0
+                && opt("embedding_length_per_layer_input") == 0 && opt("attention.indexer.top_k") == 0
+                && f("attention.layer_norm_rms_epsilon").is_some_and(|e| e.is_finite() && e > 0.)
+                && f("rope.freq_base").is_some_and(|e| e.is_finite() && e > 0.), "unsupported Nanbeige geometry");
+            ensure!(opt("rope.dimension_count") == 0 || opt("rope.dimension_count") == head_dim,
+                "Nanbeige requires full RoPE");
+            ensure!(opt("attention.value_length") == 0 || opt("attention.value_length") == head_dim,
+                "Nanbeige requires equal key and value head widths");
+            ensure!(g.meta.get("prism.hadamard.version").is_none()
+                && g.meta.get("nanbeige.rope.dimension_sections").is_none()
+                && !g.tensors.contains_key("blk.0.attn_sinks.weight"), "unsupported Nanbeige extension");
+            ensure!(emb.dims.len() == 2 && emb.dims[0] == n_embd as u64 && emb.dims[1] > 0, "invalid Nanbeige embeddings");
+            let check = |name: &str, dims: &[usize]| -> anyhow::Result<()> {
+                let t = g.tensors.get(name).with_context(|| format!("missing Nanbeige tensor {name}"))?;
+                ensure!(t.dims.iter().copied().eq(dims.iter().map(|&d| d as u64)), "{name}: expected {dims:?}, got {:?}", t.dims);
+                let ty = crate::quant::GgmlType::from_u32(t.ty)?;
+                ensure!(dims.len() != 1 || matches!(ty, crate::quant::GgmlType::F32), "{name}: Nanbeige norms must be F32");
+                Ok(())
+            };
+            check("output_norm.weight", &[n_embd])?;
+            if g.tensors.contains_key("output.weight") { check("output.weight", &[n_embd, emb.dims[1] as usize])?; }
+            for il in 0..n_phys {
+                for (suffix, dims) in [
+                    ("attn_norm.weight", &[n_embd][..]), ("ffn_norm.weight", &[n_embd]),
+                    ("attn_q.weight", &[n_embd, q]), ("attn_k.weight", &[n_embd, kv]), ("attn_v.weight", &[n_embd, kv]),
+                    ("attn_output.weight", &[q, n_embd]), ("ffn_gate.weight", &[n_embd, ff]),
+                    ("ffn_up.weight", &[n_embd, ff]), ("ffn_down.weight", &[ff, n_embd]),
+                ] { check(&format!("blk.{il}.{suffix}"), dims)?; }
+            }
+            for name in g.tensors.keys() {
+                if let Some((il, suffix)) = name.strip_prefix("blk.").and_then(|n| n.split_once('.')) {
+                    ensure!(il.parse::<usize>().is_ok_and(|i| i < n_phys) &&
+                        matches!(suffix, "attn_norm.weight" | "ffn_norm.weight" | "attn_q.weight" | "attn_k.weight" | "attn_v.weight"
+                            | "attn_output.weight" | "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight"),
+                        "unsupported Nanbeige block tensor {name}");
+                }
+            }
+        }
         let muse_logits = if muse {
             let scale = f("logit_scale").context("Muse Glimmer requires logit_scale")?;
             let cap = f("final_logit_softcapping").unwrap_or(0.0);
@@ -564,7 +647,204 @@ impl ModelConfig {
             }
             Some((scale, cap))
         } else { None };
+        if arch == "qwen2" {
+            // Qwen2/Coder has biased Q/K/V projections but no per-head Q/K RMSNorm.
+            // Accept ordinary dense RoPE/SwiGLU only; no custom rotary scaling,
+            // sliding windows, recurrent layers or silently omitted bias tensors.
+            let nkv = req("attention.head_count_kv")?;
+            let ff = opt("feed_forward_length");
+            let rotary = opt("rope.dimension_count");
+            ensure!(n_layer > 0 && n_layer <= 512 && n_nextn == 0 && n_embd > 0
+                && n_head > 0 && nkv > 0 && n_head.is_multiple_of(nkv)
+                && head_dim > 0 && head_dim.is_multiple_of(2)
+                && n_head.checked_mul(head_dim) == Some(n_embd)
+                && (rotary == 0 || rotary == head_dim) && ff > 0 && n_expert == 0
+                && !has_delta && n_swa == 0 && !swa.contains(&true) && !rope_layer.contains(&false)
+                && opt("hyper_connection.count") == 0 && mhc_streams == 0
+                && opt("embedding_length_per_layer_input") == 0 && opt("attention.indexer.head_count") == 0
+                && (opt("attention.value_length") == 0 || opt("attention.value_length") == head_dim)
+                && f("attention.layer_norm_rms_epsilon").is_some_and(|x| x.is_finite() && x > 0.)
+                && f("rope.freq_base").is_none_or(|x| x.is_finite() && x > 0.)
+                && phys_layer.iter().copied().eq(0..n_layer)
+                && !g.meta.contains_key("qwen2.rope.dimension_sections")
+                && !g.meta.contains_key("prism.hadamard.version")
+                && g.meta.iter().filter(|(k, _)| k.starts_with("qwen2.rope.scaling."))
+                    .all(|(k, v)| k == "qwen2.rope.scaling.type" && v.as_str() == Some("none")),
+                "unsupported dense Qwen2 geometry or rotary scaling");
+            ensure!(emb.dims.len() == 2 && emb.dims[0] == n_embd as u64 && emb.dims[1] > 0,
+                "invalid Qwen2 embedding dimensions");
+            let ne = n_embd as u64;
+            let kv = nkv.checked_mul(head_dim).context("Qwen2 KV width overflow")? as u64;
+            let ff = ff as u64;
+            let check = |name: &str, dims: &[u64], bias: bool| -> anyhow::Result<()> {
+                let t = g.tensors.get(name).with_context(|| format!("missing Qwen2 tensor {name}"))?;
+                ensure!(t.dims == dims, "{name}: expected {dims:?}, got {:?}", t.dims);
+                let ty = crate::quant::GgmlType::from_u32(t.ty)?;
+                ensure!(!bias || ty == crate::quant::GgmlType::F32, "{name}: expected F32 bias");
+                Ok(())
+            };
+            check("token_embd.weight", &[ne, emb.dims[1]], false)?;
+            check("output_norm.weight", &[ne], false)?;
+            if g.tensors.contains_key("output.weight") { check("output.weight", &[ne, emb.dims[1]], false)?; }
+            for il in 0..n_layer {
+                for (suffix, dims, bias) in [
+                    ("attn_norm.weight", &[ne][..], false), ("ffn_norm.weight", &[ne], false),
+                    ("attn_q.weight", &[ne, ne], false), ("attn_k.weight", &[ne, kv], false),
+                    ("attn_v.weight", &[ne, kv], false), ("attn_output.weight", &[ne, ne], false),
+                    ("attn_q.bias", &[ne], true), ("attn_k.bias", &[kv], true), ("attn_v.bias", &[kv], true),
+                    ("ffn_gate.weight", &[ne, ff], false), ("ffn_up.weight", &[ne, ff], false),
+                    ("ffn_down.weight", &[ff, ne], false),
+                ] {
+                    check(&format!("blk.{il}.{suffix}"), dims, bias)?;
+                }
+                for suffix in ["attn_q_norm.weight", "attn_k_norm.weight", "attn_sinks.weight", "attn_output.bias",
+                    "ffn_gate.bias", "ffn_up.bias", "ffn_down.bias"] {
+                    ensure!(!g.tensors.contains_key(&format!("blk.{il}.{suffix}")),
+                        "unsupported Qwen2 tensor blk.{il}.{suffix}");
+                }
+            }
+        }
+        let adjacent_inv_freq = if matches!(arch.as_str(), "llama" | "smollm3") {
+            let smol = arch == "smollm3";
+            let nkv = req("attention.head_count_kv")?;
+            let ff = req("feed_forward_length")?;
+            let rot = req("rope.dimension_count")?;
+            let base = f("rope.freq_base").context("Adjacent-RoPE model requires rope.freq_base")?;
+            let pre = g.meta.get("tokenizer.ggml.pre").and_then(|v| v.as_str());
+            let tok = g.meta.get("tokenizer.ggml.model").and_then(|v| v.as_str());
+            ensure!(tok == Some("gpt2") && if smol { pre == Some("smaug-bpe") }
+                else { matches!(pre, Some("llama-bpe" | "llama3" | "llama-v3")) },
+                "unsupported adjacent-RoPE tokenizer");
+            ensure!(n_layer > 0 && n_layer == n_phys && n_nextn == 0 && n_embd > 0
+                && n_head.checked_mul(head_dim) == Some(n_embd) && nkv > 0 && n_head % nkv == 0
+                && head_dim > 0 && head_dim % 2 == 0 && rot == head_dim && ff > 0
+                && (opt("attention.key_length") == 0 || opt("attention.key_length") == head_dim)
+                && (opt("attention.value_length") == 0 || opt("attention.value_length") == head_dim)
+                && opt("attention.sliding_window") == 0 && !swa.iter().any(|x| *x)
+                && (smol || rope_layer.iter().all(|x| *x)) && n_expert == 0 && !has_delta
+                && mhc_streams == 0 && opt("hyper_connection.count") == 0
+                && opt("embedding_length_per_layer_input") == 0 && opt("attention.indexer.top_k") == 0
+                && g.meta.get(&format!("{arch}.rope.dimension_sections")).is_none()
+                && g.meta.iter().filter(|(k, _)| k.starts_with(&format!("{arch}.rope.scaling.")))
+                    .all(|(k, v)| k == &format!("{arch}.rope.scaling.type") && v.as_str() == Some("none"))
+                && base.is_finite() && base > 0.0
+                && f("attention.layer_norm_rms_epsilon").is_some_and(|e| e.is_finite() && e > 0.0),
+                "unsupported Llama-3/SmolLM3 dense attention or RoPE geometry");
+            let q = n_head * head_dim;
+            let kv = nkv * head_dim;
+            let check = |name: &str, dims: &[usize]| -> anyhow::Result<()> {
+                let t = g.tensors.get(name).with_context(|| format!("missing Llama-3 tensor {name}"))?;
+                ensure!(t.dims.iter().copied().eq(dims.iter().map(|&x| x as u64)),
+                    "{name}: expected {dims:?}, got {:?}", t.dims);
+                crate::quant::GgmlType::from_u32(t.ty)?;
+                Ok(())
+            };
+            ensure!(emb.dims.len() == 2 && emb.dims[0] == n_embd as u64 && emb.dims[1] > 0,
+                "invalid Llama-3 embeddings");
+            check("output_norm.weight", &[n_embd])?;
+            if g.tensors.contains_key("output.weight") { check("output.weight", &[n_embd, emb.dims[1] as usize])?; }
+            for il in 0..n_layer {
+                for (suffix, dims) in [
+                    ("attn_norm.weight", &[n_embd][..]), ("ffn_norm.weight", &[n_embd]),
+                    ("attn_q.weight", &[n_embd, q]), ("attn_k.weight", &[n_embd, kv]), ("attn_v.weight", &[n_embd, kv]),
+                    ("attn_output.weight", &[q, n_embd]), ("ffn_gate.weight", &[n_embd, ff]),
+                    ("ffn_up.weight", &[n_embd, ff]), ("ffn_down.weight", &[ff, n_embd]),
+                ] { check(&format!("blk.{il}.{suffix}"), dims)?; }
+            }
+            for name in g.tensors.keys() {
+                if let Some((il, suffix)) = name.strip_prefix("blk.").and_then(|n| n.split_once('.')) {
+                    ensure!(il.parse::<usize>().is_ok_and(|i| i < n_layer)
+                        && matches!(suffix, "attn_norm.weight" | "ffn_norm.weight" | "attn_q.weight" | "attn_k.weight" | "attn_v.weight"
+                            | "attn_output.weight" | "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight"),
+                        "unsupported Llama-3 block tensor {name}");
+                } else {
+                    ensure!(matches!(name.as_str(), "rope_freqs.weight" | "token_embd.weight" | "output.weight" | "output_norm.weight"),
+                        "unsupported Llama-3 global tensor {name}");
+                }
+            }
+            // llama.cpp's converter permutes Llama Q/K from the HF split-half
+            // layout to adjacent GGUF pairs, and writes frequency divisors
+            // for the Llama-3 scaling as this tensor. Never guess a factor.
+            let mut freq: Vec<f64> = (0..rot / 2)
+                .map(|i| f64::from(base).powf(-2.0 * i as f64 / rot as f64)).collect();
+            if smol {
+                ensure!(!g.tensors.contains_key("rope_freqs.weight"), "unsupported SmolLM3 scaled RoPE");
+            } else {
+                let factor = g.tensors.get("rope_freqs.weight").context("Llama-3 requires explicit rope_freqs.weight factors")?;
+                ensure!(factor.ty == 0 && factor.dims == [rot as u64 / 2], "Llama-3 rope_freqs.weight must be F32 [head_dim/2]");
+                let bytes = g.raw_bytes(factor, rot.checked_mul(2).context("Llama-3 RoPE factor size overflow")?)?;
+                for (i, row) in bytes.chunks_exact(4).enumerate() {
+                    let d = f32::from_le_bytes(row.try_into()?);
+                    ensure!(d.is_finite() && d > 0.0, "Llama-3 invalid RoPE frequency factor at {i}");
+                    freq[i] /= f64::from(d);
+                }
+            }
+            Some(freq)
+        } else if matches!(arch.as_str(), "nanbeige" | "granitemoe") {
+            // llama.cpp uses GGUF adjacent rotary pairs for both architectures.
+            // Do not assume a Qwen split-half layout from matching tensor names.
+            let rot = opt("rope.dimension_count");
+            let rot = if rot == 0 { head_dim } else { rot };
+            let base = f("rope.freq_base").context("missing adjacent RoPE base")?;
+            ensure!(rot == head_dim && rot > 0 && rot % 2 == 0 && base.is_finite() && base > 0.0
+                && !g.tensors.contains_key("rope_freqs.weight")
+                && g.meta.iter().filter(|(k, _)| k.starts_with(&format!("{arch}.rope.scaling.")))
+                    .all(|(k, v)| k == &format!("{arch}.rope.scaling.type") && v.as_str() == Some("none")),
+                "unsupported adjacent rotary scaling");
+            Some((0..rot / 2).map(|i| f64::from(base).powf(-2.0 * i as f64 / rot as f64)).collect())
+        } else { None };
+        let granite_scales = if arch == "granitemoe" {
+            // Support the original all-MoE Granite 3.1 full-attention
+            // checkpoints, not Granite Hybrid, MoE Shared or Switch.
+            let positive = |k: &str| -> anyhow::Result<f32> {
+                let x = f(k).with_context(|| format!("missing granitemoe.{k}"))?;
+                ensure!(x.is_finite() && x > 0.0, "invalid granitemoe.{k}");
+                Ok(x)
+            };
+            let nkv = req("attention.head_count_kv")?;
+            let ff = opt("feed_forward_length");
+            let k = opt("expert_used_count");
+            ensure!(n_layer > 0 && n_nextn == 0 && n_dense == 0 && !has_delta
+                && n_expert > 0 && k > 0 && k <= n_expert.min(32)
+                && n_embd > 0 && head_dim > 0 && head_dim % 2 == 0 && nkv > 0 && n_head % nkv == 0
+                && ff > 0 && (opt("expert_feed_forward_length") == 0 || opt("expert_feed_forward_length") == ff)
+                && opt("expert_shared_feed_forward_length") == 0 && opt("expert_shared_count") == 0
+                && opt("expert_gating_func") <= 1 && f("expert_weights_scale").unwrap_or(1.0) == 1.0
+                && (opt("rope.dimension_count") == 0 || opt("rope.dimension_count") == head_dim)
+                && (opt("attention.value_length") == 0 || opt("attention.value_length") == head_dim)
+                && n_embd == n_head.checked_mul(head_dim).context("Granite query width overflow")?
+                && !swa.contains(&true) && rope_layer.iter().all(|&v| v)
+                && g.meta.get("prism.hadamard.sign_mode").is_none()
+                && g.tensors.keys().all(|name| !name.contains("shexp") && !name.ends_with(".bias") && !name.ends_with("attn_sinks.weight")),
+                "unsupported Granite 3.1 full-attention MoE geometry");
+            let check = |name: &str, dims: &[u64]| -> anyhow::Result<()> {
+                let t = g.tensors.get(name).with_context(|| format!("missing Granite tensor {name}"))?;
+                ensure!(t.dims == dims, "{name}: expected {dims:?}, got {:?}", t.dims);
+                crate::quant::GgmlType::from_u32(t.ty)?;
+                Ok(())
+            };
+            let ne = n_embd as u64;
+            let kv = nkv as u64 * head_dim as u64;
+            let ex = n_expert as u64;
+            let ff = ff as u64;
+            ensure!(emb.dims.len() == 2 && emb.dims[0] == ne && emb.dims[1] > 0, "invalid Granite embeddings");
+            check("output_norm.weight", &[ne])?;
+            if g.tensors.contains_key("output.weight") { check("output.weight", &[ne, emb.dims[1]])?; }
+            for il in 0..n_layer {
+                for (suffix, dims) in [
+                    ("attn_norm.weight", &[ne][..]), ("ffn_norm.weight", &[ne]),
+                    ("attn_q.weight", &[ne, ne]), ("attn_k.weight", &[ne, kv]), ("attn_v.weight", &[ne, kv]),
+                    ("attn_output.weight", &[ne, ne]), ("ffn_gate_inp.weight", &[ne, ex]),
+                    ("ffn_gate_exps.weight", &[ne, ff, ex]), ("ffn_up_exps.weight", &[ne, ff, ex]),
+                    ("ffn_down_exps.weight", &[ff, ne, ex]),
+                ] { check(&format!("blk.{il}.{suffix}"), dims)?; }
+            }
+            Some(GraniteScales { embedding: positive("embedding_scale")?, attention: positive("attention.scale")?,
+                residual: positive("residual_scale")?, logit_divisor: positive("logit_scale")? })
+        } else { None };
         let c = ModelConfig {
+            granite_scales,
+            adjacent_inv_freq,
             muse_logits,
             n_layer,
             n_nextn,
@@ -585,7 +865,7 @@ impl ModelConfig {
             n_ff: opt("feed_forward_length"),
             n_expert,
             n_expert_used: opt("expert_used_count"),
-            n_ff_exp: opt("expert_feed_forward_length"),
+            n_ff_exp: if granite_scales.is_some() { opt("feed_forward_length") } else { opt("expert_feed_forward_length") },
             n_ff_shexp: if arch == "minicpm5_moe" { opt("expert_feed_forward_length") * opt("expert_shared_count") } else { opt("expert_shared_feed_forward_length") },
             n_dense,
             expert_weights_scale: f("expert_weights_scale").unwrap_or(0.0),
@@ -605,6 +885,7 @@ impl ModelConfig {
             mhc_streams,
             mhc_layer_kinds,
             phys_layer,
+            loop_norm_interval,
             n_embd_ple: opt("embedding_length_per_layer_input"),
             idx_n_head: opt("attention.indexer.head_count"),
             idx_head_dim: opt("attention.indexer.key_length"),
@@ -624,7 +905,20 @@ impl ModelConfig {
         Ok(c)
     }
 
+    pub fn loop_norm_after(&self, il: usize) -> bool {
+        self.loop_norm_interval != 0 && il + 1 < self.n_layer && (il + 1).is_multiple_of(self.loop_norm_interval)
+    }
+    pub fn qk_norm(&self) -> bool { !matches!(self.arch.as_str(), "minicpm5_moe" | "nanbeige" | "qwen2" | "llama" | "granitemoe" | "smollm3") }
+    pub fn qkv_bias(&self) -> bool { self.arch == "qwen2" }
     pub fn is_muse(&self) -> bool { self.muse_logits.is_some() }
+    pub fn attention_scale(&self) -> f32 { self.granite_scales.map_or_else(|| 1.0 / (self.head_dim as f32).sqrt(), |g| g.attention) }
+    pub fn residual_scale(&self) -> f32 { self.granite_scales.map_or(1.0, |g| g.residual) }
+    /// Granite's routed (all-MoE, no shared) FFN scale can be fused into
+    /// GPU route weights; CPU reference applies it after the weighted sum.
+    pub fn gpu_expert_weights_scale(&self) -> f32 {
+        self.granite_scales.map_or(self.expert_weights_scale, |g| g.residual)
+    }
+
     /// Loyal-style dense rotated GGUF, with signs applied after the transform.
     pub fn is_explicit_post_dense(&self) -> bool { self.hadamard.as_ref().is_some_and(|r| r.dense && r.signs_after) }
     pub fn supports_matrix_offload(&self) -> bool { self.is_muse() || self.is_explicit_post_dense() }
@@ -634,4 +928,57 @@ impl ModelConfig {
     pub fn is_moe_layer(&self, il: usize) -> bool { self.n_expert > 0 && il >= self.n_dense }
     /// DeltaNet value head size (0 without DeltaNet layers).
     pub fn ssm_dv(&self) -> usize { self.ssm_d_inner / self.ssm_dt_rank.max(1) }
+}
+
+#[cfg(test)]
+mod llama3_config_tests {
+    use super::*;
+
+    #[test]
+    fn llama3_geometry_and_explicit_frequency_factors_are_checked() {
+        let p = std::env::temp_dir().join(format!("kitt-llama3-config-{}.gguf", std::process::id()));
+        crate::testutil::make_qwen3(&p, 1);
+        let mut g = Gguf::open(&p).unwrap();
+        std::fs::remove_file(&p).ok();
+        use crate::gguf::Value;
+        let keys: Vec<_> = g.meta.keys().filter(|k| k.starts_with("qwen3.")).cloned().collect();
+        for k in keys {
+            let v = g.meta.remove(&k).unwrap();
+            g.meta.insert(k.replacen("qwen3.", "llama.", 1), v);
+        }
+        g.meta.insert("general.architecture".into(), Value::Str("llama".into()));
+        g.meta.insert("tokenizer.ggml.model".into(), Value::Str("gpt2".into()));
+        g.meta.insert("tokenizer.ggml.pre".into(), Value::Str("llama-bpe".into()));
+        g.meta.insert("llama.attention.value_length".into(), Value::U32(64));
+        g.meta.insert("llama.rope.dimension_count".into(), Value::U32(64));
+        g.meta.insert("llama.rope.freq_base".into(), Value::F32(500000.0));
+        // Reuse a fixture's all-one norm vector as 32 unscaled frequency divisors.
+        let mut factor = g.tensors.remove("blk.0.attn_q_norm.weight").unwrap();
+        g.tensors.remove("blk.0.attn_k_norm.weight");
+        factor.name = "rope_freqs.weight".into();
+        factor.dims = vec![32];
+        g.tensors.insert(factor.name.clone(), factor);
+        let c = ModelConfig::from_gguf(&g).unwrap();
+        let f = c.adjacent_inv_freq.as_ref().unwrap();
+        assert!(!c.qk_norm());
+        assert_eq!(f.len(), 32);
+        assert_eq!(f[0], 1.0);
+        assert!((f[31] - 500000f64.powf(-62.0 / 64.0)).abs() < 1e-12);
+        let m = crate::model::Model::load(&g).unwrap();
+        let ids = [1, 2, 3];
+        let mut st = crate::model::State::new(&m.cfg);
+        let last = ids.iter().map(|&id| m.step(&mut st, id)).last().unwrap();
+        let batch = m.prefill(&mut crate::model::State::new(&m.cfg), &ids, &mut |_| {});
+        let err = last.iter().zip(&batch).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(last.iter().all(|v| v.is_finite()) && err < 1e-3, "serial/batch logit error {err}");
+        drop(m);
+        g.tensors.get_mut("rope_freqs.weight").unwrap().dims = vec![31];
+        assert!(ModelConfig::from_gguf(&g).unwrap_err().to_string().contains("rope_freqs.weight"));
+        g.tensors.get_mut("rope_freqs.weight").unwrap().dims = vec![32];
+        g.meta.insert("llama.attention.value_length".into(), Value::U32(32));
+        assert!(ModelConfig::from_gguf(&g).unwrap_err().to_string().contains("geometry"));
+        g.meta.insert("llama.attention.value_length".into(), Value::U32(64));
+        g.meta.insert("tokenizer.ggml.pre".into(), Value::Str("qwen2".into()));
+        assert!(ModelConfig::from_gguf(&g).unwrap_err().to_string().contains("tokenizer"));
+    }
 }

@@ -492,7 +492,7 @@ impl GpuModel<'_> {
     fn rope_chunk(&self, x: u64, stride: usize, t: usize, per: usize, rope: u64) -> anyhow::Result<()> {
         let c = &self.m.cfg;
         let (Some((segs, _)), Some(sec), Some(buf)) = (&self.pf_mrope, c.mrope_sections, &self.pf_mrope_buf) else {
-            return self.gpu.rope_neox(x, stride, t * per, per, c.n_rot, rope, c.rope_base);
+            return self.text_rope(x, stride, t * per, per, rope);
         };
         crate::backend::rope_mrope_segments(&*self.gpu, x, stride, per, segs, buf.addr(), c.n_rot, c.rope_base, sec)
     }
@@ -1067,7 +1067,7 @@ impl GpuModel<'_> {
                     }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     g.attn_prefill_m_at(at(l.b), kc[self.cur].addr(), vc[self.cur].addr(), 0, at(l.d), step, t, nh, nkv, hd,
-                        1.0 / (hd as f32).sqrt(), 0, 0, 0, if c.swa.get(il).copied().unwrap_or(false) { c.n_swa } else { 0 }, self.pos)?;
+                        c.attention_scale(), 0, 0, 0, if c.swa.get(il).copied().unwrap_or(false) { c.n_swa } else { 0 }, self.pos)?;
                     g.sigmoid_mul(at(l.d), at(l.a), t * nh * hd)?;
                     g.gemm_dense(o, t, at(l.d), nh * hd, mx, ne, mact)?;
                 }
@@ -1083,24 +1083,30 @@ impl GpuModel<'_> {
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X | BATCHED)?;
                     let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
                     g.rms_norm_rope_qk_rows(at(l.a), qs, qn.ptr, at(l.b), nh, kraw, kn.ptr, kk, nkv, hd, eps, c.n_rot, step, c.rope_base, vv, kvt, t)?;
-                    g.attn_rows(at(l.b), if c.q_gate { at(l.a) } else { 0 }, at(l.d), bt.attp.addr(), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), t,
+                    g.attn_rows(at(l.b), if c.q_gate { at(l.a) } else { 0 }, at(l.d), bt.attp.addr(), step, nh, nkv, hd, c.attention_scale(), t,
                                 sink.as_ref().map_or(0, |s| s.ptr), win, kvt, splits)?;
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact | BATCHED)?;
                 }
-                Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, sink, .. } => {
-                    let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
+                Mixer::Attn { q, k, v, bias, qn, kn, o, kc, vc, qsa, sink, .. } => {
+                    let norms = qn.as_ref().zip(kn.as_ref());
                     // A sliding K/V window (`kv_reserve`): `step` holds rows. None opens with an MTP head, so the draft layer has none.
                     let (kw, kd) = if il < c.n_layer { self.kv_window() } else { (0, 0) };
                     let win = super::win_min(c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0), kw);
-                    let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
+                    let (kraw, kk, vv) = (at(l.c), if norms.is_some() { at(l.c + n * kv) } else { at(l.c) }, at(l.c + 2 * n * kv));
+                    let qbuf = if norms.is_some() { at(l.b) } else { at(l.a) };
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
                     g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, 0)?;
-                    g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
-                    if use_rope { self.rope_chunk(at(l.b), hd, t, nh, rope)?; }
+                    if let Some([qb, _, _]) = bias { g.vit_bias(at(l.a), nh * qs, qb.ptr, t, nh * qs, 0)?; }
+                    if let Some((qn, _)) = norms { g.rms_norm(at(l.a), qs, qn.ptr, qbuf, hd, hd, t * nh, eps)?; }
+                    if use_rope { self.rope_chunk(qbuf, hd, t, nh, rope)?; }
                     g.gemm_dense(k, t, hm, ne, kraw, kv, SAME_X)?;
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
-                    g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
+                    if let Some([_, kb, vb]) = bias {
+                        g.vit_bias(kraw, kv, kb.ptr, t, kv, 0)?;
+                        g.vit_bias(vv, kv, vb.ptr, t, kv, 0)?;
+                    }
+                    if let Some((_, kn)) = norms { g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?; }
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     pp.mark(&**g, pf_prof::ATTN_PROJ)?;
@@ -1155,12 +1161,12 @@ impl GpuModel<'_> {
                     if qsel.0 != 0 {
                         // `gather` held for this layer; a batch step keeps the mask path (its KV lives in the per-row
                         // table, not this slot's cache, and rows never take the gather gate).
-                        g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
-                                              1.0 / (hd as f32).sqrt(), qsel.0, qsel.1)?;
+                        g.attn_prefill_gather(qbuf, kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
+                                              c.attention_scale(), qsel.0, qsel.1)?;
                     } else if rows.is_none() {
-                        g.attn_prefill_m_at(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win, self.pos)?;
+                        g.attn_prefill_m_at(qbuf, kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, c.attention_scale(), qm, mw, sink_addr, win, self.pos)?;
                     } else {
-                        g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
+                        g.attn_prefill_m(qbuf, kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, c.attention_scale(), qm, mw, sink_addr, win)?;
                     }
                     probe(&mut tr, "q", &pf.slab, at(l.a), nh * qs, t)?;
                     probe(&mut tr, "k", &pf.slab, kk, kv, t)?;
@@ -1235,9 +1241,9 @@ impl GpuModel<'_> {
                         Ok(())
                     })?;
                     if let Some(bias) = bias {
-                        g.minicpm5_router_topk(at(l.rl), bias.ptr, c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t)?;
+                        g.minicpm5_router_topk(at(l.rl), bias.ptr, c.n_expert, k, c.gpu_expert_weights_scale(), ids_d, at(l.wts), t)?;
                     } else {
-                        g.router_topk(at(l.rl), c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t, c.router_sigmoid)?;
+                        g.router_topk(at(l.rl), c.n_expert, k, c.gpu_expert_weights_scale(), ids_d, at(l.wts), t, c.router_sigmoid)?;
                     }
                     let (sh, sg) = match shared {
                         Some(s) => {
@@ -1532,6 +1538,9 @@ impl GpuModel<'_> {
                     if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
                 }
             }
+            if c.loop_norm_after(il) {
+                g.rms_norm(x, ne, self.output_norm.as_ref().context("missing Nanbeige loop norm")?.ptr, x, ne, ne, t, eps)?;
+            }
             pp.mark(&**g, pf_prof::MOE)?;
             probe(&mut tr, "| ffn", &pf.slab, x, d, t)?;
             if trace { crate::say!("nan-trace pos {} layer {il}:{tr}", self.pos); tr.clear(); }
@@ -1723,7 +1732,7 @@ impl GpuModel<'_> {
                 g.gemm_dense(v, t, h, ne, vv, kv, SAME_X | BATCHED)?;
                 let win = c.swa.get(self.first + i).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
                 g.rms_norm_rope_qk_rows(at(l.a), qs, qn.ptr, at(l.b), nh, kraw, kn.ptr, kk, nkv, hd, eps, c.n_rot, step, c.rope_base, vv, kvt, t)?;
-                g.attn_rows(at(l.b), if c.q_gate { at(l.a) } else { 0 }, at(l.d), bt.attp.addr(), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), t,
+                g.attn_rows(at(l.b), if c.q_gate { at(l.a) } else { 0 }, at(l.d), bt.attp.addr(), step, nh, nkv, hd, c.attention_scale(), t,
                             sink.as_ref().map_or(0, |s| s.ptr), win, kvt, splits)?;
                 g.gemm_dense(o, t, at(l.d), nh * hd, x, ne, 2 | BATCHED)?;
                 g.rms_norm(x, ne, ly.post_norm.as_ref().unwrap().ptr, h, ne, ne, t, eps)?;

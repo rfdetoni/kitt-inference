@@ -305,7 +305,13 @@ impl<'a> Model<'a> {
         for ts in tokens.chunks(chunk) {
             let mut xs: Vec<Vec<f32>> = ts.iter().map(|&t| self.embed(t)).collect();
             let rope: Vec<[i32; 4]> = (0..ts.len() as i32).map(|i| if i == 0 { st.rope_pos } else { [st.rope_pos[0] + i; 4] }).collect();
-            for il in 0..self.cfg.n_layer { self.block_batch(il, &mut xs, &mut st.layers[il], st.pos, &rope); }
+            for il in 0..self.cfg.n_layer {
+                self.block_batch(il, &mut xs, &mut st.layers[il], st.pos, &rope);
+                if self.cfg.loop_norm_after(il) {
+                    let w = self.w.get("output_norm.weight").unwrap().to_f32();
+                    for x in &mut xs { ops::rms_norm_inplace(x, Some(&w), self.cfg.eps); }
+                }
+            }
             st.pos += ts.len();
             st.rope_pos = [rope[ts.len() - 1][0] + 1; 4];
             last = xs.pop().unwrap();
@@ -324,11 +330,11 @@ impl<'a> Model<'a> {
         let hs = norm("attn_norm.weight", xs);
         let mut mix = self.mixer_batch(il, &hs, ls, pos, rope);
         if c.is_muse() { for m in &mut mix { self.muse_post_norm(il, "post_attention_norm.weight", m); } }
-        for (x, m) in xs.iter_mut().zip(&mix) { for (a, b) in x.iter_mut().zip(m) { *a += b; } }
+        for (x, m) in xs.iter_mut().zip(&mix) { for (a, b) in x.iter_mut().zip(m) { *a += b * c.residual_scale(); } }
         let hs = norm(if c.is_muse() { "ffn_norm.weight" } else { "post_attention_norm.weight" }, xs);
         let mut ffn = self.ffn_layer_batch(il, &hs);
         if c.is_muse() { for f in &mut ffn { self.muse_post_norm(il, "post_ffw_norm.weight", f); } }
-        for (x, f) in xs.iter_mut().zip(&ffn) { for (a, b) in x.iter_mut().zip(f) { *a += b; } }
+        for (x, f) in xs.iter_mut().zip(&ffn) { for (a, b) in x.iter_mut().zip(f) { *a += b * c.residual_scale(); } }
     }
 
     /// `deltanet` or `attention` of the normed inputs `hs` at positions `pos`, `pos + 1`, ...: the matrices once for
@@ -348,9 +354,15 @@ impl<'a> Model<'a> {
             }
             LayerState::Attn { k, v, ik } => {
                 let sel = self.qsa_batch(il, hs, ik, pos, rope, &qh);
-                let qg = self.mm(&self.t(il, "attn_q.weight"), &hr, &qr);
-                let kraw = self.mm(&self.t(il, "attn_k.weight"), &hr, &qr);
-                let vv = self.mm(&self.t(il, "attn_v.weight"), &hr, &qr);
+                let mut qg = self.mm(&self.t(il, "attn_q.weight"), &hr, &qr);
+                let mut kraw = self.mm(&self.t(il, "attn_k.weight"), &hr, &qr);
+                let mut vv = self.mm(&self.t(il, "attn_v.weight"), &hr, &qr);
+                if self.cfg.qkv_bias() {
+                    for (name, rows) in [("attn_q.bias", &mut qg), ("attn_k.bias", &mut kraw), ("attn_v.bias", &mut vv)] {
+                        let bias = self.f(il, name);
+                        for row in rows { for (x, b) in row.iter_mut().zip(bias.iter()) { *x += *b; } }
+                    }
+                }
                 let mut out: Vec<_> = sel.into_iter().enumerate().map(|(t, cells)| {
                     let cells = cells.unwrap_or_else(|| self.cells(il, pos + t));
                     self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, &cells, pos + t, rope[t])
@@ -479,6 +491,14 @@ impl<'a> Model<'a> {
 
     pub fn load_with_matvec(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)], fast_matvec: bool) -> anyhow::Result<Model<'a>> {
         let mut cfg = ModelConfig::from_gguf(g)?;
+        anyhow::ensure!(cfg.adjacent_inv_freq.is_none() || (aux.is_none() && loras.is_empty()),
+            "Adjacent RoPE models do not yet support external drafts or LoRA");
+        anyhow::ensure!(cfg.granite_scales.is_none() || (aux.is_none() && loras.is_empty()),
+            "Granite 3.1 currently supports no external draft or LoRA");
+        anyhow::ensure!(!cfg.qkv_bias() || (aux.is_none() && loras.is_empty()),
+            "Qwen2 auxiliary draft and LoRA paths are not yet qualified");
+        anyhow::ensure!(cfg.arch != "nanbeige" || (aux.is_none() && loras.is_empty()),
+            "Nanbeige draft and LoRA paths are not yet qualified");
 
         // A DFlash draft given on the command line replaces the target's own MTP head; without this the draft was
         // ignored without a word for a target GGUF that carries one.
@@ -705,6 +725,7 @@ impl<'a> Model<'a> {
     }
 
     pub fn apply_lora(&mut self, specs: &[(String, f32)]) -> anyhow::Result<()> {
+        anyhow::ensure!(self.cfg.arch != "nanbeige" || specs.is_empty(), "Nanbeige LoRA is not yet qualified");
         // Load everything before touching the current overlays, so a bad adapter leaves the model unchanged.
         let loras: Vec<Lora> = specs.iter().map(|(path, scale)| load_lora(path, *scale)).collect::<anyhow::Result<_>>()?;
         // Routed-expert adapters are not baked (`bake_lora` checks the others): they index activations and the
@@ -809,6 +830,7 @@ impl<'a> Model<'a> {
         self.w.get("token_embd.weight").unwrap().row(idx, out);
         if let Some(r) = self.cfg.hadamard.as_ref().filter(|r| r.rotate_embedding) { r.unrotate(out); }
         if self.cfg.is_muse() { ops::rms_norm_inplace(out, None, self.cfg.eps); }
+        if let Some(granite) = self.cfg.granite_scales { for x in out { *x *= granite.embedding; } }
     }
 
     /// Run one token; returns logits over the vocabulary.
@@ -830,7 +852,12 @@ impl<'a> Model<'a> {
         if self.cfg.hc_n > 0 { return self.step_embed_hc(st, x, rope_pos, token); }
         if self.cfg.mhc_streams > 0 { return self.step_embed_mhc(st, x, rope_pos); }
         let kv_pos = st.pos;
-        for il in 0..self.cfg.n_layer { self.block(il, &mut x, &mut st.layers[il], kv_pos, rope_pos); }
+        for il in 0..self.cfg.n_layer {
+            self.block(il, &mut x, &mut st.layers[il], kv_pos, rope_pos);
+            if self.cfg.loop_norm_after(il) {
+                ops::rms_norm_inplace(&mut x, Some(&self.w.get("output_norm.weight").unwrap().to_f32()), self.cfg.eps);
+            }
+        }
         st.pos += 1;
         st.rope_pos = [rope_pos[0] + 1; 4];
         (self.head(&x, &self.w.get("output_norm.weight").unwrap().to_f32()), x)
@@ -1159,11 +1186,11 @@ impl<'a> Model<'a> {
             LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, pos, rope_pos),
         };
         if c.is_muse() { self.muse_post_norm(il, "post_attention_norm.weight", &mut mix); }
-        for (a, b) in x.iter_mut().zip(&mix) { *a += b; }
+        for (a, b) in x.iter_mut().zip(&mix) { *a += b * c.residual_scale(); }
         ops::rms_norm(x, &self.f(il, if c.is_muse() { "ffn_norm.weight" } else { "post_attention_norm.weight" }), c.eps, &mut h);
         let mut ffn = if c.is_moe_layer(il) { self.moe(il, &h) } else { self.dense_ffn(il, &h) };
         if c.is_muse() { self.muse_post_norm(il, "post_ffw_norm.weight", &mut ffn); }
-        for (a, b) in x.iter_mut().zip(&ffn) { *a += b; }
+        for (a, b) in x.iter_mut().zip(&ffn) { *a += b * c.residual_scale(); }
     }
 
     fn muse_post_norm(&self, il: usize, name: &str, x: &mut [f32]) {
@@ -1178,6 +1205,7 @@ impl<'a> Model<'a> {
         // A dense rotated file's head is rotated, for the trunk and the MTP draft alike.
         let h = match self.cfg.hadamard.as_ref().filter(|r| r.rotate_output) { Some(r) => r.rotated(&h), None => h };
         let mut logits = self.mv(&head, &h);
+        if let Some(granite) = self.cfg.granite_scales { for x in &mut logits { *x /= granite.logit_divisor; } }
         if let Some((scale, cap)) = self.cfg.muse_logits {
             for v in &mut logits {
                 *v *= scale;
@@ -1462,6 +1490,10 @@ impl<'a> Model<'a> {
 
     /// RoPE for one head: 1-D when the model has no M-RoPE sections, otherwise `[t, y, x, z]`.
     fn rope(&self, x: &mut [f32], kv_pos: usize, rope_pos: [i32; 4]) {
+        if let Some(freq) = &self.cfg.adjacent_inv_freq {
+            ops::rope_adjacent(x, kv_pos, freq);
+            return;
+        }
         match self.cfg.mrope_sections {
             Some(sections) => ops::rope_mrope(x, self.cfg.n_rot, rope_pos, sections, self.cfg.rope_base),
             None => ops::rope_neox(x, self.cfg.n_rot, kv_pos, self.cfg.rope_base),
@@ -1528,9 +1560,14 @@ impl<'a> Model<'a> {
         let cells = self.qsa(il, h, ik, pos, rope_pos).unwrap_or_else(|| self.cells(il, pos));
         let h = &*self.dense_rot(il, h);
         let q = OnceCell::new();
-        let qg = self.mv_cached(&self.t(il, "attn_q.weight"), h, &q);
-        let kraw = self.mv_cached(&self.t(il, "attn_k.weight"), h, &q);
-        let v = self.mv_cached(&self.t(il, "attn_v.weight"), h, &q);
+        let mut qg = self.mv_cached(&self.t(il, "attn_q.weight"), h, &q);
+        let mut kraw = self.mv_cached(&self.t(il, "attn_k.weight"), h, &q);
+        let mut v = self.mv_cached(&self.t(il, "attn_v.weight"), h, &q);
+        if self.cfg.qkv_bias() {
+            for (name, row) in [("attn_q.bias", &mut qg), ("attn_k.bias", &mut kraw), ("attn_v.bias", &mut v)] {
+                for (x, b) in row.iter_mut().zip(self.f(il, name).iter()) { *x += *b; }
+            }
+        }
         let mut out = self.attn_mix(il, &qg, &kraw, &v, kc, vc, &cells, pos, rope_pos);
         if self.cfg.separate_attention_gate() {
             for (v, g) in out.iter_mut().zip(self.mv_cached(&self.t(il, "attn_gate.weight"), h, &q)) { *v *= ops::sigmoid(g); }
@@ -1552,7 +1589,7 @@ impl<'a> Model<'a> {
         let sinks = if c.attn_sinks { self.f(il, "attn_sinks.weight") } else { Default::default() };
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let qs = if c.q_gate { 2 * hd } else { hd };  // per-head row of attn_q: query, then the gate if any
-        let norms = if c.arch == "minicpm5_moe" { None } else { Some((self.f(il, "attn_q_norm.weight"), self.f(il, "attn_k_norm.weight"))) };
+        let norms = if !c.qk_norm() { None } else { Some((self.f(il, "attn_q_norm.weight"), self.f(il, "attn_k_norm.weight"))) };
         let mut q = vec![0f32; nh * hd];
         for i in 0..nh {
             let qh = &mut q[i * hd..(i + 1) * hd];
@@ -1575,7 +1612,7 @@ impl<'a> Model<'a> {
         let at = slot(pos) * width;
         kc.write(at, &k);
         vc.write(at, v);
-        let scale = 1.0 / (hd as f32).sqrt();
+        let scale = c.attention_scale();
         let mut out = vec![0f32; nh * hd];
         let mix_head = |i: usize, oh: &mut [f32], sc: &mut [f32]| {
             let g = i / (nh / nkv);
@@ -2337,6 +2374,171 @@ mod tests {
 
         assert_eq!(m_nofc.cfg.n_nextn, 1, "aux without fc.weight must keep target MTP head");
         assert!(m_nofc.cfg.dflash.is_none());
+    }
+
+    /// Independent two-token hand calculation exercises Q/K/V bias placement
+    /// before RoPE, the lack of Q/K norms, token-major causal KV and tied output.
+    #[test]
+    fn qwen2_biased_attention_matches_independent_two_token_reference() {
+        let path = std::env::temp_dir().join(format!("kitt-qwen2-bias-{}.gguf", std::process::id()));
+        let mut meta = Vec::new();
+        let kv = |out: &mut Vec<u8>, key: &str, kind: u32, bytes: &[u8]| {
+            w_str(out, key); out.extend(kind.to_le_bytes()); out.extend(bytes);
+        };
+        let mut arch = Vec::new(); w_str(&mut arch, "qwen2"); kv(&mut meta, "general.architecture", 8, &arch);
+        for (key, n) in [("block_count", 1u32), ("embedding_length", 2), ("attention.head_count", 1),
+            ("attention.head_count_kv", 1), ("feed_forward_length", 2), ("rope.dimension_count", 2)] {
+            kv(&mut meta, &format!("qwen2.{key}"), 4, &n.to_le_bytes());
+        }
+        let eps = 1e-6f32;
+        kv(&mut meta, "qwen2.attention.layer_norm_rms_epsilon", 6, &eps.to_le_bytes());
+        kv(&mut meta, "qwen2.rope.freq_base", 6, &1_000_000f32.to_le_bytes());
+        let mut hdr = Vec::new(); let mut body = Vec::new(); let mut count = 0u64;
+        let mut add = |name: &str, dims: &[u64], vals: &[f32]| {
+            assert_eq!(dims.iter().product::<u64>() as usize, vals.len());
+            w_str(&mut hdr, name); hdr.extend((dims.len() as u32).to_le_bytes());
+            for d in dims { hdr.extend(d.to_le_bytes()); }
+            hdr.extend(0u32.to_le_bytes()); hdr.extend((body.len() as u64).to_le_bytes());
+            for x in vals { body.extend(x.to_le_bytes()); }
+            while !body.len().is_multiple_of(32) { body.push(0); }
+            count += 1;
+        };
+        add("token_embd.weight", &[2,4], &[1.,0.,0.,1.,1.,2.,-1.,-2.]);
+        add("output_norm.weight", &[2], &[1.,1.]);
+        for suffix in ["attn_norm.weight", "ffn_norm.weight"] {
+            add(&format!("blk.0.{suffix}"), &[2], &[1.,1.]);
+        }
+        for suffix in ["attn_q.weight", "attn_k.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] {
+            add(&format!("blk.0.{suffix}"), &[2,2], &[0.;4]);
+        }
+        for suffix in ["attn_v.weight", "attn_output.weight"] {
+            add(&format!("blk.0.{suffix}"), &[2,2], &[1.,0.,0.,1.]);
+        }
+        add("blk.0.attn_q.bias", &[2], &[1.,0.]);
+        add("blk.0.attn_k.bias", &[2], &[1.,0.]);
+        add("blk.0.attn_v.bias", &[2], &[0.25,-0.25]);
+        let mut bytes = b"GGUF".to_vec(); bytes.extend(3u32.to_le_bytes());
+        bytes.extend(count.to_le_bytes()); bytes.extend(9u64.to_le_bytes());
+        bytes.extend(meta); bytes.extend(hdr);
+        while !bytes.len().is_multiple_of(32) { bytes.push(0); } bytes.extend(body);
+        std::fs::write(&path, bytes).unwrap();
+        let mut g = Gguf::open(&path).unwrap();
+        {
+            let m = Model::load(&g).unwrap();
+            assert!(m.cfg.qkv_bias() && !m.cfg.qk_norm());
+            let mut state = State::new(&m.cfg);
+            let h = (0.5f32 + eps).sqrt().recip();
+            let logits = |x: [f32;2]| {
+                let scale = ((x[0]*x[0]+x[1]*x[1])*0.5+eps).sqrt().recip();
+                let (a,b) = (x[0]*scale,x[1]*scale);
+                [a,b,a+2.*b,-a-2.*b]
+            };
+            let expected0 = logits([1.+h+0.25,-0.25]);
+            let first = m.step(&mut state,0);
+            let p0 = (1f32.cos()/2f32.sqrt()).exp();
+            let p1 = (1f32/2f32.sqrt()).exp();
+            let (p0,p1) = (p0/(p0+p1),p1/(p0+p1));
+            let expected1 = logits([p0*h+0.25,1.+p1*h-0.25]);
+            let last = m.step(&mut state,1);
+            let batch = m.prefill(&mut State::new(&m.cfg), &[0,1], &mut |_| {});
+            for (got, expected) in [(&first,&expected0),(&last,&expected1),(&batch,&expected1)] {
+                assert!(got.iter().zip(expected).all(|(a,b)| (*a-*b).abs()<1e-5), "{got:?} != {expected:?}");
+            }
+        }
+        let bias = g.tensors.remove("blk.0.attn_q.bias").unwrap();
+        assert!(ModelConfig::from_gguf(&g).unwrap_err().to_string().contains("attn_q.bias"));
+        g.tensors.insert(bias.name.clone(), bias);
+        g.meta.insert("qwen2.rope.scaling.type".into(), crate::gguf::Value::Str("yarn".into()));
+        assert!(ModelConfig::from_gguf(&g).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Nanbeige has wide Q compared with the residual, shared physical weights, and distinct KV per visit.
+    #[test]
+    fn nanbeige_loop_norm_and_causal_kv() {
+        let p = std::env::temp_dir().join(format!("kitt-nanbeige-{}.gguf", std::process::id()));
+        let mut kvs = Vec::new();
+        let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, data: &[u8]| {
+            w_str(b, k); b.extend(t.to_le_bytes()); b.extend(data);
+        };
+        let mut a = Vec::new(); w_str(&mut a, "nanbeige");
+        w_kv(&mut kvs, "general.architecture", 8, &a);
+        for (key, value) in [("block_count", 1u32), ("embedding_length", 64), ("feed_forward_length", 64),
+            ("attention.head_count", 2), ("attention.head_count_kv", 1), ("attention.key_length", 64), ("num_loops", 2)] {
+            w_kv(&mut kvs, &format!("nanbeige.{key}"), 4, &value.to_le_bytes());
+        }
+        w_kv(&mut kvs, "nanbeige.attention.layer_norm_rms_epsilon", 6, &1e-5f32.to_le_bytes());
+        w_kv(&mut kvs, "nanbeige.rope.freq_base", 6, &120000000.0f32.to_le_bytes());
+        w_kv(&mut kvs, "nanbeige.skip_loop_final_norm", 7, &[0]);
+        let mut hdr = Vec::new(); let mut body = Vec::new(); let mut seed = 1u32;
+        let mut add = |name: &str, dims: &[u64]| {
+            w_str(&mut hdr, name); hdr.extend((dims.len() as u32).to_le_bytes());
+            for d in dims { hdr.extend(d.to_le_bytes()); }
+            hdr.extend(0u32.to_le_bytes()); hdr.extend((body.len() as u64).to_le_bytes());
+            for _ in 0..dims.iter().product::<u64>() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let v = (seed as f32 / u32::MAX as f32 - 0.5) * 0.3 + if dims.len() == 1 { 1.0 } else { 0.0 };
+                body.extend(v.to_le_bytes());
+            }
+            while body.len() % 32 != 0 { body.push(0); }
+        };
+        add("token_embd.weight", &[64, 8]); add("output.weight", &[64, 8]); add("output_norm.weight", &[64]);
+        for (name, dims) in [
+            ("attn_norm.weight", &[64][..]), ("ffn_norm.weight", &[64]), ("attn_q.weight", &[64, 128]),
+            ("attn_k.weight", &[64, 64]), ("attn_v.weight", &[64, 64]), ("attn_output.weight", &[128, 64]),
+            ("ffn_gate.weight", &[64, 64]), ("ffn_up.weight", &[64, 64]), ("ffn_down.weight", &[64, 64]),
+        ] { add(&format!("blk.0.{name}"), dims); }
+        let mut gg = b"GGUF".to_vec(); gg.extend(3u32.to_le_bytes()); gg.extend(12u64.to_le_bytes());
+        gg.extend(11u64.to_le_bytes()); gg.extend(kvs); gg.extend(hdr);
+        while gg.len() % 32 != 0 { gg.push(0); } gg.extend(body);
+        std::fs::write(&p, gg).unwrap();
+        let mut g = Gguf::open(&p).unwrap();
+        {
+            let m = Model::load(&g).unwrap();
+            assert_eq!(m.cfg.phys_layer, [0, 0]);
+            assert_eq!(m.cfg.adjacent_inv_freq.as_ref().unwrap().len(), m.cfg.head_dim / 2);
+            assert_eq!(m.cfg.adjacent_inv_freq.as_ref().unwrap()[0], 1.0);
+            assert!(m.cfg.loop_norm_after(0) && !m.cfg.loop_norm_after(1) && !m.cfg.qk_norm());
+            assert_eq!(m.w.layer(0, "attn_q.weight").unwrap().data.as_ptr(), m.w.layer(1, "attn_q.weight").unwrap().data.as_ptr());
+            let ids = [1u32, 2, 5, 3];
+            let mut state = State::new(&m.cfg);
+            let mut manual = State::new(&m.cfg);
+            let mut last = vec![];
+            for (pos, &id) in ids.iter().enumerate() {
+                let mut x = m.embed(id);
+                m.block(0, &mut x, &mut manual.layers[0], pos, [pos as i32; 4]);
+                let w = m.w.get("output_norm.weight").unwrap().to_f32();
+                let mut normalized = vec![0.0; x.len()];
+                ops::rms_norm(&x, &w, m.cfg.eps, &mut normalized);
+                m.block(1, &mut normalized, &mut manual.layers[1], pos, [pos as i32; 4]);
+                let expected = m.head(&normalized, &w);
+                last = m.step(&mut state, id);
+                assert_eq!(last, expected);
+            }
+            let [LayerState::Attn { k: CpuKv::Float(k0), .. }, LayerState::Attn { k: CpuKv::Float(k1), .. }] = &state.layers[..] else { panic!("expected independent KV") };
+            assert_eq!(k0.len(), ids.len() * 64);
+            assert_eq!(k1.len(), k0.len());
+            assert_ne!(k0, k1);
+            let batch = m.prefill(&mut State::new(&m.cfg), &ids, &mut |_| {});
+            assert!(batch.iter().zip(&last).all(|(a,b)| (a-b).abs() < 1e-5));
+            // Physical hardware test executes if present; lack of a GPU is not qualification.
+            if let Ok(bk) = crate::backend::open(None, 0) {
+                if crate::cuda::kv_mode() == 0 {
+                    let mut gm = crate::gpu_model::GpuModel::load(&m, bk, 64, 16, 0, 0).unwrap();
+                    gm.short = 2;
+                    let actual = gm.prefill(&ids).unwrap();
+                    assert!(actual.iter().zip(&last).all(|(a,b)| (a-b).abs() < 0.02), "Nanbeige GPU prefill vs CPU");
+                    let expected = m.step(&mut state, 6);
+                    let actual = gm.step(6).unwrap();
+                    assert!(actual.iter().zip(&expected).all(|(a,b)| (a-b).abs() < 0.02), "Nanbeige GPU decode vs CPU");
+                }
+            }
+        }
+        g.meta.insert("nanbeige.skip_loop_final_norm".into(), crate::gguf::Value::Bool(true));
+        assert!(!ModelConfig::from_gguf(&g).unwrap().loop_norm_after(0));
+        g.meta.insert("nanbeige.num_loops".into(), crate::gguf::Value::U32(0));
+        assert!(ModelConfig::from_gguf(&g).is_err());
+        drop(g); std::fs::remove_file(&p).unwrap();
     }
 
     #[test]
