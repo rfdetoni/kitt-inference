@@ -44,6 +44,8 @@ The local API supports `/health`, `/props`, `/v1/status`, `/v1/models`, and infe
 
 For LAN use, `tools/kitt_tls_proxy.py` provides a bounded bridge to a loopback listener. Set `KITT_INFERENCE_API_KEY` on both the listener and bridge to require authentication; omit it on both for access without a key. A configured key must contain at least 32 printable ASCII characters. HTTP exposes conversation contents to the network; use it only on a trusted network. HTTPS uses a certificate for the selected private IPv4 address; clients must trust it. The bridge accepts one request per connection and is not a session service. LAN connectivity has not been tested from another physical machine.
 
+For interrupted streams, start the bridge with `KITT_INFERENCE_LAN_DIAGNOSTICS=1` and compare its termination side, elapsed milliseconds and forwarded byte counts against the listener request log. Ordinary EOFs are otherwise quiet; relay I/O failures are always reported. Logs contain no request/response content, API keys or peer addresses. An EOF alone does not establish successful SSE completion.
+
 When Avahi and the Python D-Bus and GLib bindings are available, `tools/kitt_mdns.py` advertises `_kitt-inference._tcp` on the selected interface after the endpoint reports a loaded model, and withdraws the service on shutdown. Use `--http` for HTTP or `--cert` for HTTPS. Announcements contain only the protocol version, server UUID and TLS flag. Discovery does not establish trust; direct access works without Avahi.
 
 To check LAN access from a client without a GPU, use the example below when authentication is configured. For a keyless server omit the Authorization header. For HTTPS also copy the certificate, set `KITT_PROTOCOL=https` and `KITT_CERT` to its path; the address must match the certificate's IP or DNS name. This example uses Python's standard library and validates the certificate and hostname when using HTTPS:
@@ -77,6 +79,12 @@ State, cache, and data use separate KITT Inference directories. Existing Rusting
 ## Local inference optimizations
 
 See [adaptive speculation, cache, OECP discovery and performance validation](docs/NEURALSPLICE.md). Hardware-specific results require a measured reference run.
+
+### Version 0.2.6
+
+- Report the discoverable exact model alias and load status on a rejected model request. A client must refresh the model list and explicitly select a matching id; requests never switch models.
+- LAN relay I/O failure diagnostics report termination phase, duration and forwarded byte counts without request content, credentials or peer addresses. Opt in to EOF diagnostics for interrupted-stream investigation. Normal forwarding, authentication and timeout policy are unchanged.
+- Loopback transport and model-discovery regressions cover the diagnostics; physical LAN interruption and long model-specific streams still require target-hardware evidence.
 
 ### Version 0.2.5
 

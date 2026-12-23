@@ -9,6 +9,7 @@ import socket
 import socketserver
 import ssl
 import stat
+import sys
 import threading
 import time
 
@@ -25,8 +26,9 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     request_queue_size = 32
 
-    def __init__(self, address, context, target, api_key):
+    def __init__(self, address, context, target, api_key, diagnostics=False):
         self.context, self.target, self.api_key = context, target, api_key
+        self.diagnostics = diagnostics
         self.slots = threading.BoundedSemaphore(32)
         super().__init__(address, Handler)
 
@@ -49,6 +51,12 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 class Handler(socketserver.BaseRequestHandler):
     def handle(self):
+        # Only authenticated/accepted relay metadata is reported, never request
+        # text, credentials, peer addresses or exception strings.
+        relay_started = None
+        phase = 'header'
+        reason = None
+        sent_upstream = sent_client = 0
         try:
             self.request.settimeout(10)
             with (self.server.context.wrap_socket(self.request, server_side=True) if self.server.context else self.request) as client:
@@ -90,25 +98,50 @@ class Handler(socketserver.BaseRequestHandler):
                         return
                     lines[hosts[0]] = f'Host: 127.0.0.1:{self.server.target[1]}'.encode('ascii')
                     header = bytearray(b'\r\n'.join(lines) + b'\r\n\r\n' + bytes(header).split(b'\r\n\r\n', 1)[1])
+                relay_started = time.monotonic()
+                phase = 'upstream_connect'
                 with socket.create_connection(self.server.target, timeout=10) as upstream:
                     client.settimeout(30)
                     upstream.settimeout(30)
+                    phase = 'upstream_write'
                     upstream.sendall(header)
+                    sent_upstream = len(header)
                     last_activity = time.monotonic()
                     while True:
+                        phase = 'relay_wait'
                         ready, _, _ = select.select([client, upstream], [], [], 1)
                         if self.server.context and client.pending() and client not in ready:
                             ready.append(client)
                         if not ready and time.monotonic() - last_activity >= 900:
+                            reason = 'idle_timeout'
                             break
                         for source in ready:
+                            from_client = source is client
+                            side = 'client' if from_client else 'upstream'
+                            phase = side + '_read'
                             data = source.recv(65536)
                             if not data:
+                                reason = side + '_eof'
                                 return
-                            (upstream if source is client else client).sendall(data)
+                            phase = ('upstream' if from_client else 'client') + '_write'
+                            (upstream if from_client else client).sendall(data)
+                            if from_client:
+                                sent_upstream += len(data)
+                            else:
+                                sent_client += len(data)
                             last_activity = time.monotonic()
-        except (OSError, ssl.SSLError):
-            pass
+        except (OSError, ssl.SSLError) as exc:
+            reason = phase + ('_timeout' if isinstance(exc, TimeoutError) else '_error')
+        finally:
+            # An EOF alone cannot distinguish an ordinary HTTP close from a
+            # truncated SSE reply. Keep normal closes quiet unless diagnostics
+            # are explicitly requested; always report relay I/O failures.
+            if relay_started is not None and reason is not None and (
+                    self.server.diagnostics or reason not in ('client_eof', 'upstream_eof')):
+                elapsed_ms = int((time.monotonic() - relay_started) * 1000)
+                print(f'[{time.strftime("%H:%M:%S")}] KITT LAN relay: {reason} elapsed_ms={elapsed_ms} '
+                      f'bytes_to_upstream={sent_upstream} bytes_to_client={sent_client}',
+                      file=sys.stderr, flush=True)
 
 
 def main():
@@ -139,7 +172,8 @@ def main():
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(args.cert, args.key)
-    with Server((args.bind, args.port), context, ('127.0.0.1', args.target_port), api_key.encode('ascii')) as server:
+    with Server((args.bind, args.port), context, ('127.0.0.1', args.target_port), api_key.encode('ascii'),
+                diagnostics=os.environ.get('KITT_INFERENCE_LAN_DIAGNOSTICS') == '1') as server:
         server.serve_forever()
 
 

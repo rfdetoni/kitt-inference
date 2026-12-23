@@ -1,5 +1,7 @@
 """Exercise the LAN TLS bridge without loading a model or using a GPU."""
+from contextlib import redirect_stderr
 import http.client
+import io
 import http.server
 import os
 from pathlib import Path
@@ -15,6 +17,80 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class TlsBridgeTest(unittest.TestCase):
+    def test_sse_terminal_forwarded_and_eof_diagnostics_opt_in(self):
+        from tools.kitt_tls_proxy import Server
+
+        body = b': keep-alive\n\ndata: {"choices":[{"delta":{"content":"private fixture"}}]}\n\ndata: [DONE]\n\n'
+        key = b'test-key-test-key-test-key-test-key'
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get('Content-Length', '0')))
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                self.wfile.write(body[:32]); self.wfile.flush()
+                self.wfile.write(body[32:]); self.wfile.flush()
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.HTTPServer(('127.0.0.1', 0), Handler) as upstream:
+            worker = threading.Thread(target=upstream.serve_forever, daemon=True)
+            worker.start()
+            try:
+                for diagnostics in (False, True):
+                    with self.subTest(diagnostics=diagnostics), Server(
+                            ('127.0.0.1', 0), None, upstream.server_address, key, diagnostics) as bridge:
+                        errors = io.StringIO()
+                        with redirect_stderr(errors):
+                            relay = threading.Thread(target=bridge.serve_forever, daemon=True)
+                            relay.start()
+                            try:
+                                conn = http.client.HTTPConnection(*bridge.server_address, timeout=5)
+                                conn.request('POST', '/v1/chat/completions', body=b'private prompt',
+                                             headers={'Authorization': 'Bearer ' + key.decode()})
+                                response = conn.getresponse()
+                                self.assertEqual((response.status, response.read()), (200, body))
+                                conn.close()
+                            finally:
+                                bridge.shutdown(); relay.join(5)
+                        if diagnostics:
+                            log = errors.getvalue()
+                            self.assertIn('KITT LAN relay: upstream_eof', log)
+                            self.assertIn('bytes_to_client=', log)
+                            for sensitive in ('private fixture', 'private prompt', key.decode(), '127.0.0.1'):
+                                self.assertNotIn(sensitive, log)
+                        else:
+                            self.assertEqual(errors.getvalue(), '')
+            finally:
+                upstream.shutdown(); worker.join(5)
+
+    def test_connect_failure_metadata_is_logged_without_opt_in(self):
+        from tools.kitt_tls_proxy import Server
+
+        key = b'test-key-test-key-test-key-test-key'
+        with socket.socket() as refused:
+            refused.bind(('127.0.0.1', 0))  # reserved, but not listening
+            with Server(('127.0.0.1', 0), None, refused.getsockname(), key) as bridge:
+                errors = io.StringIO()
+                with redirect_stderr(errors):
+                    relay = threading.Thread(target=bridge.serve_forever, daemon=True)
+                    relay.start()
+                    try:
+                        conn = http.client.HTTPConnection(*bridge.server_address, timeout=5)
+                        conn.request('POST', '/v1/chat/completions', body=b'private prompt',
+                                     headers={'Authorization': 'Bearer ' + key.decode()})
+                        with self.assertRaises(http.client.RemoteDisconnected):
+                            conn.getresponse()
+                        conn.close()
+                    finally:
+                        bridge.shutdown(); relay.join(5)
+                log = errors.getvalue()
+                self.assertIn('KITT LAN relay: upstream_connect_error', log)
+                for sensitive in ('private prompt', key.decode(), '127.0.0.1'):
+                    self.assertNotIn(sensitive, log)
+
     def test_http_without_key_forwards_request(self):
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):

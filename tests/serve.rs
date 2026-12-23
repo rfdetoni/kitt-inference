@@ -216,6 +216,20 @@ fn update_check_uses_only_the_pinned_repository_and_reports_a_revision() {
 }
 
 #[test]
+fn inactive_model_error_reports_exact_discoverable_alias_and_readiness() {
+    use kitt_inference::serve::inactive_model_error;
+    let loaded = inactive_model_error(Some("fable-6gb"), true);
+    assert_eq!(loaded["error"]["code"], "model_not_found");
+    assert_eq!(loaded["error"]["available_model"], "fable-6gb");
+    assert_eq!(loaded["error"]["loaded"], true);
+    assert!(loaded["error"]["message"].as_str().unwrap().contains("GET /v1/models"));
+    assert_eq!(inactive_model_error(Some("fable-6gb"), false)["error"]["loaded"], false);
+    let absent = inactive_model_error(None, true);
+    assert!(absent["error"]["available_model"].is_null());
+    assert_eq!(absent["error"]["loaded"], false);
+}
+
+#[test]
 fn requested_model_rejects_invalid_or_ambiguous_types() {
     use kitt_inference::serve::{model_name_matches, requested_model};
     assert_eq!(requested_model(br#"{"messages":[]}"#).unwrap(), None);
@@ -2250,6 +2264,16 @@ fn tokenized_fixture_loads_and_sse_emits_timings_once_with_include_usage() {
         assert_eq!(status[key], model["data"][0][key], "{key}");
         assert_eq!(status[key], single_model[key], "{key}");
     }
+
+    // A stale client alias is rejected without changing the loaded model.
+    let wrong = serde_json::json!({"model": "stale-alias", "messages": [{"role": "user", "content": "hi"}]}).to_string();
+    let (rejected_status, rejected_body) = req_http("POST", "/v1/chat/completions", Some(&wrong));
+    assert!(rejected_status.contains("404"), "{rejected_status} {rejected_body}");
+    let mismatch: serde_json::Value = serde_json::from_str(&rejected_body).unwrap();
+    assert_eq!(mismatch["error"]["code"], "model_not_found");
+    assert_eq!(mismatch["error"]["available_model"], model["data"][0]["id"]);
+    assert_eq!(mismatch["error"]["loaded"], true);
+    assert_eq!(get_json("/v1/status")["loaded_model"], "tiny");
 
     let (status, doc) = req_http("GET", "/.well-known/oecp", None);
     assert!(status.contains("200"), "{status} {doc}");

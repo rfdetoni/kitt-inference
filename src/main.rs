@@ -4154,14 +4154,15 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             Err(_) => return reply(json!({"error": {"code": "invalid_request", "message": "invalid request body or model"}}), "400 Bad Request"),
                         };
                         if let Some(want) = &want {
-                            let matches = {
+                            let mismatch = {
                                 let Ok(g) = st.lock() else {
                                     return reply(json!({"error": {"code": "unavailable", "message": "model state unavailable"}}), "503 Service Unavailable");
                                 };
-                                serve::model_name_matches(want, g.model.as_deref())
+                                (!serve::model_name_matches(want, g.model.as_deref()))
+                                    .then(|| serve::inactive_model_error(g.model.as_deref(), g.model_loaded()))
                             };
-                            if !matches {
-                                return reply(json!({"error": {"code": "model_not_found", "message": "requested model is not active"}}), "404 Not Found");
+                            if let Some(body) = mismatch {
+                                return reply(body, "404 Not Found");
                             }
                         }
                         r.requested_model = want;

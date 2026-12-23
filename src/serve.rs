@@ -54,6 +54,16 @@ pub fn model_name_matches(want: &str, alias: Option<&str>) -> bool {
     !want.is_empty() && alias == Some(want)
 }
 
+/// The configured alias is already discoverable by an authorized model-list
+/// request. Report it on mismatch without switching models or loading weights.
+pub fn inactive_model_error(alias: Option<&str>, loaded: bool) -> serde_json::Value {
+    serde_json::json!({"error": {
+        "code": "model_not_found", "type": "invalid_request_error", "param": "model",
+        "message": "requested model is not active; refresh GET /v1/models and select the exact model id",
+        "available_model": alias, "loaded": loaded && alias.is_some()
+    }})
+}
+
 /// Routes exposed by the inference listener; administrative and browser routes are excluded.
 pub fn inference_route(method: &str, path: &str) -> bool {
     let path = path.split('?').next().unwrap_or_default();
