@@ -228,6 +228,12 @@ impl Sampler {
         if in_think { self.think_temp.unwrap_or(base) } else { self.answer_temp.unwrap_or(base) }
     }
 
+    /// Configured history-dependent penalties require token history and full-logit picking.
+    /// A raw GPU argmax (including speculative verification) cannot apply them.
+    pub fn has_history_penalties(&self) -> bool {
+        self.dry_mult > 0.0 || self.last_n != 0 && (self.repeat != 1.0 || self.presence != 0.0 || self.frequency != 0.0)
+    }
+
     /// Applies repeat, presence, frequency, DRY, and `limit` penalties in place (zero logit-vector clone).
     pub fn apply_penalties_mut(&self, logits: &mut [f32]) {
         if !self.in_tool {
@@ -567,6 +573,32 @@ mod tests {
         assert_eq!(Sampler { temp: 1.0, top_k: 1, min_p: 0.01, ..Sampler::greedy() }.cands(&l).len(), 1);
         let mut s = Sampler { temp: 1.0, min_p: 0.3, rng: 7, ..Sampler::greedy() };
         assert!((0..200).all(|_| s.pick(&l).unwrap() < 2));
+    }
+
+    #[test]
+    fn history_penalties_can_change_greedy_argmax() {
+        let logits = [2.0, 1.95];
+        let mut s = Sampler::greedy();
+        assert!(!s.has_history_penalties());
+        assert_eq!(s.pick(&logits).unwrap(), 0);
+        s.repeat = 1.05;
+        assert!(s.has_history_penalties());
+        // Raw argmax still picks 0; the actual next token is 1 after repeat penalty.
+        assert_eq!(argmax(&logits), 0);
+        assert_eq!(s.pick(&logits).unwrap(), 1);
+        s.last_n = 0;
+        assert!(!s.has_history_penalties());
+        assert_eq!(s.pick(&logits).unwrap(), 0);
+        s.dry_mult = 0.8;
+        assert!(s.has_history_penalties());
+        s.dry_mult = 0.0;
+        s.last_n = 64;
+        s.repeat = 1.0;
+        s.presence = 0.1;
+        assert!(s.has_history_penalties());
+        s.presence = 0.0;
+        s.frequency = 0.1;
+        assert!(s.has_history_penalties());
     }
 
     #[test]

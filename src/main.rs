@@ -5602,8 +5602,11 @@ fn think_close_str(close_nl: bool, tail: &str) -> &'static str {
     if !close_nl { "</think>" } else if tail.ends_with('\n') { "</think>\n\n" } else { "\n</think>\n\n" }
 }
 
-fn speculative_room(remaining: usize, anchor_emitted: bool, stable_sampler: bool) -> Option<usize> {
-    stable_sampler.then(|| remaining.saturating_sub(usize::from(!anchor_emitted)))
+fn speculative_room(remaining: usize, anchor_emitted: bool, smp: &Sampler, track_think: bool) -> Option<usize> {
+    // Raw greedy verification has no sampler history. Penalized greedy requests
+    // need full logits, just like constrained or phase-dependent requests.
+    (smp.limit.is_none() && !track_think && (smp.temp > 0.0 || !smp.has_history_penalties()))
+        .then(|| remaining.saturating_sub(usize::from(!anchor_emitted)))
 }
 
 /// Decoding of up to `n` tokens after `logits`; `emit` gets each new complete piece of text and returns true to stop.
@@ -5677,7 +5680,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         // A phase temperature or forced think close can change the sampler
         // after any emitted token. Keep future logits, not pre-picked tokens, in
         // those requests; even greedy look-ahead could use the wrong phase.
-        let room = speculative_room(n - out.len(), first, free && !track_think);
+        let room = speculative_room(n - out.len(), first, smp, track_think);
         let toks = match r {
             Runner::Gpu(g) if constrained_spec && g.supports_constrained_ngram() => {
                 let cap = n - out.len() - usize::from(!first);
@@ -5713,8 +5716,8 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             // Greedy without MTP: the argmax on the GPU, so only the token id is copied back, not the logits.
             Runner::Gpu(g) if room.is_some() && smp.temp <= 0.0 => { ahead = Some(g.step_greedy(next)?); vec![next] }
             // Keep the draft and prompt cache synchronized even though the
-            // phase-sensitive sampler must pick from full logits next time.
-            Runner::Gpu(g) if free && track_think => { logits = g.force_tokens(&[next], &mut row)?; vec![next] }
+            // sampler must pick from full logits next time.
+            Runner::Gpu(g) if free && room.is_none() => { logits = g.force_tokens(&[next], &mut row)?; vec![next] }
             // `--parallel`: a slot's step waits for the scheduler, which may prefill other prompts first, so the token
             // is emitted before it is fed (else every request's first token waits for all queued prefills).
             Runner::Slot(_) => { feed = true; vec![next] }
@@ -5723,7 +5726,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         let mut emitted = usize::from(first);
         if !constrained_batch { fed.extend_from_slice(&toks); }
         macro_rules! feed { () => { if std::mem::take(&mut feed) { match r {
-            Runner::Slot(c) if free && smp.temp <= 0.0 => ahead = Some(c.step(next, false)?.0),
+            Runner::Slot(c) if free && smp.temp <= 0.0 && !smp.has_history_penalties() => ahead = Some(c.step(next, false)?.0),
             _ => logits = r.step(next)?,
         } } } }
         for &t in toks.iter().skip(first as usize) {
@@ -6348,11 +6351,21 @@ mod slot_admission_tests {
 
     #[test]
     fn speculative_budget_accounts_for_anchor_and_refuses_phase_lookahead() {
-        assert_eq!(speculative_room(0, true, true), Some(0));
-        assert_eq!(speculative_room(1, false, true), Some(0));
-        assert_eq!(speculative_room(7, true, true), Some(7));
-        assert_eq!(speculative_room(7, false, true), Some(6));
-        assert_eq!(speculative_room(7, false, false), None);
+        let mut smp = Sampler::greedy();
+        assert_eq!(speculative_room(0, true, &smp, false), Some(0));
+        assert_eq!(speculative_room(1, false, &smp, false), Some(0));
+        assert_eq!(speculative_room(7, true, &smp, false), Some(7));
+        assert_eq!(speculative_room(7, false, &smp, false), Some(6));
+        assert_eq!(speculative_room(7, false, &smp, true), None);
+        // The raw greedy verifier ignores repeat penalty; host picking must retain logits.
+        smp.repeat = 1.05;
+        assert_eq!(speculative_room(7, false, &smp, false), None);
+        // A disabled history window, or sampling using exact target logits, remains eligible.
+        smp.last_n = 0;
+        assert_eq!(speculative_room(7, false, &smp, false), Some(6));
+        smp.last_n = 64;
+        smp.temp = 0.2;
+        assert_eq!(speculative_room(7, false, &smp, false), Some(6));
     }
 }
 

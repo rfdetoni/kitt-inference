@@ -78,6 +78,11 @@ State, cache, and data use separate KITT Inference directories. Existing Rusting
 
 See [adaptive speculation, cache, OECP discovery and performance validation](docs/NEURALSPLICE.md). Hardware-specific results require a measured reference run.
 
+### Version 0.2.5
+
+- Honor configured history-dependent penalties during deterministic GPU and parallel-slot generation. Use the loaded backend with full-logit sampling when raw greedy lookahead would ignore penalties; retain fast raw argmax for unpenalized greedy requests.
+- The sampling change is covered by Rust regression tests; physical GPU throughput and small-model task quality must be measured on the target device.
+
 ### Version 0.2.4
 
 - Distinguish liveness, model discovery and completed load. Status and model properties expose a consistent loaded model, actual backend and capabilities; readiness is only published after runner setup.
