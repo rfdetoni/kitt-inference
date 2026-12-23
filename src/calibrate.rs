@@ -106,19 +106,27 @@ impl Objective {
     }
 }
 
-/// Score of a full workload matrix: geometric mean over workloads, so each prompt depth counts equally. Every depth
-/// is compared with its own baseline, so the ratio means what it says at every prompt length.
+/// A workload matrix is usable only when every expected observation exists, in order.
+pub fn complete_matrix(ms: &[Measurement], count: usize) -> bool {
+    count > 0 && ms.len() == count && ms.iter().all(Measurement::valid)
+}
+
+/// Score a complete matrix against its corresponding baseline, never a subset.
 pub fn aggregate_score(ms: &[Measurement], bases: &[Measurement], obj: &Objective) -> f64 {
-    let fallback = bases.first().cloned().unwrap_or_default();
-    let mut acc = 0.0;
-    let mut n = 0;
-    for (i, m) in ms.iter().enumerate() {
-        if !m.valid() { continue; }
-        let base = bases.get(i).unwrap_or(&fallback);
-        acc += obj.score(m, base).ln();
-        n += 1;
+    if !complete_matrix(ms, bases.len()) || !complete_matrix(bases, ms.len()) {
+        return 0.0;
     }
-    if n == 0 { 0.0 } else { (acc / n as f64).exp() }
+    let sum: f64 = ms.iter().zip(bases).map(|(m, base)| obj.score(m, base).ln()).sum();
+    (sum / ms.len() as f64).exp()
+}
+
+/// Avoid a gain in one phase masking a substantial loss in another phase or workload.
+pub fn within_regression_budget(ms: &[Measurement], bases: &[Measurement]) -> bool {
+    complete_matrix(ms, bases.len()) && complete_matrix(bases, ms.len())
+        && ms.iter().zip(bases).all(|(m, b)| {
+            m.prefill_tok_s >= b.prefill_tok_s * 0.85
+                && m.decode_tok_s >= b.decode_tok_s * 0.85
+        })
 }
 
 /// One evaluated candidate. `error` is set (and `score` is zero) when a measurement failed, e.g. an OOM at a large
@@ -215,9 +223,12 @@ pub fn search<F>(space: &[KnobSpec], workloads: &[Workload], cfg: &SearchConfig,
 where F: FnMut(&Knobs, &[Workload]) -> Result<Vec<Measurement>>
 {
     anyhow::ensure!(!space.is_empty() && !workloads.is_empty(), "calibration needs a knob space and at least one workload");
-    let fallback = baseline.iter().find(|m| m.valid()).cloned().unwrap_or_else(|| Measurement { prefill_tok_s: 1.0, decode_tok_s: 1.0, ..Default::default() });
-    let mut baselines = baseline.clone();
-    while baselines.len() < workloads.len() { baselines.push(fallback.clone()); }
+    let reference_valid = complete_matrix(&baseline, workloads.len());
+    // If defaults cannot run (e.g. OOM), the neutral matrix ranks recovery
+    // configurations only. It is not a measured performance comparison.
+    let baselines = if reference_valid { baseline.clone() } else {
+        vec![Measurement { prefill_tok_s: 1.0, decode_tok_s: 1.0, ..Default::default() }; workloads.len()]
+    };
     let start = Instant::now();
     let mut trials: Vec<Trial> = Vec::new();
     // The baseline is a real trial, measured outside the sample budget. Its ratios against itself are 1.0, so the
@@ -226,8 +237,8 @@ where F: FnMut(&Knobs, &[Workload]) -> Result<Vec<Measurement>>
     trials.push(Trial {
         knobs: baseline_knobs.clone(),
         measurements: baseline.clone(),
-        score: aggregate_score(&baseline, &baselines, obj) * MIN_GAIN,
-        error: if baseline.iter().any(|m| m.valid()) { None } else { Some("baseline measurement failed".to_string()) },
+        score: if reference_valid { MIN_GAIN } else { 0.0 },
+        error: if reference_valid { None } else { Some("baseline measurement incomplete; recovery ranking only".to_string()) },
         elapsed_ms: 0,
         workloads: workloads.len(),
     });
@@ -240,11 +251,13 @@ where F: FnMut(&Knobs, &[Workload]) -> Result<Vec<Measurement>>
         crate::term::calibration_sample_start(&format!("sample {}/{}", n + 1, cfg.samples));
         let t0 = Instant::now();
         let (measurements, error) = match measure(knobs, subset) {
-            Ok(ms) if ms.iter().any(|m| m.valid()) => (ms, None),
-            Ok(ms) => (ms, Some("no valid measurement (all rates were zero or non-finite)".to_string())),
+            Ok(ms) if !complete_matrix(&ms, subset.len()) => (ms, Some("incomplete or invalid workload matrix".to_string())),
+            Ok(ms) if reference_valid && !within_regression_budget(&ms, &baselines[..subset.len()]) =>
+                (ms, Some("prefill or decode throughput regressed by more than 15%".to_string())),
+            Ok(ms) => (ms, None),
             Err(e) => (vec![], Some(format!("{e:#}"))),
         };
-        let score = if error.is_some() { 0.0 } else { aggregate_score(&measurements, &baselines, obj) };
+        let score = if error.is_some() { 0.0 } else { aggregate_score(&measurements, &baselines[..subset.len()], obj) };
         n += 1;
         let valid: Vec<_> = measurements.iter().filter(|m| m.valid()).collect();
         let (prefill_rate, decode_rate, draft_rates) = if valid.is_empty() { (None, None, None) } else {
@@ -405,10 +418,10 @@ mod tests {
     fn search_respects_the_sample_budget_and_finds_the_best_region() {
         let mut calls = 0;
         let cfg = SearchConfig { samples: 12, coarse: 4, starts: 2, patience: 1, seed: 5, deadline: None };
-        let r = search(&space(), &workloads(), &cfg, &Objective::balanced(), &baseline_knobs(), vec![base(), base()], |k, _| {
+        let r = search(&space(), &workloads(), &cfg, &Objective::balanced(), &baseline_knobs(), vec![base(), base()], |k, subset| {
             calls += 1;
             let boost = if k.i("chunk") == Some(1024) { 2.0 } else { 1.0 } * if k.i("mtp") == Some(1) { 1.5 } else { 1.0 };
-            Ok(vec![Measurement { prefill_tok_s: 100.0 * boost, decode_tok_s: 20.0 * boost, ..Default::default() }])
+            Ok(vec![Measurement { prefill_tok_s: 100.0 * boost, decode_tok_s: 20.0 * boost, ..Default::default() }; subset.len()])
         }).unwrap();
         assert!(calls <= cfg.samples, "used {calls} above budget {}", cfg.samples);
         assert_eq!(r.samples_used, calls);
@@ -428,9 +441,9 @@ mod tests {
             KnobSpec::new("mtp", (0..8).map(|i| i as f64), false),
         ];
         let cfg = SearchConfig { samples: 40, coarse: 3, starts: 3, patience: 2, seed: 9, deadline: None };
-        let r = search(&big, &workloads(), &cfg, &Objective::balanced(), &baseline_knobs(), vec![base(), base()], |k, _| {
+        let r = search(&big, &workloads(), &cfg, &Objective::balanced(), &baseline_knobs(), vec![base(), base()], |k, subset| {
             let boost = 1.0 + k.i("chunk").unwrap() as f64 / 1000.0 + k.i("mtp").unwrap() as f64 / 100.0;
-            Ok(vec![Measurement { prefill_tok_s: 100.0 * boost, decode_tok_s: 20.0 * boost, ..Default::default() }])
+            Ok(vec![Measurement { prefill_tok_s: 100.0 * boost, decode_tok_s: 20.0 * boost, ..Default::default() }; subset.len()])
         }).unwrap();
         assert!(r.samples_used > 25, "each start should get several rounds, not one: {}", r.samples_used);
     }
@@ -452,9 +465,9 @@ mod tests {
     #[test]
     fn failed_measurements_are_recorded_and_never_win() {
         let cfg = SearchConfig { samples: 8, coarse: 4, starts: 1, patience: 1, seed: 2, deadline: None };
-        let r = search(&space(), &workloads(), &cfg, &Objective::balanced(), &baseline_knobs(), vec![base(), base()], |k, _| {
+        let r = search(&space(), &workloads(), &cfg, &Objective::balanced(), &baseline_knobs(), vec![base(), base()], |k, subset| {
             if k.i("mtp") == Some(1) { anyhow::bail!("out of memory") }
-            Ok(vec![base(), base()])
+            Ok(vec![base(); subset.len()])
         }).unwrap();
         assert_ne!(r.best.knobs.i("mtp"), Some(1));
         assert!(r.trials.iter().any(|t| t.error.as_deref().is_some_and(|e| e.contains("out of memory"))));
@@ -463,8 +476,8 @@ mod tests {
     #[test]
     fn an_empty_baseline_still_allows_the_search_to_run() {
         let cfg = SearchConfig { samples: 10, coarse: 3, starts: 1, patience: 1, seed: 6, deadline: None };
-        let r = search(&space(), &workloads(), &cfg, &Objective::balanced(), &baseline_knobs(), vec![], |_, _| {
-            Ok(vec![Measurement { prefill_tok_s: 100.0, decode_tok_s: 20.0, ..Default::default() }])
+        let r = search(&space(), &workloads(), &cfg, &Objective::balanced(), &baseline_knobs(), vec![], |_, subset| {
+            Ok(vec![Measurement { prefill_tok_s: 100.0, decode_tok_s: 20.0, ..Default::default() }; subset.len()])
         }).unwrap();
         assert!(r.best.error.is_none());
         assert!(r.samples_used > 0);
@@ -473,9 +486,9 @@ mod tests {
     #[test]
     fn the_same_knob_point_is_never_measured_twice() {
         let cfg = SearchConfig { samples: 60, coarse: 6, starts: 3, patience: 2, seed: 7, deadline: None };
-        let r = search(&space(), &workloads(), &cfg, &Objective::balanced(), &baseline_knobs(), vec![base(), base()], |k, _| {
+        let r = search(&space(), &workloads(), &cfg, &Objective::balanced(), &baseline_knobs(), vec![base(), base()], |k, subset| {
             let boost = 1.0 + k.i("chunk").unwrap() as f64 / 10000.0 + k.i("mtp").unwrap() as f64 / 10.0;
-            Ok(vec![Measurement { prefill_tok_s: 100.0 * boost, decode_tok_s: 20.0 * boost, ..Default::default() }])
+            Ok(vec![Measurement { prefill_tok_s: 100.0 * boost, decode_tok_s: 20.0 * boost, ..Default::default() }; subset.len()])
         }).unwrap();
         let keys: std::collections::HashSet<_> = r.trials.iter()
             .map(|t| (t.knobs.label(), t.workloads)).collect();
@@ -487,8 +500,8 @@ mod tests {
     fn every_start_converging_is_recorded_as_converged() {
         // A flat landscape: no move ever improves, so all starts stop on patience before the budget is used.
         let cfg = SearchConfig { samples: 60, coarse: 3, starts: 2, patience: 2, seed: 4, deadline: None };
-        let r = search(&space(), &workloads(), &cfg, &Objective::balanced(), &baseline_knobs(), vec![base(), base()], |_, _| {
-            Ok(vec![base(), base()])
+        let r = search(&space(), &workloads(), &cfg, &Objective::balanced(), &baseline_knobs(), vec![base(), base()], |_, subset| {
+            Ok(vec![base(); subset.len()])
         }).unwrap();
         assert!(r.samples_used < cfg.samples, "should stop early: {}", r.samples_used);
         assert_eq!(r.stop_reason, "converged");
@@ -512,8 +525,8 @@ mod tests {
         let cfg = SearchConfig { samples: 20, coarse: 6, starts: 3, patience: 2, seed: 11, deadline: None };
         let base_knobs = baseline_knobs();
         let r = search(&space(), &workloads(), &cfg, &Objective::balanced(), &base_knobs,
-                       vec![base(), base()], |_, _| {
-            Ok(vec![Measurement { prefill_tok_s: 50.0, decode_tok_s: 10.0, ..Default::default() }])
+                       vec![base(), base()], |_, subset| {
+            Ok(vec![Measurement { prefill_tok_s: 50.0, decode_tok_s: 10.0, ..Default::default() }; subset.len()])
         }).unwrap();
         assert_eq!(r.best.knobs, base_knobs, "a slower point must not be written");
         assert!((r.best.score - MIN_GAIN).abs() < 1e-9, "the baseline wins at score MIN_GAIN");
@@ -521,10 +534,26 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_score_ignores_invalid_workloads() {
+    fn aggregate_score_rejects_invalid_or_incomplete_workloads() {
         let bad = Measurement::default();
         let bases = [base(), base()];
-        assert!((aggregate_score(&[base(), bad.clone()], &bases, &Objective::balanced()) - 1.0).abs() < 1e-9);
+        assert_eq!(aggregate_score(&[base(), bad.clone()], &bases, &Objective::balanced()), 0.0);
+        assert_eq!(aggregate_score(&[base()], &bases, &Objective::balanced()), 0.0);
         assert_eq!(aggregate_score(&[bad], &bases, &Objective::balanced()), 0.0);
     }
+    #[test]
+    fn invalid_matrix_and_phase_regressions_cannot_win() {
+        let result = search(&space(), &workloads(), &SearchConfig::default(),
+            &Objective::balanced(), &baseline_knobs(), vec![base(), base()], |k, subset| {
+                match k.i("mtp") {
+                    Some(1) => Ok(vec![Measurement { prefill_tok_s: 1000.0, decode_tok_s: 1.0, ..Default::default() }; subset.len()]),
+                    Some(2) => Ok(vec![Measurement { prefill_tok_s: 1000.0, decode_tok_s: 1000.0, ..Default::default() }]),
+                    _ => Ok(vec![base(); subset.len()]),
+                }
+            }).unwrap();
+        assert_eq!(result.best.knobs, baseline_knobs());
+        assert!(result.trials.iter().any(|t| t.error.as_deref().is_some_and(|s| s.contains("regressed"))));
+        assert!(result.trials.iter().any(|t| t.error.as_deref().is_some_and(|s| s.contains("incomplete"))));
+    }
+
 }

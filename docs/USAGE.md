@@ -164,8 +164,10 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 `STRATA_KV_HOST=all` keeps the KV cache of every attention layer in host RAM instead of VRAM, and the VRAM it frees
 holds expert slots. `STRATA_KV_HOST=N` moves the layers from block N on, counted from 0 (`0` is the same as `all`).
-Any other value, such as `ALL`, a negative number or a block past the last, moves nothing. CUDA and HIP pin the
-memory and map it into the device address space. Vulkan allocates the cache in host-visible memory instead (GTT
+Use `STRATA_KV_HOST=layers:0,3,5` to select individual global attention
+layer indices (recurrent layers are ignored). Placement is fixed at model load
+and malformed explicit selections report an error; a threshold beyond the last
+layer selects none. CUDA and HIP pin the memory and map it into the device address space. Vulkan allocates the cache in host-visible memory instead (GTT
 on a discrete AMD card), which the GPU reads over PCIe; there is no CPU decode attention on Vulkan, so every layer
 decodes on the GPU over the host-backed cache — sparse layers reading only the rows they attend to, dense layers
 the whole cache each token.
@@ -173,7 +175,10 @@ the whole cache each token.
 - The cache is pinned memory that the GPU maps, so the page cache cannot reclaim it: 1.4 GB for 262K tokens of `q4`
   on Qwen3.6-35B-A3B and on Qwen4-35B-A3B, 144 MB of it per attention layer. Every `--parallel` slot pins its own
   whole `--ctx` (4 slots: 5.6 GB), even on a model without routed experts, whose cache in VRAM grows with the request
-  instead. The load does not check the RAM: size `--ctx` and `--parallel` to fit.
+  instead. When RAM headroom is measurable, the load refuses a placement that would
+  leave less than 512 MiB available; CUDA huge-page rounding is counted. This
+  preflight does not replace the OS or device's own pinning limits. Size `--ctx`
+  and `--parallel` to fit.
 - On CUDA it asks for 2 MB huge pages and takes 4 KB pages when there are none; those cost the CPU attention about
   30% in TLB misses. On HIP the cache is `hipHostMalloc` memory: a layer the CPU decodes (dense, no sinks or
   window) is allocated coherent, while a layer only the GPU reads (sparse) is allocated non-coherent — the GPU may
@@ -594,7 +599,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_PRELOAD_PLE=1` | Reads a separate PLE n-gram table shard sequentially into the evictable OS page cache in the background when the model and the table fit in RAM with 4 GB to spare, so decode does not wait on the drive for table rows. |
 | `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. |
 | `STRATA_HUGEPAGE=1` | Asks for huge pages on the model map. |
-| `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA, HIP and Vulkan (GPU reads over PCIe; no CPU decode attention). See [KV cache in host RAM](#kv-cache-in-host-ram). |
+| `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N`, `STRATA_KV_HOST=layers:0,3,5` | The KV cache in host RAM: all, a suffix, or explicit global attention layers (counted from 0). CUDA, HIP and Vulkan (GPU reads over PCIe; no CPU decode attention). See [KV cache in host RAM](#kv-cache-in-host-ram). |
 | `STRATA_HA_THREADS=N` | Threads of the CPU decode attention over a host-RAM KV cache. Default: every logical core. |
 | `STRATA_HA_NO_STAGE=1` | Prefill reads a host-RAM KV cache over PCIe instead of a VRAM copy. |
 | `STRATA_HA_MAILBOX=1` | The CPU attention waits on a spinning thread instead of a stream host function (measured the same). |

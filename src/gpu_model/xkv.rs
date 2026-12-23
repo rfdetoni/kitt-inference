@@ -17,7 +17,7 @@ impl GpuModel<'_> {
                 && self.first == 0
                 && self.next.is_none()
                 && self.prompt_cache_path.is_none()
-                && self.kv_stage.is_none()
+                && !self.kv_host.iter().any(|&host| host)
                 && self.slot_lens().is_empty()
                 && matches!(self.gpu.name(), "cuda" | "hip" | "vulkan")
                 && self.gpu.cache_layout_modes() == Some((0, 0)),

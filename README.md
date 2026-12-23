@@ -6,13 +6,25 @@ KITT Inference is an in-progress fork of RustingStrata, a Rust GGUF inference en
 
 ## Build and run
 
-Install Git and Rust 1.95 or later, then install the latest `main` into `~/.local/bin`:
+Install Git and Rust 1.95 or later (including your platform's native C/C++ build tools). On Linux, download the source installer, inspect it and run:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/rfdetoni/kitt-inference/main/install.sh | bash
+curl -fsSLo install.sh https://raw.githubusercontent.com/rfdetoni/kitt-inference/main/install.sh
+bash install.sh
 ```
 
-The installer shallow-clones only `main`, builds with `cargo build --release --locked`, and replaces `~/.local/bin/kitt-inference`. Make sure `~/.local/bin` is in `PATH`. To build from an existing checkout instead:
+On Windows, use PowerShell:
+
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/rfdetoni/kitt-inference/main/install.ps1 -OutFile install.ps1
+.\install.ps1
+```
+
+Both resolve the current main commit once, fetch and verify that exact SHA, build with `cargo build --release --locked` and smoke-test the new executable before replacing the previous one. Pass `--rev FULL_SHA` (PowerShell: `-Rev FULL_SHA`) to reproduce an exact source revision or roll back deliberately. On Linux the destination is `~/.local/bin`; on Windows it is `%LOCALAPPDATA%\Programs\kitt-inference\bin`. Override with `--bin-dir` / `-BinDir` and add the selected directory to PATH manually. macOS can use the shell installer for source-build attempts, but macOS builds and acceleration are not yet qualified in CI.
+
+Stop running inference processes before updating. Re-running the installer replaces only the binary; it does not remove models, persistent data or user settings. `kitt-inference update --check` compares the recorded build revision with main, and `kitt-inference update` prints the pinned installer commands instead of replacing a running executable. These are source installs, not signed prebuilt releases.
+
+To build from an existing checkout instead:
 
 ```sh
 cargo build --release --locked
@@ -60,11 +72,19 @@ conn.close()
 PY
 ```
 
-State, cache, and data use separate KITT Inference directories. Existing RustingStrata files and weights are not migrated or deleted automatically. See [migration notes](docs/kitt-migration-baseline.md) and [calibration](docs/CALIBRATION.md) before reusing a previous installation. Inherited installers and the upstream updater are disabled; there is no KITT release installer yet.
+State, cache, and data use separate KITT Inference directories. Existing RustingStrata files and weights are not migrated or deleted automatically. See [migration notes](docs/kitt-migration-baseline.md) and [calibration](docs/CALIBRATION.md) before reusing a previous installation. The source installer never invokes the upstream updater or migrates existing user data.
 
 ## Local inference optimizations
 
 See [adaptive speculation, cache, OECP discovery and performance validation](docs/NEURALSPLICE.md). Hardware-specific results require a measured reference run.
+
+### Version 0.2.3
+
+- Explicit, opt-in per-layer host KV placement, checked RAM headroom, independent K/V staging sizes and global layer indices.
+- Opt-in AVX2 IQ4_XS dense activation packing; CPU bit parity checked, not a GPU kernel or a universal speed improvement.
+- Calibration rejects incomplete workload matrices and phase regressions; atomic profile writes and reversible defaults.
+- Dense Qwen3 advertises its shared grammar and JSON schema paths for native Agent integration.
+- Locked Linux/Windows source installer and exact-revision update workflow. GPU parity, Metal, SYCL and new model families still require implementation or hardware qualification.
 
 ### Version 0.2.2
 

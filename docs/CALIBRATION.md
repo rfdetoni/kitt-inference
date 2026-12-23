@@ -70,7 +70,7 @@ score = sqrt((prefill / baseline_prefill) · (decode / baseline_decode))
 - Another chunk is searched only when it splits some `--pp` prompt differently from the default chunk: below the default, the longest `--pp` must reach the default; above it, the longest must be longer. Values dropped for this, for `--ctx` or for the Inkling 2 cap are printed with the reason, and so is the default chunk when it is added.
 - A candidate wins when it is more than 2% better than the baseline. If none is, the file holds the baseline's
   settings with score 1.02.
-- If the baseline fails, calibrate warns and writes a file only when a point beats a neutral reference.
+- If the baseline is incomplete, calibration may find a recovery candidate, but does not overwrite an existing profile or claim a speed gain. Every candidate must measure the complete workload matrix; a throughput regression greater than 15% in any phase/workload disqualifies it.
 
 ## Speculative decoding: `calibrate spec`
 
@@ -96,7 +96,7 @@ task's winner goes under `spec` in the same calibration file. Nothing else in th
 ## The calibration file
 
 The file is `~/.cache/kitt-inference/kitt-<model>[-backend][-dev…].json`. `XDG_CACHE_HOME` moves the folder. The
-name holds the backend that opened and the device order (`-vulkan`, `-dev0-1`).
+name holds the backend that opened and the device order (`-vulkan`, `-dev1`, `-dev0-1`).
 
 | Field | Meaning |
 |---|---|
@@ -119,7 +119,7 @@ The file has no `kv`, `threads` or `split` key.
 - Run calibrate again after you change the GPU, the driver, the quant, the KV format or the draft file.
 - A file measured on another GPU, or on a same-name model file of another size, is ignored with a warning.
 - A flag wins over the file: `--chunk`, `--mtp`, `--short`, `--threads`.
-- To go back to the defaults, delete the file.
+- To temporarily go back to defaults, start with `KITT_INFERENCE_IGNORE_CALIBRATION=1` (without deleting the existing profile). Profile writes are atomic.
 
 ## Environment variables
 

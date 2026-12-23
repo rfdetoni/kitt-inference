@@ -1388,6 +1388,20 @@ impl Default for Stats {
 }
 
 impl Stats {
+    /// Advertise only the capabilities implemented by the currently loaded path.
+    /// Dense Qwen3 uses the shared grammar sampler on CPU and GPU. Own-forward
+    /// families and Muse are intentionally left on the full-chat baseline.
+    pub fn inference_capabilities(&self) -> Vec<&'static str> {
+        if self.model.is_none() || self.loading || self.unloaded {
+            return Vec::new();
+        }
+        let mut caps = vec!["sse", "full_chat"];
+        if !self.own && self.oecp_arch.as_deref() == Some("qwen3") {
+            caps.extend(["grammar", "json_schema", "thinking"]);
+        }
+        caps
+    }
+
     /// A request starts prefilling `prompt` tokens: `reading` from now, with the engine's processed-token counter
     /// (which only counts chunks that reach the model, so prefix-cache hits are already excluded) as the origin.
     pub fn start_prefill(&mut self, prompt: usize) {
@@ -2327,5 +2341,31 @@ mod phase_request_tests {
         assert_eq!((q.think_temperature, q.answer_temperature), (Some(0.9), Some(0.6)));
         let q = crate::serve::chat_request(br#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
         assert_eq!((q.think_temperature, q.answer_temperature), (None, None));
+    }
+}
+
+
+#[cfg(test)]
+mod inference_capability_tests {
+    use super::Stats;
+
+    #[test]
+    fn capabilities_are_loaded_path_specific() {
+        let mut st = Stats::default();
+        assert!(st.inference_capabilities().is_empty());
+        st.model = Some("alias".into());
+        st.oecp_arch = Some("qwen3".into());
+        assert_eq!(st.inference_capabilities(), vec!["sse", "full_chat", "grammar", "json_schema", "thinking"]);
+        st.loading = true;
+        assert!(st.inference_capabilities().is_empty());
+        st.loading = false;
+        st.unloaded = true;
+        assert!(st.inference_capabilities().is_empty());
+        st.unloaded = false;
+        st.own = true;
+        assert_eq!(st.inference_capabilities(), vec!["sse", "full_chat"]);
+        st.own = false;
+        st.oecp_arch = Some("muse-glimmer".into());
+        assert_eq!(st.inference_capabilities(), vec!["sse", "full_chat"]);
     }
 }

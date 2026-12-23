@@ -1996,7 +1996,7 @@ fn resolve_flags(gpu: bool, parallel: usize, mtp: usize, n_nextn: usize) -> anyh
 fn calibration_path(model: &Path, backend: &str, devices: &[usize]) -> PathBuf {
     let stem = model.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
     let mut sfx = if backend == "cuda" { String::new() } else { format!("-{backend}") };
-    if devices.len() > 1 { sfx += &format!("-dev{}", devices.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("-")); }
+    if devices != [0] && !devices.is_empty() { sfx += &format!("-dev{}", devices.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("-")); }
     kitt_inference::expert_cache::cache_dir().join(format!("kitt-{stem}{sfx}.json"))
 }
 
@@ -2040,6 +2040,9 @@ fn prompt_cache_path(cache: &Path, model: &Path) -> PathBuf {
 
 /// The calibration file at `path`, or null when it was measured on another file with the model's name (`warn` says so).
 fn read_calibration(model: &Path, path: &Path, warn: bool) -> serde_json::Value {
+    if std::env::var("KITT_INFERENCE_IGNORE_CALIBRATION").as_deref() == Ok("1") {
+        return serde_json::Value::Null;
+    }
     let v: serde_json::Value = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     if let Some(n) = v["bytes"].as_u64().filter(|&n| std::fs::metadata(model).is_ok_and(|m| m.len() != n)) {
         if warn { say!("warning: {} was measured on another file with this name ({n} bytes): ignored", path.display()); }
@@ -2315,9 +2318,9 @@ enum Cmd {
     /// usage.json next to the default models folder; delete that file to start again.
     #[command(alias = "statistics")]
     Stats,
-    /// Report that automatic updates are unavailable for this fork.
+    /// Check the current source revision and print a pinned installer command.
     Update {
-        /// Only say whether a newer release is out.
+        /// Only report the current main commit and installed source revision.
         #[arg(long)]
         check: bool,
     },
@@ -4069,15 +4072,15 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         // Clients list the models often; a model still loading is listed, as its chats wait for the load.
                         Ok(r) if r.method == "GET" && r.path.split('?').next() == Some("/v1/models") && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
                             let created = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                            let (m, n_ctx, n_ctx_train, efforts, loaded, actual_ctx, fp) = {
+                            let (m, n_ctx, n_ctx_train, efforts, loaded, actual_ctx, fp, caps) = {
                                 let state = st.lock().unwrap();
                                 (state.model.clone(), state.ctx, state.ctx_train, state.efforts.clone(), !state.loading && !state.unloaded,
-                                 state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0), state.model_fingerprint.clone())
+                                 state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0), state.model_fingerprint.clone(), state.inference_capabilities())
                             };
                             let data: Vec<_> = m.iter().map(|id| json!({
                                 "id": id, "object": "model", "created": created, "owned_by": "kitt-inference",
                                 "loaded": loaded, "context_window": if loaded { actual_ctx } else { None },
-                                "model_fingerprint": if loaded { fp.as_deref() } else { None }, "capabilities": if loaded { vec!["sse", "full_chat"] } else { Vec::new() },
+                                "model_fingerprint": if loaded { fp.as_deref() } else { None }, "capabilities": caps,
                                 "meta": {"n_ctx": n_ctx, "n_ctx_train": n_ctx_train, "reasoning_effort": efforts}
                             })).collect();
                             return reply(json!({"object": "list", "data": data}), "200 OK");
@@ -4085,16 +4088,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         Ok(r) if r.method == "GET" && r.path.split('?').next().and_then(|p| p.strip_prefix("/v1/models/")).is_some_and(|id| !id.is_empty() && !id.contains('/')) && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
                             let model_id = r.path.split('?').next().unwrap().strip_prefix("/v1/models/").unwrap();
                             let created = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                            let (m, n_ctx, n_ctx_train, efforts, loaded, actual_ctx, fp) = {
+                            let (m, n_ctx, n_ctx_train, efforts, loaded, actual_ctx, fp, caps) = {
                                 let state = st.lock().unwrap();
                                 (state.model.clone(), state.ctx, state.ctx_train, state.efforts.clone(), !state.loading && !state.unloaded,
-                                 state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0), state.model_fingerprint.clone())
+                                 state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0), state.model_fingerprint.clone(), state.inference_capabilities())
                             };
                             if m.as_deref() == Some(model_id) {
                                 return reply(json!({
                                     "id": model_id, "object": "model", "created": created, "owned_by": "kitt-inference",
                                     "loaded": loaded, "context_window": if loaded { actual_ctx } else { None },
-                                    "model_fingerprint": if loaded { fp.as_deref() } else { None }, "capabilities": if loaded { vec!["sse", "full_chat"] } else { Vec::new() },
+                                    "model_fingerprint": if loaded { fp.as_deref() } else { None }, "capabilities": caps,
                                     "meta": {"n_ctx": n_ctx, "n_ctx_train": n_ctx_train, "reasoning_effort": efforts}
                                 }), "200 OK");
                             }
@@ -4107,7 +4110,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             let b = json!({"provider": "kitt-inference", "api_version": 1, "server_id": identity.server_id, "boot_id": identity.boot_id,
                                 "loaded_model": if state.unloaded || state.loading { None } else { state.model.clone() },
                                 "model_fingerprint": if state.unloaded || state.loading { None } else { state.model_fingerprint.clone() }, "context_window": if state.model.is_some() && !state.loading && !state.unloaded { state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0) } else { None },
-                                "kitt_state_handoff": if state.loading || state.unloaded { None } else { state.handoff.clone() }, "session_protocols": if state.model.is_some() && !state.loading && !state.unloaded { vec!["kitt-session/1"] } else { Vec::new() }, "session_limits": serve::sessions::limits(), "capabilities": if state.model.is_some() && !state.loading && !state.unloaded { vec!["sse", "full_chat"] } else { Vec::new() },
+                                "kitt_state_handoff": if state.loading || state.unloaded { None } else { state.handoff.clone() }, "session_protocols": if state.model.is_some() && !state.loading && !state.unloaded { vec!["kitt-session/1"] } else { Vec::new() }, "session_limits": serve::sessions::limits(), "capabilities": state.inference_capabilities(),
                                 "role": "model", "model_alias": state.model, "total_slots": state.slots.max(1),
                                 "default_generation_settings": {"n_ctx": state.ctx, "params": {}}, "n_ctx_train": state.ctx_train,
                                 "build_info": concat!("kitt-inference ", env!("CARGO_PKG_VERSION"))});
@@ -4858,6 +4861,7 @@ fn bench_sample(s: &CalibSettings, knobs: &Knobs, task: &str, pps: &[usize]) -> 
         let mut c = Command::new(&exe);
         c.args(bench_sample_args(s, knobs, pps, reps, &json, prompt.as_deref()));
         // The architectures outside the main engine read their chunk from the environment at prefill time.
+        c.env("KITT_INFERENCE_IGNORE_CALIBRATION", "1");
         c.env("STRATA_DS_CHUNK", chunk.to_string());
         c.env("STRATA_GLM_CHUNK", chunk.to_string());
         c.env("STRATA_G4_CHUNK", chunk.to_string());
@@ -5099,18 +5103,22 @@ fn pick_threads(scores: &[(usize, f64)], all: usize) -> Option<usize> {
 /// measured once on the same workloads (all cores too, in the same conditions as the others). Not part of the search:
 /// there the winner is taken as a whole combination, so a thread count riding on a chunk or MTP win would be noise,
 /// and the extra knob would take samples from the three that matter. `candidates` ascend, the last is all cores.
-fn thread_pass<F>(candidates: &[usize], winner: &Knobs, workloads: &[Workload], baseline: &[Measurement], measure: &mut F) -> Option<usize>
+fn thread_pass<F>(candidates: &[usize], winner: &Knobs, workloads: &[Workload], measure: &mut F) -> Option<usize>
 where F: FnMut(&Knobs, &[Workload]) -> anyhow::Result<Vec<Measurement>> {
     let all = *candidates.last().filter(|_| candidates.len() > 1)?;
-    let fallback = baseline.iter().find(|m| m.valid()).cloned().unwrap_or(Measurement { prefill_tok_s: 1.0, decode_tok_s: 1.0, ..Default::default() });
-    let mut bases = baseline.to_vec();
-    while bases.len() < workloads.len() { bases.push(fallback.clone()); }
+    let mut bases = Vec::new();
     say!("threads: measuring {} with the winner's chunk, mtp and short", candidates.iter().rev().map(|t| t.to_string()).collect::<Vec<_>>().join(", "));
     let mut scores = Vec::new();
     for &t in candidates.iter().rev() {  // all cores first
         let mut k = winner.clone();
         k.set("threads", t as f64);
-        let ms = match measure(&k, workloads) { Ok(ms) if ms.iter().any(|m| m.valid()) => ms, _ => { say!("threads {t}: no valid measurement"); continue } };
+        let ms = match measure(&k, workloads) {
+            Ok(ms) if calibrate::complete_matrix(&ms, workloads.len()) => ms,
+            _ if t == all => { say!("threads {t}: incomplete all-core reference; keeping defaults"); return None },
+            _ => { say!("threads {t}: incomplete measurement"); continue }
+        };
+        if t == all { bases = ms.clone(); }
+        if !calibrate::within_regression_budget(&ms, &bases) { continue; }
         let score = calibrate::aggregate_score(&ms, &bases, &Objective::balanced());
         say!("threads {t}: score {score:.3}");
         scores.push((t, score));
@@ -5229,6 +5237,30 @@ fn drop_split(v: &mut serde_json::Value) {
     if let Some(o) = v.as_object_mut() { o.remove("split"); }
 }
 
+/// Commit only a fully serialized profile; a failed write leaves the previous file intact.
+fn commit_calibration(path: &Path, v: &serde_json::Value) -> anyhow::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().context("calibration path has no parent")?;
+    let bytes = serde_json::to_vec_pretty(v)?;
+    let mut random = [0u8; 8];
+    getrandom::getrandom(&mut random).map_err(|e| anyhow::anyhow!("calibration temporary filename: {e}"))?;
+    let tmp = parent.join(format!(".kitt-calibration-{:016x}.tmp", u64::from_le_bytes(random)));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+    let mut file = options.open(&tmp)?;
+    let result = (|| -> anyhow::Result<()> {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&tmp); }
+    result
+}
+
 /// An engine with no tunable knobs (DeepSeek reads no chunk) still gets a file: later runs stop warning and a later
 /// `calibrate spec` has somewhere to put its result. Only identity and measured rates are recorded; a stale chunk
 /// left by an older file of this name must not survive.
@@ -5250,7 +5282,7 @@ fn write_knobless_calibration(s: &CalibSettings, baseline: &[Measurement], workl
     });
     v["workloads"] = serde_json::to_value(workloads)?;
     if let Some(o) = v.as_object_mut() { for k in ["chunk", "mtp", "short", "threads", "best", "search"] { o.remove(k); } }
-    std::fs::write(&path, serde_json::to_string_pretty(&v)?)?;
+    commit_calibration(&path, &v)?;
     Ok(path)
 }
 
@@ -5285,7 +5317,7 @@ fn write_calibration(s: &CalibSettings, result: &calibrate::SearchResult, worklo
     });
     v["workloads"] = serde_json::to_value(workloads)?;
     if let Some(a) = &s.aux { if let Some(name) = a.1.file_name() { v["aux"] = name.to_string_lossy().into(); } }
-    std::fs::write(&path, serde_json::to_string_pretty(&v)?)?;
+    commit_calibration(&path, &v)?;
     write_report(s, result)?;
     Ok(path)
 }
@@ -5309,7 +5341,7 @@ fn write_spec_calibration(s: &CalibSettings, result: &calibrate::SearchResult, a
     v["spec_search"] = json!({"samples_used": result.samples_used,
                               "score": round1(result.best.score * 1000.0) / 1000.0,
                               "stop_reason": result.stop_reason, "seed": result.seed});
-    std::fs::write(&path, serde_json::to_string_pretty(&v)?)?;
+    commit_calibration(&path, &v)?;
     write_report(s, result)?;
     Ok(path)
 }
@@ -5381,6 +5413,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     let backend_name = calib_backend_name(s, &backend);
     let gpu = calib_gpu_name(s, &backend_name);
     if space.is_empty() {
+        anyhow::ensure!(calibrate::complete_matrix(&baseline, workloads.len()), "baseline incomplete; calibration not written");
         let path = write_knobless_calibration(s, &baseline, &workloads, &arch, &backend_name, &gpu)?;
         say!("{arch}: this engine reads no chunk, MTP count or short threshold; nothing to tune");
         say!("written to {}", path.display());
@@ -5396,6 +5429,11 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     }
     // The baseline competes at score calibrate::MIN_GAIN, so this only happens when the baseline measurement itself failed. Never
     // write a setting that cannot be shown to beat the defaults.
+    if !calibrate::complete_matrix(&result.baseline, workloads.len()) {
+        write_report(s, &result)?;
+        say!("defaults could not complete the workload matrix; found a recovery candidate {} but no measured speed comparison. Existing calibration preserved.", result.best.knobs.label());
+        return Ok(());
+    }
     if result.best.score < 1.0 {
         say!("best score {:.3} is below today's defaults; keeping the defaults and not writing a calibration", result.best.score);
         return Ok(());
@@ -5403,7 +5441,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     say!("best {}: score {:.3} vs baseline ({:.1} samples, {}, {:.1}s)", result.best.knobs.label(), result.best.score,
         result.samples_used, result.stop_reason, result.elapsed_ms as f64 / 1000.0);
     if !kitt_inference::config::OWN_ARCHS.contains(&arch.as_str()) {
-        if let Some(t) = thread_pass(&s.threads_values, &result.best.knobs, &workloads, &result.baseline, &mut measure) {
+        if let Some(t) = thread_pass(&s.threads_values, &result.best.knobs, &workloads, &mut measure) {
             result.best.knobs.set("threads", t as f64);
         }
     }
@@ -5477,6 +5515,11 @@ fn calibrate_spec(s: &CalibSettings) -> anyhow::Result<()> {
                              deadline: (s.minutes > 0).then(|| std::time::Instant::now() + std::time::Duration::from_secs(s.minutes * 60)) };
     let result = calibrate::search(&space, &workloads, &cfg, &Objective::balanced(), &base, baseline, &mut measure)?;
     anyhow::ensure!(result.best.error.is_none(), "no successful spec measurement; calibration not written");
+    if !calibrate::complete_matrix(&result.baseline, workloads.len()) {
+        write_report(s, &result)?;
+        say!("default speculation could not complete the workload matrix; existing calibration preserved.");
+        return Ok(());
+    }
     if result.best.score < 1.0 {
         say!("best spec score {:.3} is below today's defaults; keeping the defaults and not writing a spec section", result.best.score);
         return Ok(());
@@ -8623,7 +8666,7 @@ mod flag_tests {
     fn calibration_file_per_backend_and_device_set() {
         let name = |b, d: &[usize]| super::calibration_path(std::path::Path::new("/m/Q-8B.gguf"), b, d).file_name().unwrap().to_string_lossy().into_owned();
         assert_eq!(name("cuda", &[0]), "kitt-Q-8B.json");
-        assert_eq!(name("cuda", &[1]), "kitt-Q-8B.json");
+        assert_eq!(name("cuda", &[1]), "kitt-Q-8B-dev1.json");
         assert_eq!(name("vulkan", &[0]), "kitt-Q-8B-vulkan.json");
         assert_eq!(name("vulkan", &[0, 1]), "kitt-Q-8B-vulkan-dev0-1.json");
         assert_eq!(name("cuda", &[1, 0]), "kitt-Q-8B-dev1-0.json");
@@ -9471,7 +9514,6 @@ mod calibrate_cli_tests {
         let mut winner = Knobs::default();
         for (k, v) in [("chunk", 2048.0), ("mtp", 1.0), ("short", 32.0)] { winner.set(k, v); }
         let wl = vec![Workload::new(128, 16, "prose"), Workload::new(512, 16, "prose")];
-        let base = vec![Measurement { prefill_tok_s: 100.0, decode_tok_s: 20.0, ..Default::default() }; 2];
         let seen = std::cell::RefCell::new(Vec::new());
         // Decode is 20 % faster with 4 threads than with the other counts; prefill does not depend on them.
         let mut measure = |k: &Knobs, w: &[Workload]| {
@@ -9479,13 +9521,13 @@ mod calibrate_cli_tests {
             let d = if k.i("threads") == Some(4) { 24.0 } else { 20.0 };
             Ok(vec![Measurement { prefill_tok_s: 100.0, decode_tok_s: d, ..Default::default() }; w.len()])
         };
-        assert_eq!(thread_pass(&[3, 4, 5, 6], &winner, &wl, &base, &mut measure), Some(4));
+        assert_eq!(thread_pass(&[3, 4, 5, 6], &winner, &wl, &mut measure), Some(4));
         assert_eq!(seen.borrow().iter().map(|s| s.0).collect::<Vec<_>>(), [Some(6), Some(5), Some(4), Some(3)], "all cores first");
         assert!(seen.borrow().iter().all(|s| (s.1, s.2, s.3) == (Some(2048), Some(1), Some(32))));
         // Nothing to compare below 2 candidates, and no gain: no value.
-        assert_eq!(thread_pass(&[6], &winner, &wl, &base, &mut measure), None);
+        assert_eq!(thread_pass(&[6], &winner, &wl, &mut measure), None);
         let mut flat = |_: &Knobs, w: &[Workload]| Ok(vec![Measurement { prefill_tok_s: 100.0, decode_tok_s: 20.0, ..Default::default() }; w.len()]);
-        assert_eq!(thread_pass(&[3, 4, 5, 6], &winner, &wl, &base, &mut flat), None);
+        assert_eq!(thread_pass(&[3, 4, 5, 6], &winner, &wl, &mut flat), None);
     }
 
     #[test]

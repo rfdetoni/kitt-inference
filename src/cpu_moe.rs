@@ -4500,6 +4500,31 @@ pub(crate) fn matvec_q8k(t: &Tensor, xq: &[Q8K], y: &mut [f32], dot: fn(&[u8], &
         });
     }
     #[cfg(target_feature = "avx2")]
+    if t.ty == GgmlType::IQ4XS && t.rows >= 32 && rb / 136 == xq.len()
+        && uses_avx2_dot(dot, avx2::dot_iq4xs)
+        && std::env::var_os("KITT_CPU_IQ4XS_PACKED").is_some_and(|v| v == "1")
+    {
+        // Reuse the expert kernels' exact pair-packed activation for dense matrices.
+        // Pack only once; no new format or resident copy of the model weights.
+        // Opt in until representative matrix and hardware benchmarks qualify it:
+        // synthetic single-thread timings depend on matrix shape and cache pressure.
+        let mut packed = Vec::with_capacity(xq.len());
+        avx2::pack_iq4xs_q8k_into(xq, &mut packed);
+        return y.par_chunks_mut(32).enumerate().for_each(|(c, ys)| {
+            let row = |k: usize| &t.data[(c * 32 + k) * rb..(c * 32 + k + 1) * rb];
+            let mut k = 0;
+            while k + 2 <= ys.len() {
+                let [a, b] = avx2::dot2_iq4xs_packed(row(k), row(k + 1), &packed);
+                ys[k] = a * t.scale;
+                ys[k + 1] = b * t.scale;
+                k += 2;
+            }
+            if k < ys.len() {
+                ys[k] = avx2::dot_iq4xs_packed(row(k), &packed) * t.scale;
+            }
+        });
+    }
+    #[cfg(target_feature = "avx2")]
     if ptq1r_tiles(t.ty) {
         // Eight rows a tile: the activation is read once for the eight.
         return y.par_chunks_mut(32).enumerate().for_each(|(c, ys)| {
@@ -6413,6 +6438,45 @@ mod tests {
         let s2 = acc[2] + acc[6];
         let s3 = acc[3] + acc[7];
         (s0 + s2) + (s1 + s3)
+    }
+
+    #[cfg(target_feature = "avx2")]
+    #[test]
+    fn avx2_dense_iq4xs_matvec_bit_exact() {
+        // Test both modes without changing process-wide environment in parallel tests.
+        const CHILD: &str = "KITT_TEST_IQ4XS_PACKED_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            for mode in ["0", "1"] {
+                let r = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "cpu_moe::tests::avx2_dense_iq4xs_matvec_bit_exact"])
+                    .env(CHILD, "1").env("KITT_CPU_IQ4XS_PACKED", mode)
+                    .output().unwrap();
+                assert!(r.status.success() && String::from_utf8_lossy(&r.stdout).contains("1 passed"), "mode={mode}: {r:?}");
+            }
+            return;
+        }
+        for (rows, cols) in [(31usize, 256usize), (32, 512), (33, 1024), (65, 2048)] {
+            let rb = GgmlType::IQ4XS.row_bytes(cols as u64);
+            let mut w: Vec<u8> = (0..rows * rb).map(|i| (i * 41 % 251) as u8).collect();
+            for (i, b) in w.chunks_exact_mut(136).enumerate() {
+                // Negative, zero and positive scales, with non-zero mantissas.
+                let d = if i % 7 == 0 { 0.0 } else { (i % 23) as f32 * 0.125 - 1.5 };
+                b[..2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+            }
+            let t = Tensor { data: &w, ty: GgmlType::IQ4XS, cols, rows, scale: 1.25 };
+            let xq = quantize_q8k(&(0..cols).map(|i| ((i * 17) % 97) as f32 * 0.29 - 14.0).collect::<Vec<_>>());
+            let mut y = vec![0.0; rows];
+            matvec_q8k(&t, &xq, &mut y, avx2::dot_iq4xs);
+            for (r, row) in w.chunks_exact(rb).enumerate() {
+                let want = avx2::dot_iq4xs(row, &xq) * t.scale;
+                assert_eq!(y[r].to_bits(), want.to_bits(), "rows={rows} cols={cols} r={r}");
+            }
+            // A caller explicitly choosing the scalar kernel must not dispatch AVX2's packed kernel.
+            matvec_q8k(&t, &xq, &mut y, dot_iq4xs);
+            for (r, row) in w.chunks_exact(rb).enumerate() {
+                assert_eq!(y[r].to_bits(), (dot_iq4xs(row, &xq) * t.scale).to_bits());
+            }
+        }
     }
 
     #[cfg(target_feature = "avx2")]

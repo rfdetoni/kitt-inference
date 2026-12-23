@@ -839,6 +839,8 @@ pub struct GpuModel<'a> {
     m: &'a Model<'a>,
     /// `STRATA_KV_HOST` prefill: VRAM copies of one host layer's K and V cache (see `load_part`).
     kv_stage: Option<(Buf, Buf)>,
+    /// Immutable host placement, indexed by global model layer.
+    kv_host: Vec<bool>,
     pub gpu: Box<dyn Backend>,
     layers: Vec<Layer>,
     output_norm: Option<GpuTensor>,
@@ -1344,6 +1346,11 @@ impl<'a> GpuModel<'a> {
             anyhow::bail!("tensor {} has type {}, which the {} backend does not support yet", t.name, GgmlType::from_u32(t.ty)?.name(), gpu.name());
         }
         let c = &m.cfg;
+        let mut kv_host = crate::host_attn::placement(&std::env::var("STRATA_KV_HOST").unwrap_or_default(), c.n_layer)
+            .context("STRATA_KV_HOST expects all, an integer, or layers:0,3,5")?;
+        for (il, selected) in kv_host.iter_mut().enumerate() {
+            *selected &= range.contains(&il) && c.layers.get(il) == Some(&LayerKind::Attn);
+        }
         // The dense weights come from 64 MiB chunks on HIP (2 MiB rounding; see `arena`). The chunks may drop after
         // the load: every view holds its chunk in the `Buf`'s keepalive.
         let arena = arena::WeightArena::new(&*gpu);
@@ -1374,7 +1381,7 @@ impl<'a> GpuModel<'a> {
             let state: usize = c.layers.iter().enumerate().map(|(il, kind)| match kind {
                 // Reserve both the live recurrent state and the saved copy used for prompt reuse.
                 LayerKind::Delta => 8 * ((c.ssm_conv - 1) * channels + nv * c.ssm_dv() * dk),
-                LayerKind::Attn if crate::host_attn::on_host(il) => 0,
+                LayerKind::Attn if kv_host[il] => 0,
                 LayerKind::Attn => 2 * (gpu.kv_words(ctx * kv, c.head_dim) + gpu.kv_words_v(ctx * kv, c.head_dim)),
             }).sum();
             // Include prefill buffers and room for decode buffers and lazy CUDA scratch.
@@ -1438,7 +1445,7 @@ impl<'a> GpuModel<'a> {
         // `STRATA_KV_GROW_MOE=1` grows the one slot of a model with experts too (the expert slots give up what the KV
         // takes); with `--parallel` each slot of such a model keeps `ctx`.
         let grow_one = ns == 1 && std::env::var_os("STRATA_KV_GROW_MOE").is_some_and(|v| v != "0");
-        let host_cache = (0..c.n_layer).any(crate::host_attn::on_host);
+        let host_cache = kv_host.iter().any(|&host| host);
         let mut paged = paged_kv::load_page(m, &*gpu, ctx, k, &range, ns, host_cache, host_budget);
         let requested = ns;
         let weight_bytes = if requested > 1 { part_weight_bytes(m, range.clone(), last) } else { 0 };
@@ -1483,6 +1490,24 @@ impl<'a> GpuModel<'a> {
             }
         } else { None };
         if ns < requested { crate::say!("--parallel {requested}: the state of {ns} slots fits in VRAM; the other requests wait for a free slot"); }
+        if host_cache {
+            // CUDA registers huge-page rounded ranges; count those pinned pages
+            // rather than the logical tensor lengths. Other backends enforce
+            // their device-specific pinned-memory budget on allocation.
+            let rounded = |bytes: usize| if gpu.name() == "cuda" { bytes.next_multiple_of(2 << 20) } else { bytes };
+            let key = rounded(2 * gpu.kv_words(kv0 * kv, c.head_dim));
+            let value = rounded(2 * gpu.kv_words_v(kv0 * kv, c.head_dim));
+            let bytes = key.checked_add(value)
+                .and_then(|n| n.checked_mul(ns))
+                .and_then(|n| n.checked_mul(kv_host.iter().filter(|&&host| host).count()))
+                .context("host KV byte budget overflow")?;
+            if let Some(available) = crate::memory::available_ram() {
+                ensure!(bytes as u64 <= available.saturating_sub(512 << 20),
+                    "host KV would pin {} MiB; only {} MiB of RAM available after the 512 MiB safety margin",
+                    bytes.div_ceil(1 << 20), available.saturating_sub(512 << 20) >> 20);
+            }
+            crate::say!("host KV: {} attention layers, {} MiB reserved", kv_host.iter().filter(|&&host| host).count(), bytes.div_ceil(1 << 20));
+        }
         let qsa_on = c.idx_top_k > 0 && (0..c.n_layer).any(|il| m.w.layer(il, "indexer.k_proj.weight").is_ok());
         if qsa_on { ensure!(c.idx_head_dim == QSA_D && c.idx_n_head == QSA_H, "QSA indexer: {} heads of {} (the GPU kernels take {QSA_H} of {QSA_D})", c.idx_n_head, c.idx_head_dim); }
 
@@ -1501,7 +1526,7 @@ impl<'a> GpuModel<'a> {
             if let Some((keys, values)) = prepared_paged.as_ref().and_then(|v| v.get(layer - range.start)) {
                 return Ok(if value { values } else { keys }.clone());
             }
-            (0..ns).map(|_| kv_alloc(gpu.as_ref(), layer, bytes, cpu_reads)).collect::<anyhow::Result<Vec<_>>>()
+            (0..ns).map(|_| kv_alloc(gpu.as_ref(), kv_host[layer], bytes, cpu_reads)).collect::<anyhow::Result<Vec<_>>>()
         };
         let load_layer = |il: usize, kind: LayerKind| -> anyhow::Result<Layer> {
             let mixer = if kind == LayerKind::Delta {
@@ -2089,11 +2114,16 @@ impl<'a> GpuModel<'a> {
         };
         // STRATA_KV_HOST: one layer's cache-sized VRAM buffer pair. Prefill copies a host layer's cache prefix into it
         // (a DMA copy, ~10x what the attention kernel reads from mapped memory) and runs the usual kernel on it.
-        let kv_stage = match layers.iter().enumerate().filter(|(il, _)| paged == 0 && *il < c.n_layer && crate::host_attn::on_host(*il))
-            .filter_map(|(_, l)| match &l.mixer { Mixer::Attn { kc, .. } => kc.first().map(|b| b.len()), _ => None }).max() {
-            Some(b) if std::env::var_os("STRATA_HA_NO_STAGE").is_none() => match (gpu.alloc(b), gpu.alloc(b)) {
+        let stage_bytes = layers.iter().enumerate()
+            .filter(|(il, _)| paged == 0 && kv_host[range.start + *il])
+            .filter_map(|(_, l)| match &l.mixer {
+                Mixer::Attn { kc, vc, .. } => Some((kc.first()?.len(), vc.first()?.len())),
+                _ => None,
+            }).fold((0usize, 0usize), |(k, v), (nk, nv)| (k.max(nk), v.max(nv)));
+        let kv_stage = match stage_bytes {
+            (k, v) if k > 0 && v > 0 && std::env::var_os("STRATA_HA_NO_STAGE").is_none() => match (gpu.alloc(k), gpu.alloc(v)) {
                 (Ok(k), Ok(v)) => Some((k, v)),
-                _ => { crate::say!("host KV: no VRAM for the {} MB prefill staging, prefill reads the cache over PCIe", 2 * b >> 20); None }
+                _ => { crate::say!("host KV: no VRAM for the {} MB prefill staging, prefill reads the cache over PCIe", (k + v) >> 20); None }
             },
             _ => None,
         };
@@ -2230,7 +2260,7 @@ impl<'a> GpuModel<'a> {
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache_ram_margin: 0, mapped_weight_bytes: mapped_bytes.get(), cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, checkpoint_identity: Default::default(), bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, kv_page: paged, kv_shared: if paged > 0 { vec![0; ns] } else { vec![] },
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
-                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
+                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, kv_host, hand: Vec::new() })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -3658,7 +3688,7 @@ impl<'a> GpuModel<'a> {
     pub fn contiguous_calibration_kv_bytes(&self) -> anyhow::Result<usize> {
         ensure!(self.slots().max(1) == 1 && self.next.is_none() && self.rpc.is_empty()
             && self.tail().mtp.is_none() && self.tail().dflash.is_none() && self.tail().ext_draft.is_none()
-            && self.kv_stage.is_none() && self.kv_page == 0 && !self.slot_shifted(0), "requires a native contiguous KV calibration slot");
+            && !self.kv_host.iter().any(|&host| host) && self.kv_page == 0 && !self.slot_shifted(0), "requires a native contiguous KV calibration slot");
         self.kv_bufs().iter().try_fold(0usize, |n,(buf,_)| n.checked_add(buf.len()).context("KV byte count overflow"))
     }
 
@@ -5984,7 +6014,11 @@ impl<'a> GpuModel<'a> {
                         _ => (0, 0),
                     };
                     let out_gemm = vg && (nh * hd) % 64 == 0;
-                    let host = self.kv_page == 0 && sel == 0 && sink_addr == 0 && win == 0 && il < c.n_layer && crate::host_attn::on_host(il)
+                    // CUDA's host-attention callback buffers are process-global; only
+                    // the unsplit local engine may use them. A split layer still
+                    // reads its host-backed KV through the device kernel.
+                    let host = self.first == 0 && self.next.is_none() && self.rpc.is_empty()
+                        && self.kv_page == 0 && sel == 0 && sink_addr == 0 && win == 0 && self.kv_host.get(il).copied().unwrap_or(false)
                         && g.attn_host(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
                     let aq = if host { 0 } else { g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
                                              1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };
@@ -7049,8 +7083,8 @@ mod tests {
 /// `STRATA_KV_HOST=N`: the KV cache of the attention layers from block N on lives in host RAM (mapped pinned
 /// memory the GPU reads over PCIe), freeing VRAM for a longer context. `all` = every layer. `cpu_reads`: the CPU
 /// decodes this layer's attention, so the cache must stay coherent with it; otherwise only the GPU reads it.
-fn kv_alloc(gpu: &dyn Backend, il: usize, bytes: usize, cpu_reads: bool) -> anyhow::Result<Buf> {
-    if !crate::host_attn::on_host(il) { gpu.alloc(bytes) }
+fn kv_alloc(gpu: &dyn Backend, host: bool, bytes: usize, cpu_reads: bool) -> anyhow::Result<Buf> {
+    if !host { gpu.alloc(bytes) }
     else if cpu_reads { gpu.alloc_host(bytes) }
     else { gpu.alloc_host_gpu_reads(bytes) }
 }

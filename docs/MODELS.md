@@ -447,6 +447,7 @@ prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMAR
 | `STRATA_KOL_CPU_ATTN` | `1` keeps the attention of a Kolibri 1.1 prompt chunk on the CPU |
 | `STRATA_GIGA_CPU_ATTN` | `1` runs the attention and the indexer of GigaChat 4 on the CPU |
 | `STRATA_Q4K_X8` | `0` turns off the 8-row CPU kernels for Q4_K and Q6_K experts |
+| `KITT_CPU_IQ4XS_PACKED` | Experimental: `1` enables pair-packed AVX2 IQ4_XS dense matvec when the selected CPU kernel is AVX2 and at least 32 rows are present. Preserves the original weight representation and exact AVX2 reduction; off by default pending representative hardware benchmarks. |
 | `STRATA_NO_PAGEOUT` | `1` keeps uploaded experts in the page cache |
 | `STRATA_BENCH_LAYER` | Layer of the ignored test `gemm_expert_throughput` in `tests/kernels.rs` |
 | `STRATA_QWEN4_TOKENIZER`, `STRATA_HY4_MODEL`, `STRATA_INKLING2_MODEL` | Files for `tests/qwen4_tokenizer.rs`, `tests/hy4_forward.rs` and `tests/inkling2_forward.rs` |

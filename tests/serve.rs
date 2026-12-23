@@ -191,20 +191,28 @@ fn executable_reports_fork_identity() {
     );
 }
 
+#[cfg(unix)]
 #[test]
-fn update_check_fails_cleanly_without_contacting_upstream() {
-    let test_state = TestState::new();
-    let output = test_command(&test_state)
-        .args(["update", "--check"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        stderr.contains("no configured verified release"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("panicked"), "{stderr}");
+fn update_check_uses_only_the_pinned_repository_and_reports_a_revision() {
+    use std::os::unix::fs::PermissionsExt;
+    let state = TestState::new();
+    let git = state.0.join("git");
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    std::fs::write(&git, format!("#!/bin/sh\n[ \"$*\" = \"ls-remote --exit-code --heads https://github.com/rfdetoni/kitt-inference.git refs/heads/main\" ] || exit 3\nprintf '%s\\trefs/heads/main\\n' '{sha}'\n")).unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |args: &[&str]| test_command(&state).env("PATH", &state.0).args(args).output().unwrap();
+    let check = run(&["update", "--check"]);
+    assert!(check.status.success());
+    let stdout = String::from_utf8(check.stdout).unwrap();
+    assert!(stdout.contains(sha) && !stdout.contains("install.sh"));
+    let update = run(&["update"]);
+    assert!(update.status.success());
+    let stdout = String::from_utf8(update.stdout).unwrap();
+    assert!(stdout.contains(&format!("{sha}/install.sh")) && stdout.contains(&format!("--rev {sha}")));
+    std::fs::write(&git, "#!/bin/sh\nprintf 'invalid\\n'\n").unwrap();
+    let invalid = run(&["update", "--check"]);
+    assert!(!invalid.status.success());
+    assert!(!String::from_utf8_lossy(&invalid.stderr).contains("panicked"));
 }
 
 #[test]

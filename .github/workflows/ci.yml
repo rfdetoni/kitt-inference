@@ -26,3 +26,10 @@ jobs:
         env:
           RUSTFLAGS: -C target-cpu=x86-64 -D warnings
         run: cargo check --locked --all-targets
+      - name: Test Linux source installer
+        if: runner.os == 'Linux'
+        run: python3 tests/test_install.py
+      - name: Test Windows source installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tests/test_install.ps1

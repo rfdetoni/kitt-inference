@@ -425,13 +425,24 @@ pub unsafe extern "C" fn callback(user: *mut std::ffi::c_void) {
     run(unsafe { &*(user as *const HostAttn) });
 }
 
-/// Whether block `il`'s KV cache lives in host RAM (`STRATA_KV_HOST=N`: blocks N and up, `all`: every one).
-pub fn on_host(il: usize) -> bool {
-    match std::env::var("STRATA_KV_HOST").ok().as_deref() {
-        None | Some("") => false,
-        Some("all") => true,
-        Some(v) => v.parse::<usize>().is_ok_and(|n| il >= n),
+/// Resolve the host-KV placement once at load time. The legacy threshold and
+/// `all` are supported; `layers:0,3,5` selects individual global layer indices.
+/// A malformed selection is an error rather than silently allocating in VRAM.
+pub(crate) fn placement(value: &str, count: usize) -> anyhow::Result<Vec<bool>> {
+    let mut host = vec![false; count];
+    if value.is_empty() { return Ok(host); }
+    if value == "all" { host.fill(true); }
+    else if let Some(list) = value.strip_prefix("layers:") {
+        for entry in list.split(',') {
+            let index: usize = entry.trim().parse()?;
+            let layer = host.get_mut(index).ok_or_else(|| anyhow::anyhow!("host KV layer {index} outside model ({count} layers)"))?;
+            *layer = true;
+        }
+    } else {
+        let start: usize = value.parse()?;
+        if start < count { host[start..].fill(true); }
     }
+    Ok(host)
 }
 
 /// The CPU side of the `ha_post`/`ha_wait` mailbox at host address `mb` (u32 words: request at 0, context pointer
@@ -852,6 +863,17 @@ mod avx2 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explicit_host_placement_is_global_and_strict() {
+        assert_eq!(super::placement("", 4).unwrap(), [false; 4]);
+        assert_eq!(super::placement("all", 4).unwrap(), [true; 4]);
+        assert_eq!(super::placement("2", 4).unwrap(), [false, false, true, true]);
+        assert_eq!(super::placement("layers:0, 3,3", 4).unwrap(), [true, false, false, true]);
+        for invalid in ["layers:", "layers:0,4", "layers:1,", "layers:-1", "garbage"] {
+            assert!(super::placement(invalid, 4).is_err(), "{invalid}");
+        }
+    }
+
     use super::*;
 
     #[test]
