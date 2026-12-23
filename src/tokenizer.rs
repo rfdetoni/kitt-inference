@@ -121,7 +121,7 @@ impl Tokenizer {
         let res: &[&str] = match pre {
             "qwen35" | "qwen4" => &[QWEN35_RE], "qwen2" => &[QWEN2_RE], "joyai-llm" | "hy_v4" => &JOYAI_RE,
             "flint" => &FLINT_RE,
-            "refact" => &REFACT_RE,
+            "refact" | "smollm" => &REFACT_RE,
             "minicpm5" => &MINICPM5_RE, // tokenizer.ggml.pre, independent of general.architecture = minicpm5_moe
             "glm4" | "glm5" | "chatglm-bpe" | "llama-bpe" | "llama3" | "llama-v3" | "smaug-bpe" => &[GLM4_RE],
             "inkling2" | "gigachat4" => &[GPT4O_RE],

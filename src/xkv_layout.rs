@@ -587,6 +587,7 @@ fn cpu_state(layers: Vec<LayerState>, tokens: usize) -> State {
         layers,
         pos: tokens,
         kv_types: (CpuKvType::F16, CpuKvType::F16),
+        context_limit: None,
         rope_pos: [tokens as i32; 4],
         ple_hist: Vec::new(),
         ple_prev: [-1; 2],

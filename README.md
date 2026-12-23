@@ -80,6 +80,10 @@ State, cache, and data use separate KITT Inference directories. Existing Rusting
 
 See [adaptive speculation, cache, OECP discovery and performance validation](docs/NEURALSPLICE.md). Hardware-specific results require a measured reference run.
 
+### Version 0.2.9
+
+- Native fixed-depth CPU Ouro 1.4B: 24 shared physical blocks, 96 distinct logical K/V slots, four trained loops and the complete sandwich-normalization graph. Strict context/RAM checks, optional qualified F16 CPU cache (half the memory) and explicit unsupported GPU/adaptive-depth diagnostics. Pinned real-model tokenizer and F32 greedy/logit comparison against independent NumPy. See [Ouro qualification](docs/OURO_CANDIDATE.md).
+
 ### Version 0.2.8
 
 - Native Nanbeige4.3-3B GGUF support: shared physical weights, independent logical K/V, intermediate RMSNorm, scored SentencePiece and official Jinja template.

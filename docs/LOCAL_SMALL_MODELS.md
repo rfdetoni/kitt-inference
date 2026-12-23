@@ -15,6 +15,7 @@ The exact checkpoint bytes, repository revision and LFS SHA-256 are recorded in 
 | qwen25-coder-1.5b | [qwen2.5-coder-1.5b-instruct-q4_k_m.gguf](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/blob/f86cb2c1fa58255f8052cc32aeede1b7482d4361/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf) | 1.12 | qwen2; new, header verified |
 | qwen25-coder-7b | [qwen2.5-coder-7b-instruct-q4_k_m.gguf](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF/blob/13fb94bfda8c8cf22497dc57b78f391a9acb426a/qwen2.5-coder-7b-instruct-q4_k_m.gguf) | 4.68 | qwen2; new, header verified |
 | nanbeige-3b | [Nanbeige4.3-3B-Q4_K_M.gguf](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/blob/fe50591c889c2beeb957f0bc39a9bec23783846f/Nanbeige4.3-3B-Q4_K_M.gguf) | 2.79 | nanbeige; real CPU reference qualified, 22 physical × 2 loops, not adaptive |
+| ouro-1.4b | [Ouro-1.4B-Q4_K_M.gguf](https://huggingface.co/BrandeisPatrick/Ouro-1.4B-GGUF/blob/7f177b067b0bfd2db2b777c0005120b24a9b7f3c/Ouro-1.4B-Q4_K_M.gguf) | 0.90 | ouro; CPU fixed-depth 24 × 4, real reference qualified (F32 default/F16 opt-in); start ctx 512–1024 |
 | llama32-1b | [Llama-3.2-1B-Instruct-Q4_K_M.gguf](https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/blob/067b946cf014b7c697f3654f621d577a3e3afd1c/Llama-3.2-1B-Instruct-Q4_K_M.gguf) | 0.81 | llama; real CPU reference qualified (near-tie deviation) |
 | llama32-3b | [Llama-3.2-3B-Instruct-Q4_K_M.gguf](https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/blob/5ab33fa94d1d04e903623ae72c95d1696f09f9e8/Llama-3.2-3B-Instruct-Q4_K_M.gguf) | 2.02 | llama; new, header verified |
 | smollm3-3b | [SmolLM3-Q4_K_M.gguf](https://huggingface.co/ggml-org/SmolLM3-3B-GGUF/blob/4965cb60b150737b68a0408c36aeefb65078f894/SmolLM3-Q4_K_M.gguf) | 1.92 | smollm3; real CPU reference qualified, NoPE every fourth layer |
@@ -53,7 +54,51 @@ For trustworthy agent performance, use the Agent CLI `benchmarks/small_model_e2e
 | [Granite 4.0 H Tiny](https://huggingface.co/ibm-granite/granite-4.0-h-tiny-GGUF) | 7B total / 1B active; Q4 4.23 GB | Mamba2 hybrid state and shared-expert scaling |
 | [LiquidAI LFM2.5 1.2B](https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF) | Q4 0.73 GB; instruction specialist | native gated convolution/attention state and tokenizer; custom license |
 | [Granite 4.1 3B](https://huggingface.co/ibm-granite/granite-4.1-3b-GGUF) | dense, Q4 2.10 GB | distinct Granite architecture qualification, not a MoE alias |
-| [Ouro 1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | trained looped transformer, adaptive exit | community Q4 GGUF exports 24 blocks / 4 iterations but lacks learned halting tensors; fixed-depth graph/normalization parity and a gate-preserving checkpoint conversion are prerequisites |
+| [Ouro adaptive exit](https://huggingface.co/ByteDance/Ouro-1.4B) | trained looped transformer; fixed-depth CPU supported | community Q4 GGUF lacks learned halting tensors; gate-preserving conversion and explicit missing-depth causal KV policy remain unqualified |
 | [Huginn 3.5B](https://huggingface.co/tomg-group-umd/huginn-0125) | recurrent latent reasoning | custom recurrent state and KV policy, weight conversion, trained exit behavior |
 
 Research on [adaptive looped transformers](https://arxiv.org/abs/2609.35748) jointly optimizes the backbone and iteration decider. [Continuous depth batching](https://arxiv.org/abs/2608.09444) schedules tokens between recurrent stages and requires the correct KV history at each depth. Do not add arbitrary loops to Qwen/Llama or dynamically change the trained Nanbeige depth; this alters model semantics and can silently lower quality. Fixed-depth sharing uses one copy of weights, not one copy of every logical KV cache.
+
+### Automatic context window
+
+For a local model server, use `--ctx auto` instead of a fixed context.
+The standalone server's historical numeric default remains 4096 for
+compatibility with models that do not yet have a memory planner.
+The native planner chooses the largest context that fits its conservative
+memory estimate, capped by the checkpoint's trained context. It uses the
+currently available physical/cgroup RAM, the configured RAM and VRAM margins,
+actual GPU free memory and K/V encoding, logical attention layers (including
+looped layers), and recurrent-state and prefill/decode reserves. On single CUDA
+devices any explicitly selected host KV layers are budgeted separately with
+their pinned-memory rounding and prefill staging; RAM and VRAM are not
+interchangeable. It retains a model working-set allowance and MoE expert
+streaming headroom, rather than spanning the checkpoint by swapping.
+
+This is a conservative estimate, not a guarantee against changing system
+memory demand. The loader still checks the allocation and reports its final
+numeric context in `/props.context_window` and `/v1/status`. The planner
+does not silently change KV quantization or use speculative drafts. Unknown
+memory, own-forward/matrix-offload models, multi-device or multi-sequence
+runners, draft/PLE/indexer/HC features, dynamic prefill arenas or incompatible
+explicit placement (including MoE on shared/unknown device heaps) require
+a numeric `--ctx N` instead. CUDA auto context uses a minimum 128 MiB VRAM
+floor and the requested RAM margin (at least 512 MiB). Automatic placement
+does not override the selected host/device K/V layers. Numeric settings and
+fixed-shape benchmarks remain unchanged; `auto` is currently serve-only.
+For automatic contexts, optional parked-conversation RAM caching defaults to
+off unless explicitly requested and budgeted.
+
+The maximum is for the selected qualified K/V placement, not a theoretical
+maximum across all possible placements or quantizations. For CUDA, explicitly
+set `STRATA_KV_HOST` to choose host layers if RAM allows; the planner does not
+silently move K/V layers. If the selected GPU has no safe fit, startup remains
+unready rather than silently switching to CPU. Choose CPU mode or a smaller
+explicit context if appropriate.
+
+Real server qualification on the pinned Ouro 1.4B Q4_K_M (CPU only):
+`--ctx auto --max-ram 4096 --cpu-kv f16` resolved to 2048 tokens, while
+explicit F32 resolved to 1024. Both were reported consistently by
+`/props`, `/v1/status` and `/v1/models` (trained limit 65536).
+An explicit 256-token context stayed 256, insufficient RAM and parallel
+sequence settings stayed unready, and fixed-shape reference execution
+rejected `auto`. No GPU hardware qualification or throughput claim.

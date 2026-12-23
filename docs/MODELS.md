@@ -21,6 +21,7 @@ Which GGUF families the engine implements, with which command, and what is limit
 | Qwen3.8-Flash-Next, [Qwen4-35B-A3B](#qwen4-35b-a3b-ud-q5_k_m-395-gb) | `qwen4exp` | same | sampling | pass the first shard |
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | `minicpm5_moe` | CUDA with `--gpu`, CPU without it | sampling | text; `--mtp 0` |
 | [Nanbeige4.3-3B](#nanbeige43-3b) | `nanbeige` | CPU; single-slot CUDA implementation (hardware unqualified) | sampling | 22 shared-weight physical blocks, 44 distinct KV layers |
+| [Ouro 1.4B](#ouro-14b) | `ouro` | CPU only | sampling | 24 shared-weight blocks, 4 trained loops, 96 independent K/V slots |
 | SenseNova-Loop | `sensenova_loop` | same | sampling | |
 | Recursive Flint | `flint` | same | sampling | |
 | [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | attention runs on the CPU |
@@ -53,6 +54,19 @@ VRAM variables of these models:
 `STRATA_DS_GPU_FRACTION` defaults to 0.9 for Gemma 4, GLM and Inkling 2, and to 0.95 for DeepSeek and GigaChat 4. On
 a card with less than 8 GB free it is 0.6 for Inkling 2 and 0.8 for DeepSeek and GigaChat 4. A pair such as
 `0.6,0.9` sets both values.
+
+## Ouro 1.4B
+
+Use the pinned [community GGUF](https://huggingface.co/BrandeisPatrick/Ouro-1.4B-GGUF/blob/7f177b067b0bfd2db2b777c0005120b24a9b7f3c/Ouro-1.4B-Q4_K_M.gguf), converted from ByteDance/Ouro-1.4B. It has 895,967,072 bytes and SHA-256 `5151e6a6c398e661f67f254be725700c27242461533ba4d8e4d13e33784fc3fe`.
+
+```sh
+kitt-inference check --model Ouro-1.4B-Q4_K_M.gguf
+kitt-inference serve --model Ouro-1.4B-Q4_K_M.gguf --ctx 1024 --mtp 0 --addr 127.0.0.1:8080
+# Explicit optional F16 CPU KV (half the cache memory):
+kitt-inference serve --model Ouro-1.4B-Q4_K_M.gguf --cpu-kv f16 --ctx 1024 --mtp 0 --addr 127.0.0.1:8080
+```
+
+Fixed-depth CPU only. Four trained passes reuse weights but never share K/V slots between passes. Default F32 cache is 1.5 MiB per token (6 GiB at 4096); explicit `--cpu-kv f16` halves it to 0.75 MiB/token (3 GiB at 4096). F16 matched the same greedy/ranked IDs on the two pinned tests, max log-probability error 0.001349; other precisions are not qualified. Use 512–1024 context on low-RAM systems. The engine bounds the context and rejects insufficient RAM before generation. GPU, vision, external drafts/LoRA and adaptive exits are unqualified. Native F32 CPU matched four raw greedy continuation IDs and all 20 ranked top-five IDs against an independent complete NumPy graph on this exact quantization; maximum log-probability error 0.000234. All 19 official tokenizer cases passed. This is limited reference evidence, not coding benchmarks or a speed claim. The GGUF omits the officially trained gate; arbitrary dynamic loop counts are deliberately rejected. See [qualification notes](OURO_CANDIDATE.md).
 
 ## Nanbeige4.3-3B
 

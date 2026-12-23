@@ -1,3 +1,4 @@
+pub mod auto_context;
 pub mod memory;
 pub mod host_advisor;
 mod accelerator_advisor;

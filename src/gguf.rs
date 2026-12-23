@@ -388,6 +388,12 @@ impl Gguf {
         Ok(())
     }
 
+    /// Total checkpoint working set, including all mapped shards and metadata.
+    /// No tensor decoding or page faults are needed to obtain this bound.
+    pub fn mapped_file_bytes(&self) -> u64 {
+        self.files.iter().map(|(m, _)| m.0.len() as u64).fold(0, u64::saturating_add)
+    }
+
     /// The file a tensor's data is in and the offset of the data in it.
     pub fn file_of(&self, t: &TensorInfo) -> (&Path, u64) {
         let (m, o) = &self.files[t.file];

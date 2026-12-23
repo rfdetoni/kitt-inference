@@ -176,6 +176,8 @@ pub struct State {
     pub layers: Vec<LayerState>,
     pub pos: usize,
     pub kv_types: (CpuKvType, CpuKvType),
+    /// Optional runner-enforced context bound before KV writes.
+    pub context_limit: Option<usize>,
     /// M-RoPE positions for the next token: `[t, y, x, z]`. Text tokens use `pos` in all four slots.
     pub rope_pos: [i32; 4],
     /// qwen4exp PLE: the last PLE_HIST normalized rows (hc * n_embd each, oldest first), and the two previous
@@ -198,7 +200,7 @@ impl State {
             })
             .collect();
         let ple = if c.n_embd_ple > 0 { PLE_HIST * c.hc_n * c.n_embd } else { 0 };
-        State { layers, pos: 0, kv_types: (kt, vt), rope_pos: [0; 4], ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
+        State { layers, pos: 0, kv_types: (kt, vt), context_limit: None, rope_pos: [0; 4], ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
     }
 }
 
@@ -329,11 +331,12 @@ impl<'a> Model<'a> {
         };
         let hs = norm("attn_norm.weight", xs);
         let mut mix = self.mixer_batch(il, &hs, ls, pos, rope);
-        if c.is_muse() { for m in &mut mix { self.muse_post_norm(il, "post_attention_norm.weight", m); } }
+        let sandwich = c.sandwich_norm_eps();
+        if let Some(eps) = sandwich { for m in &mut mix { self.sublayer_norm(il, "post_attention_norm.weight", m, eps); } }
         for (x, m) in xs.iter_mut().zip(&mix) { for (a, b) in x.iter_mut().zip(m) { *a += b * c.residual_scale(); } }
-        let hs = norm(if c.is_muse() { "ffn_norm.weight" } else { "post_attention_norm.weight" }, xs);
+        let hs = norm(if sandwich.is_some() { "ffn_norm.weight" } else { "post_attention_norm.weight" }, xs);
         let mut ffn = self.ffn_layer_batch(il, &hs);
-        if c.is_muse() { for f in &mut ffn { self.muse_post_norm(il, "post_ffw_norm.weight", f); } }
+        if let Some(eps) = sandwich { for f in &mut ffn { self.sublayer_norm(il, "post_ffw_norm.weight", f, eps); } }
         for (x, f) in xs.iter_mut().zip(&ffn) { for (a, b) in x.iter_mut().zip(f) { *a += b * c.residual_scale(); } }
     }
 
@@ -725,7 +728,7 @@ impl<'a> Model<'a> {
     }
 
     pub fn apply_lora(&mut self, specs: &[(String, f32)]) -> anyhow::Result<()> {
-        anyhow::ensure!(self.cfg.arch != "nanbeige" || specs.is_empty(), "Nanbeige LoRA is not yet qualified");
+        anyhow::ensure!(!matches!(self.cfg.arch.as_str(), "nanbeige" | "ouro") || specs.is_empty(), "Looped-model LoRA is not yet qualified");
         // Load everything before touching the current overlays, so a bad adapter leaves the model unchanged.
         let loras: Vec<Lora> = specs.iter().map(|(path, scale)| load_lora(path, *scale)).collect::<anyhow::Result<_>>()?;
         // Routed-expert adapters are not baked (`bake_lora` checks the others): they index activations and the
@@ -1185,16 +1188,17 @@ impl<'a> Model<'a> {
             LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
             LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, pos, rope_pos),
         };
-        if c.is_muse() { self.muse_post_norm(il, "post_attention_norm.weight", &mut mix); }
+        let sandwich = c.sandwich_norm_eps();
+        if let Some(eps) = sandwich { self.sublayer_norm(il, "post_attention_norm.weight", &mut mix, eps); }
         for (a, b) in x.iter_mut().zip(&mix) { *a += b * c.residual_scale(); }
-        ops::rms_norm(x, &self.f(il, if c.is_muse() { "ffn_norm.weight" } else { "post_attention_norm.weight" }), c.eps, &mut h);
+        ops::rms_norm(x, &self.f(il, if sandwich.is_some() { "ffn_norm.weight" } else { "post_attention_norm.weight" }), c.eps, &mut h);
         let mut ffn = if c.is_moe_layer(il) { self.moe(il, &h) } else { self.dense_ffn(il, &h) };
-        if c.is_muse() { self.muse_post_norm(il, "post_ffw_norm.weight", &mut ffn); }
+        if let Some(eps) = sandwich { self.sublayer_norm(il, "post_ffw_norm.weight", &mut ffn, eps); }
         for (a, b) in x.iter_mut().zip(&ffn) { *a += b * c.residual_scale(); }
     }
 
-    fn muse_post_norm(&self, il: usize, name: &str, x: &mut [f32]) {
-        ops::rms_norm_inplace(x, Some(&self.f(il, name)), 1e-8);
+    fn sublayer_norm(&self, il: usize, name: &str, x: &mut [f32], eps: f32) {
+        ops::rms_norm_inplace(x, Some(&self.f(il, name)), eps);
     }
 
     /// Logits of the output head on rms_norm(x) with weights `norm`.
@@ -2451,6 +2455,97 @@ mod tests {
         g.meta.insert("qwen2.rope.scaling.type".into(), crate::gguf::Value::Str("yarn".into()));
         assert!(ModelConfig::from_gguf(&g).is_err());
         let _ = std::fs::remove_file(path);
+    }
+
+    /// Ouro shares physical weights and has a sandwich norm per sublayer.
+    #[test]
+    fn ouro_fixed_four_loop_sandwich_cpu_graph() {
+        let p = std::env::temp_dir().join(format!("kitt-ouro-{}.gguf", std::process::id()));
+        let mut kvs = Vec::new();
+        let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, data: &[u8]| {
+            w_str(b, k); b.extend(t.to_le_bytes()); b.extend(data);
+        };
+        let mut a = Vec::new(); w_str(&mut a, "ouro");
+        w_kv(&mut kvs, "general.architecture", 8, &a);
+        for (key, value) in [("block_count", 1u32), ("embedding_length", 64), ("feed_forward_length", 64),
+            ("attention.head_count", 1), ("attention.head_count_kv", 1), ("attention.key_length", 64), ("num_loops", 4)] {
+            w_kv(&mut kvs, &format!("ouro.{key}"), 4, &value.to_le_bytes());
+        }
+        w_kv(&mut kvs, "ouro.attention.layer_norm_rms_epsilon", 6, &0.01f32.to_le_bytes());
+        w_kv(&mut kvs, "ouro.rope.freq_base", 6, &1000000.0f32.to_le_bytes());
+        w_kv(&mut kvs, "ouro.skip_loop_final_norm", 7, &[0]);
+        let mut hdr = Vec::new(); let mut body = Vec::new(); let mut seed = 23u32;
+        let mut add = |name: &str, dims: &[u64]| {
+            w_str(&mut hdr, name); hdr.extend((dims.len() as u32).to_le_bytes());
+            for d in dims { hdr.extend(d.to_le_bytes()); }
+            hdr.extend(0u32.to_le_bytes()); hdr.extend((body.len() as u64).to_le_bytes());
+            for _ in 0..dims.iter().product::<u64>() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let v = (seed as f32 / u32::MAX as f32 - 0.5) * 0.3 + if dims.len() == 1 { 1.0 } else { 0.0 };
+                body.extend(v.to_le_bytes());
+            }
+            while body.len() % 32 != 0 { body.push(0); }
+        };
+        add("token_embd.weight", &[64, 8]); add("output.weight", &[64, 8]); add("output_norm.weight", &[64]);
+        for (name, dims) in [
+            ("attn_norm.weight", &[64][..]), ("ffn_norm.weight", &[64]), ("post_attention_norm.weight", &[64]), ("post_ffw_norm.weight", &[64]), ("attn_q.weight", &[64, 64]),
+            ("attn_k.weight", &[64, 64]), ("attn_v.weight", &[64, 64]), ("attn_output.weight", &[64, 64]),
+            ("ffn_gate.weight", &[64, 64]), ("ffn_up.weight", &[64, 64]), ("ffn_down.weight", &[64, 64]),
+        ] { add(&format!("blk.0.{name}"), dims); }
+        let mut gg = b"GGUF".to_vec(); gg.extend(3u32.to_le_bytes()); gg.extend(14u64.to_le_bytes());
+        gg.extend(11u64.to_le_bytes()); gg.extend(kvs); gg.extend(hdr);
+        while gg.len() % 32 != 0 { gg.push(0); } gg.extend(body);
+        std::fs::write(&p, gg).unwrap();
+        let mut g = Gguf::open(&p).unwrap();
+        {
+            let m = Model::load(&g).unwrap();
+            assert_eq!(m.cfg.phys_layer, [0, 0, 0, 0]);
+            assert_eq!(m.cfg.sandwich_norm_eps(), Some(0.01));
+            assert!(!m.cfg.qk_norm());
+            let mut state = State::new(&m.cfg);
+            let mut manual = State::new(&m.cfg);
+            let ids = [1u32, 2, 5];
+            let mut last = vec![];
+            for (pos, &id) in ids.iter().enumerate() {
+                let mut x = m.embed(id);
+                let w = m.w.get("output_norm.weight").unwrap().to_f32();
+                for il in 0..4 {
+                    let mut h = vec![0.; x.len()];
+                    ops::rms_norm(&x, &m.f(il, "attn_norm.weight"), m.cfg.eps, &mut h);
+                    let LayerState::Attn { k, v, ik } = &mut manual.layers[il] else { panic!("attention expected") };
+                    let mut att = m.attention(il, &h, k, v, ik, pos, [pos as i32;4]);
+                    ops::rms_norm_inplace(&mut att, Some(&m.f(il, "post_attention_norm.weight")), m.cfg.eps);
+                    for (a,b) in x.iter_mut().zip(att) { *a += b; }
+                    ops::rms_norm(&x, &m.f(il, "ffn_norm.weight"), m.cfg.eps, &mut h);
+                    let mut ffn = m.dense_ffn(il, &h);
+                    ops::rms_norm_inplace(&mut ffn, Some(&m.f(il, "post_ffw_norm.weight")), m.cfg.eps);
+                    for (a,b) in x.iter_mut().zip(ffn) { *a += b; }
+                    if il < 3 { ops::rms_norm_inplace(&mut x, Some(&w), m.cfg.eps); }
+                }
+                let expected = m.head(&x, &w);
+                last = m.step(&mut state, id);
+                assert!(last.iter().zip(expected).all(|(a,b)| (a-b).abs() < 1e-5));
+            }
+            for il in 1..4 {
+                assert_eq!(m.w.layer(0, "attn_q.weight").unwrap().data.as_ptr(), m.w.layer(il, "attn_q.weight").unwrap().data.as_ptr());
+                let (LayerState::Attn { k: CpuKv::Float(a), .. }, LayerState::Attn { k: CpuKv::Float(b), .. }) = (&state.layers[0], &state.layers[il]) else { panic!("attention expected") };
+                assert_eq!(a.len(), ids.len()*64); assert_eq!(b.len(), a.len()); assert_ne!(a,b);
+            }
+            let batch = m.prefill(&mut State::new(&m.cfg), &ids, &mut |_| {});
+            assert!(batch.iter().zip(last).all(|(a,b)| (a-b).abs() < 1e-5));
+        }
+        g.meta.insert("ouro.num_loops".into(), crate::gguf::Value::U32(3));
+        assert!(ModelConfig::from_gguf(&g).is_err());
+        g.meta.insert("ouro.num_loops".into(), crate::gguf::Value::U32(4));
+        g.meta.insert("ouro.early_exit_threshold".into(), crate::gguf::Value::F32(0.8));
+        assert!(ModelConfig::from_gguf(&g).is_err());
+        g.meta.remove("ouro.early_exit_threshold");
+        g.meta.insert("ouro.skip_loop_final_norm".into(), crate::gguf::Value::Bool(true));
+        assert!(ModelConfig::from_gguf(&g).is_err());
+        g.meta.insert("ouro.skip_loop_final_norm".into(), crate::gguf::Value::Bool(false));
+        g.tensors.remove("blk.0.post_ffw_norm.weight");
+        assert!(ModelConfig::from_gguf(&g).is_err());
+        let _ = std::fs::remove_file(p);
     }
 
     /// Nanbeige has wide Q compared with the residual, shared physical weights, and distinct KV per visit.

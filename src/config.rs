@@ -82,7 +82,7 @@ fn arch(name: &str) -> Option<Arch> {
         "qwen3next" => Arch { hybrid: true, q_gate: true, k_interleave: true, aliases: &[] },
         // Recursive Flint: Qwen-style attention with sliding windows, per-head QK norms and attention sinks.
         "flint" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
-        "muse-glimmer" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: &[] },
+        "muse-glimmer" | "ouro" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: &[] },
         "qwen2" | "qwen3" | "qwen3moe" | "minicpm5_moe" | "nanbeige" | "llama" | "granitemoe" | "smollm3" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
         _ => return None,
     })
@@ -415,7 +415,7 @@ impl ModelConfig {
         let arch = g.get("general.architecture")?.as_str().context("general.architecture")?.to_string();
         let Some(a) = self::arch(&arch) else {
             ensure!(!OWN_ARCHS.contains(&arch.as_str()), "'{arch}' models run with chat, generate, bench and serve only");
-            bail!("unsupported architecture '{arch}' (supported: qwen2, qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe, muse-glimmer, nanbeige, llama [Llama-3 BPE + explicit RoPE factors], granitemoe, smollm3)")
+            bail!("unsupported architecture '{arch}' (supported: qwen2, qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe, muse-glimmer, nanbeige, ouro (fixed CPU), llama [Llama-3 BPE + explicit RoPE factors], granitemoe, smollm3)")
         };
         let opt = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let req = |k: &str| -> anyhow::Result<usize> {
@@ -426,19 +426,28 @@ impl ModelConfig {
         let n_nextn = opt("nextn_predict_layers");
         let n_phys = req("block_count")?.checked_sub(n_nextn).context("nextn exceeds block_count")?;
         let nanbeige = arch == "nanbeige";
-        let (n_layer, loop_norm_interval) = if nanbeige {
-            let n_loops = match g.meta.get("nanbeige.num_loops") {
-                None => 1,
-                Some(v) => usize::try_from(v.as_u64().context("invalid nanbeige.num_loops")?)?,
+        let ouro = arch == "ouro";
+        let full_stack_loop = nanbeige || ouro;
+        let (n_layer, loop_norm_interval) = if full_stack_loop {
+            let loop_key = format!("{arch}.num_loops");
+            let n_loops = match g.meta.get(&loop_key) {
+                None if nanbeige => 1,
+                None => bail!("missing {loop_key}"),
+                Some(v) => usize::try_from(v.as_u64().with_context(|| format!("invalid {loop_key}"))?)?,
             };
-            let total = n_phys.checked_mul(n_loops).context("Nanbeige logical layer count overflow")?;
+            let total = n_phys.checked_mul(n_loops).with_context(|| format!("{arch} logical layer count overflow"))?;
             ensure!(n_phys > 0 && n_loops > 0 && total <= 512 && n_nextn == 0,
-                "unsupported Nanbeige physical/loop layer count");
-            let skip = match g.meta.get("nanbeige.skip_loop_final_norm") {
+                "unsupported {arch} physical/loop layer count");
+            let skip = match g.meta.get(&format!("{arch}.skip_loop_final_norm")) {
                 None | Some(crate::gguf::Value::Bool(false)) => false,
                 Some(crate::gguf::Value::Bool(true)) => true,
-                _ => bail!("invalid nanbeige.skip_loop_final_norm"),
+                _ => bail!("invalid {arch}.skip_loop_final_norm"),
             };
+            if ouro {
+                ensure!(n_loops == 4 && !skip, "Ouro requires four trained loops with every loop norm");
+                ensure!(g.meta.get("ouro.early_exit_threshold").is_none_or(|v| v.as_f32() == Some(1.0))
+                    && !g.meta.contains_key("ouro.early_exit_step"), "Ouro adaptive exit is not qualified");
+            }
             (total, if n_loops > 1 && !skip { n_phys } else { 0 })
         } else { (n_phys, 0) };
         // Loyal retains the upstream MTP count, but ships only the trunk.
@@ -532,7 +541,7 @@ impl ModelConfig {
         };
         let first_missing = (0..n_layer).find(|&il| !has_blk(il));
         let phys_layer: Vec<usize> = (0..n_layer).map(|il| {
-            if nanbeige { il % n_phys } else if has_blk(il) {
+            if full_stack_loop { il % n_phys } else if has_blk(il) {
                 il
             } else if let Some((st, en)) = loop_span {
                 st + (il.saturating_sub(st)) % (en - st)
@@ -561,34 +570,34 @@ impl ModelConfig {
         let n_swa = opt("attention.sliding_window");
         anyhow::ensure!(!swa.contains(&true) || n_swa > 0, "sliding-window layers without attention.sliding_window");
         let emb = g.tensors.get("token_embd.weight").context("missing tensor token_embd.weight")?;
-        if nanbeige {
+        if full_stack_loop {
             let nkv = req("attention.head_count_kv")?;
             let ff = req("feed_forward_length")?;
-            let q = n_head.checked_mul(head_dim).context("Nanbeige Q width overflow")?;
-            let kv = nkv.checked_mul(head_dim).context("Nanbeige KV width overflow")?;
+            let q = n_head.checked_mul(head_dim).with_context(|| format!("{arch} Q width overflow"))?;
+            let kv = nkv.checked_mul(head_dim).with_context(|| format!("{arch} KV width overflow"))?;
             ensure!(n_embd > 0 && head_dim > 0 && head_dim % 2 == 0 && nkv > 0 && n_head % nkv == 0 && ff > 0
                 && n_expert == 0 && !has_delta && n_swa == 0 && !swa.iter().any(|r| *r)
                 && rope_layer.iter().all(|r| *r) && mhc_streams == 0 && opt("hyper_connection.count") == 0
                 && opt("embedding_length_per_layer_input") == 0 && opt("attention.indexer.top_k") == 0
                 && f("attention.layer_norm_rms_epsilon").is_some_and(|e| e.is_finite() && e > 0.)
-                && f("rope.freq_base").is_some_and(|e| e.is_finite() && e > 0.), "unsupported Nanbeige geometry");
+                && f("rope.freq_base").is_some_and(|e| e.is_finite() && e > 0.), "unsupported {arch} geometry");
             ensure!(opt("rope.dimension_count") == 0 || opt("rope.dimension_count") == head_dim,
-                "Nanbeige requires full RoPE");
+                "{arch} requires full RoPE");
             ensure!(opt("attention.value_length") == 0 || opt("attention.value_length") == head_dim,
-                "Nanbeige requires equal key and value head widths");
+                "{arch} requires equal key and value head widths");
             ensure!(g.meta.get("prism.hadamard.version").is_none()
-                && g.meta.get("nanbeige.rope.dimension_sections").is_none()
-                && !g.tensors.contains_key("blk.0.attn_sinks.weight"), "unsupported Nanbeige extension");
-            ensure!(emb.dims.len() == 2 && emb.dims[0] == n_embd as u64 && emb.dims[1] > 0, "invalid Nanbeige embeddings");
+                && g.meta.get(&format!("{arch}.rope.dimension_sections")).is_none()
+                && !g.tensors.contains_key("blk.0.attn_sinks.weight"), "unsupported {arch} extension");
+            ensure!(emb.dims.len() == 2 && emb.dims[0] == n_embd as u64 && emb.dims[1] > 0, "invalid {arch} embeddings");
             let check = |name: &str, dims: &[usize]| -> anyhow::Result<()> {
-                let t = g.tensors.get(name).with_context(|| format!("missing Nanbeige tensor {name}"))?;
+                let t = g.tensors.get(name).with_context(|| format!("missing {arch} tensor {name}"))?;
                 ensure!(t.dims.iter().copied().eq(dims.iter().map(|&d| d as u64)), "{name}: expected {dims:?}, got {:?}", t.dims);
                 let ty = crate::quant::GgmlType::from_u32(t.ty)?;
-                ensure!(dims.len() != 1 || matches!(ty, crate::quant::GgmlType::F32), "{name}: Nanbeige norms must be F32");
+                ensure!(dims.len() != 1 || matches!(ty, crate::quant::GgmlType::F32), "{name}: {arch} norms must be F32");
                 Ok(())
             };
             check("output_norm.weight", &[n_embd])?;
-            if g.tensors.contains_key("output.weight") { check("output.weight", &[n_embd, emb.dims[1] as usize])?; }
+            if ouro || g.tensors.contains_key("output.weight") { check("output.weight", &[n_embd, emb.dims[1] as usize])?; }
             for il in 0..n_phys {
                 for (suffix, dims) in [
                     ("attn_norm.weight", &[n_embd][..]), ("ffn_norm.weight", &[n_embd]),
@@ -596,13 +605,19 @@ impl ModelConfig {
                     ("attn_output.weight", &[q, n_embd]), ("ffn_gate.weight", &[n_embd, ff]),
                     ("ffn_up.weight", &[n_embd, ff]), ("ffn_down.weight", &[ff, n_embd]),
                 ] { check(&format!("blk.{il}.{suffix}"), dims)?; }
+                if ouro {
+                    check(&format!("blk.{il}.post_attention_norm.weight"), &[n_embd])?;
+                    check(&format!("blk.{il}.post_ffw_norm.weight"), &[n_embd])?;
+                }
             }
             for name in g.tensors.keys() {
                 if let Some((il, suffix)) = name.strip_prefix("blk.").and_then(|n| n.split_once('.')) {
                     ensure!(il.parse::<usize>().is_ok_and(|i| i < n_phys) &&
-                        matches!(suffix, "attn_norm.weight" | "ffn_norm.weight" | "attn_q.weight" | "attn_k.weight" | "attn_v.weight"
-                            | "attn_output.weight" | "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight"),
-                        "unsupported Nanbeige block tensor {name}");
+                        (matches!(suffix, "attn_norm.weight" | "ffn_norm.weight" | "attn_q.weight" | "attn_k.weight" | "attn_v.weight"
+                            | "attn_output.weight" | "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight") || ouro && matches!(suffix, "post_attention_norm.weight" | "post_ffw_norm.weight")),
+                        "unsupported {arch} block tensor {name}");
+                } else if ouro {
+                    ensure!(matches!(name.as_str(), "output_norm.weight" | "output.weight" | "token_embd.weight"), "unsupported Ouro tensor {name}");
                 }
             }
         }
@@ -780,7 +795,7 @@ impl ModelConfig {
                 }
             }
             Some(freq)
-        } else if matches!(arch.as_str(), "nanbeige" | "granitemoe") {
+        } else if matches!(arch.as_str(), "nanbeige" | "granitemoe" | "ouro") {
             // llama.cpp uses GGUF adjacent rotary pairs for both architectures.
             // Do not assume a Qwen split-half layout from matching tensor names.
             let rot = opt("rope.dimension_count");
@@ -908,9 +923,14 @@ impl ModelConfig {
     pub fn loop_norm_after(&self, il: usize) -> bool {
         self.loop_norm_interval != 0 && il + 1 < self.n_layer && (il + 1).is_multiple_of(self.loop_norm_interval)
     }
-    pub fn qk_norm(&self) -> bool { !matches!(self.arch.as_str(), "minicpm5_moe" | "nanbeige" | "qwen2" | "llama" | "granitemoe" | "smollm3") }
+    pub fn qk_norm(&self) -> bool { !matches!(self.arch.as_str(), "minicpm5_moe" | "nanbeige" | "ouro" | "qwen2" | "llama" | "granitemoe" | "smollm3") }
     pub fn qkv_bias(&self) -> bool { self.arch == "qwen2" }
     pub fn is_muse(&self) -> bool { self.muse_logits.is_some() }
+    pub fn sandwich_norm_eps(&self) -> Option<f32> {
+        if self.is_muse() { Some(1e-8) }
+        else if self.arch == "ouro" { Some(self.eps) }
+        else { None }
+    }
     pub fn attention_scale(&self) -> f32 { self.granite_scales.map_or_else(|| 1.0 / (self.head_dim as f32).sqrt(), |g| g.attention) }
     pub fn residual_scale(&self) -> f32 { self.granite_scales.map_or(1.0, |g| g.residual) }
     /// Granite's routed (all-MoE, no shared) FFN scale can be fused into

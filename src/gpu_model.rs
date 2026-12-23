@@ -1384,6 +1384,44 @@ impl<'a> GpuModel<'a> {
             && !std::env::var_os("STRATA_KV_GROW_MOE").is_some_and(|v| v != "0")
     }
 
+    /// Automatic context is a budgeted maximum for a single-device native
+    /// forward. Device and pinned host allocations are checked separately;
+    /// never add RAM to free VRAM as if their placements were interchangeable.
+    pub fn auto_context(m: &Model<'_>, gpu: &dyn Backend, trained: usize, chunk: usize,
+        margin: usize, host_budget: usize) -> anyhow::Result<usize>
+    {
+        let c = &m.cfg;
+        let (free, _) = gpu.mem_info()?;
+        let device_budget = free.saturating_sub(margin);
+        let host = crate::host_attn::placement(&std::env::var("STRATA_KV_HOST").unwrap_or_default(), c.n_layer)?;
+        let attention = c.layers.iter().filter(|&&kind| kind == LayerKind::Attn).count();
+        let host_layers = c.layers.iter().zip(&host).filter(|&(kind, selected)| *kind == LayerKind::Attn && *selected).count();
+        ensure!(host_layers == 0 || gpu.name() == "cuda", "--ctx auto supports explicit host KV on CUDA only");
+        let recurrent = c.layers.iter().filter(|&&kind| kind == LayerKind::Delta).count()
+            .saturating_mul(8usize.saturating_mul(c.ssm_conv.saturating_sub(1)
+                .saturating_mul(c.ssm_d_inner.saturating_add(2usize.saturating_mul(c.ssm_n_group).saturating_mul(c.ssm_d_state)))
+                .saturating_add(c.ssm_dt_rank.saturating_mul(c.ssm_dv()).saturating_mul(c.ssm_d_state))));
+        let dense = part_weight_bytes(m, 0..c.n_layer, true);
+        // Small decode buffers, allocator rounding, expert worker/staging and
+        // lazy backend scratch. Preserve expert residency headroom for MoE.
+        let reserve = (512usize << 20).saturating_add(if c.is_moe() { 512 << 20 } else { 0 });
+        let shared_heap = gpu.is_igpu() || gpu.name() != "cuda";
+        ensure!(!shared_heap || !c.is_moe(), "--ctx auto cannot yet bound the shared device/host expert heap; specify --ctx N for this MoE backend");
+        let fits = |ctx: usize| {
+            let chunk = chunk.min(ctx);
+            let fixed = dense.saturating_add(recurrent).saturating_add(reserve)
+                .saturating_add(prefill::Scratch::bytes_for(m, chunk)).saturating_add(lazy_scratch(c, chunk));
+            let Some(width) = c.n_head_kv.checked_mul(c.head_dim) else { return false };
+            let Some(n) = ctx.checked_mul(width).filter(|n| *n <= usize::MAX / 32) else { return false };
+            let key = gpu.kv_words(n, c.head_dim).saturating_mul(2);
+            let value = gpu.kv_words_v(n, c.head_dim).saturating_mul(2);
+            crate::auto_context::gpu_footprint(fixed, key, value, attention, host_layers,
+                std::env::var_os("STRATA_HA_NO_STAGE").is_none(), shared_heap)
+                .is_some_and(|(device, host)| device <= device_budget && host <= host_budget)
+        };
+        crate::auto_context::largest_fitting(trained, fits).context("no safe automatic context fits the measured GPU/RAM headroom")
+    }
+
     /// Exact logical K/V bytes per layer for the already-selected device cache modes,
     /// and the independently rounded pinned allocation sizes used by CUDA.
     fn dense_kv_layer_bytes(m: &Model<'_>, gpu: &dyn Backend, ctx: usize) -> anyhow::Result<(usize, usize)> {
@@ -1440,6 +1478,7 @@ impl<'a> GpuModel<'a> {
         range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool, host_budget: usize,
         host_layers: Option<usize>) -> anyhow::Result<GpuModel<'a>>
     {
+        ensure!(m.cfg.arch != "ouro", "Ouro GPU execution is not qualified; use CPU");
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         if m.cfg.adjacent_inv_freq.is_some() {
             ensure!(gpu.name() == "cuda" && range.start == 0 && range.end == m.cfg.n_layer && ns == 1

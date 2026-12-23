@@ -47,6 +47,23 @@ impl std::str::FromStr for ChunkArg {
     }
 }
 
+fn parse_ctx(s: &str) -> Result<usize, String> {
+    if s == "auto" { return Ok(0); }
+    let n = s.parse::<usize>().map_err(|_| "context must be a positive integer or auto".to_string())?;
+    if n == 0 { return Err("context must be a positive integer or auto".to_string()); }
+    Ok(n)
+}
+
+#[test]
+fn auto_context_cli_is_explicit_and_numeric_zero_is_invalid() {
+    assert_eq!(parse_ctx("auto"), Ok(0));
+    assert_eq!(parse_ctx("4096"), Ok(4096));
+    assert!(parse_ctx("0").is_err());
+    assert!(parse_ctx("huge").is_err());
+    let m = cli_command().try_get_matches_from(["kitt-inference", "serve", "--ctx", "auto"]).unwrap();
+    assert_eq!(m.subcommand().unwrap().1.get_one::<usize>("ctx"), Some(&0));
+}
+
 fn auto_min_chunk(ctx: usize) -> usize {
     std::env::var("STRATA_CHUNK_MIN").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 64).unwrap_or(256).min(ctx.max(64))
 }
@@ -90,9 +107,9 @@ struct Engine {
     /// Use the two-pass CPU expert path for decode and prefill.
     #[arg(long)]
     no_fused: bool,
-    /// GPU context length (KV cache size) in tokens. Inkling 2, Hy4, GLM, DeepSeek and Gemma 4: the prompt plus reply
-    /// limit, the model's trained context when not given (their caches grow with the text).
-    #[arg(long, default_value_t = 4096)]
+    /// Context length in tokens, or auto (serve only: largest conservatively budgeted context in measured RAM/VRAM).
+    /// Inkling 2, Hy4, GLM, DeepSeek and Gemma 4: the prompt plus reply limit, trained context when not given.
+    #[arg(long, default_value_t = 4096, value_parser = parse_ctx)]
     ctx: usize,
     /// Prefill chunk in tokens (GPU; 0 = token by token; `dynamic` = the prompt's own buffer in the expert arena)
     /// [default: calibrated, else 4096].
@@ -261,6 +278,9 @@ struct Engine {
     /// cache types independently.
     #[arg(long, default_value = "f16", value_parser = parse_kv_arg)]
     kv: String,
+    /// Ouro CPU KV precision: f32 (default) or explicitly opt in to f16. GPU uses --kv.
+    #[arg(long, value_parser = ["f32", "f16"])]
+    cpu_kv: Option<String>,
     /// K cache type; overrides the K half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
     #[arg(long, value_parser = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
     k: Option<String>,
@@ -479,12 +499,18 @@ enum Runner<'a> { Cpu(&'a Model<'a>, State), Gpu(Box<GpuModel<'a>>), Slot(Client
 
 impl Runner<'_> {
     fn step(&mut self, t: u32) -> anyhow::Result<Vec<f32>> {
-        match self { Runner::Cpu(m, st) => Ok(m.step(st, t)), Runner::Gpu(g) => g.step(t), Runner::Slot(c) => Ok(c.step(t, true)?.1), Runner::Own(_) => anyhow::bail!("step on a model outside the main engine") }
+        match self { Runner::Cpu(m, st) => {
+            anyhow::ensure!(st.context_limit.is_none_or(|limit| st.pos < limit), "CPU context is full");
+            Ok(m.step(st, t))
+        }, Runner::Gpu(g) => g.step(t), Runner::Slot(c) => Ok(c.step(t, true)?.1), Runner::Own(_) => anyhow::bail!("step on a model outside the main engine") }
     }
     /// Feed a prompt; returns the logits after its last token.
     fn prefill(&mut self, ts: &[u32]) -> anyhow::Result<Vec<f32>> {
         match self {
-            Runner::Cpu(m, st) => Ok(m.prefill(st, ts, &mut term::prefilled)),
+            Runner::Cpu(m, st) => {
+                anyhow::ensure!(st.context_limit.is_none_or(|limit| ts.len() <= limit.saturating_sub(st.pos)), "CPU prefill exceeds context limit");
+                Ok(m.prefill(st, ts, &mut term::prefilled))
+            },
             Runner::Gpu(g) => g.prefill(ts),
             Runner::Slot(_) | Runner::Own(_) => anyhow::bail!("prefill on a slot or a model outside the main engine"),
         }
@@ -532,7 +558,7 @@ impl Runner<'_> {
     fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize, live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)> {
         live.prefill_total(p.ids.len());
         let (logits, reused) = match self {
-            Runner::Cpu(m, st) => { *st = State::with_kv(&m.cfg, st.kv_types.0, st.kv_types.1); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
+            Runner::Cpu(m, st) => { anyhow::ensure!(m.cfg.arch != "ouro", "Ouro supports text only"); *st = State::with_kv(&m.cfg, st.kv_types.0, st.kv_types.1); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
             Runner::Gpu(g) => g.prefill_image_cached_with(p, embs, hashes, sys, keep, &mut |_| Ok(())),
             Runner::Slot(c) => c.chat_image(p, embs, hashes, sys, keep),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
@@ -556,7 +582,7 @@ impl Runner<'_> {
     }
     /// Forget the sequence so far.
     fn reset(&mut self) -> anyhow::Result<()> {
-        match self { Runner::Cpu(m, st) => { *st = State::with_kv(&m.cfg, st.kv_types.0, st.kv_types.1); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
+        match self { Runner::Cpu(m, st) => { let limit = st.context_limit; *st = State::with_kv(&m.cfg, st.kv_types.0, st.kv_types.1); st.context_limit = limit; Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
     }
     /// Seconds spent waiting on CPU experts so far (GPU only).
     fn cpu_secs(&self) -> f64 { if let Runner::Gpu(g) = self { g.parts().map(|p| p.cpu_time.as_secs_f64()).sum() } else { 0.0 } }
@@ -691,12 +717,24 @@ impl Engine {
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
             defer_preload,
         })?;
+        if self.ctx == 0 {
+            let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
+            anyhow::ensure!(!kitt_inference::config::OWN_ARCHS.contains(&arch),
+                "--ctx auto does not yet have a measured memory plan for {arch}; specify --ctx N");
+        }
+        let ouro = g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("ouro");
+        anyhow::ensure!(self.cpu_kv.is_none() || (ouro && !self.gpu), "--cpu-kv currently supports Ouro CPU only");
+        if ouro {
+            anyhow::ensure!(!self.gpu, "Ouro GPU execution is not qualified; use CPU");
+            anyhow::ensure!(self.kv == "f16" && self.k.is_none() && self.v.is_none(),
+                "Ouro CPU uses --cpu-kv f32 or f16; GPU KV flags are not supported");
+        }
         if !self.rpc.is_empty() && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| kitt_inference::config::OWN_ARCHS.contains(&a)) {
             anyhow::bail!("--rpc needs a Qwen-family model");
         }
         // A model without an MTP head takes the head file next to it, unless a draft file is given or `--mtp 0`.
         if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
-            && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| a != "nanbeige" && !kitt_inference::config::OWN_ARCHS.contains(&a))
+            && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !matches!(a, "nanbeige" | "ouro") && !kitt_inference::config::OWN_ARCHS.contains(&a))
             && let Some(p) = find_mtp_head(path, &g) {
             say!("MTP head: {}", p.display());
             self.mtp_model = Some(p);
@@ -928,10 +966,85 @@ impl Engine {
         Ok(())
     }
 
+    fn resolve_auto_ctx(&mut self, m: &Model<'_>, gpu: Option<&dyn backend::Backend>) -> anyhow::Result<()> {
+        if self.ctx != 0 { return Ok(()); }
+        let c = &m.cfg;
+        anyhow::ensure!(self.parallel <= 1 && self.rpc.is_empty() && self.split.is_none()
+            && self.mtp.unwrap_or(0) == 0 && self.aux_model_path().is_none()
+            && c.dflash.is_none() && m.draft_model.is_none() && !self.ngram_config()?.is_enabled()
+            && self.chunk != Some(ChunkArg::Dynamic) && self.prompt_cache.is_none()
+            && c.idx_top_k == 0 && c.hc_n == 0 && c.mhc_streams == 0 && c.n_embd_ple == 0
+            && !c.supports_matrix_offload() && m.loras.is_empty() && !self.arena
+            && std::env::var_os("STRATA_EXPERT_MB").is_none()
+            && !std::env::var_os("STRATA_KV_GROW_MOE").is_some_and(|v| v != "0")
+            && !std::env::var_os("KITT_CUDA_PAGED_KV").is_some_and(|v| v == "1"),
+            "--ctx auto requires a single local sequence with measured attention/Delta geometry, no draft, PLE, explicit prompt cache or expert arena; specify --ctx N for other configurations");
+        anyhow::ensure!(self.chunk() <= 65536 && (gpu.is_some() ||
+            std::env::var("STRATA_CPU_PREFILL_CHUNK").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(32) <= 32),
+            "--ctx auto has no measured scratch reserve for the requested prefill chunk; specify --ctx N");
+        let trained = m.w.g.get(&format!("{}.context_length", c.arch))?.as_u64()
+            .and_then(|v| usize::try_from(v).ok()).filter(|&v| v > 0)
+            .context("--ctx auto requires a positive GGUF trained context length")?;
+        let margin = (self.ram_margin.max(512) as u64).saturating_mul(1<<20);
+        // Do not budget on the assumption that model pages can be evicted and
+        // repeatedly reread from disk. The launcher targets sustainable local inference.
+        let weights = m.w.g.mapped_file_bytes();
+        let recurrent = c.layers.iter().filter(|&&kind| kind == kitt_inference::config::LayerKind::Delta).count()
+            .saturating_mul(8usize.saturating_mul(c.ssm_conv.saturating_sub(1)
+                .saturating_mul(c.ssm_d_inner.saturating_add(2usize.saturating_mul(c.ssm_n_group).saturating_mul(c.ssm_d_state)))
+                .saturating_add(c.ssm_dt_rank.saturating_mul(c.ssm_dv()).saturating_mul(c.ssm_d_state))));
+        let cache = (self.cache_ram.unwrap_or(0) as u64).saturating_mul(1<<20);
+        let reserve = weights.saturating_add(m.ram_estimate() as u64).saturating_add(recurrent as u64)
+            .saturating_add(cache).saturating_add(512 << 20);
+        let room = kitt_inference::auto_context::host_budget(memory::available_ram(), self.ram_cap(), margin, reserve)
+            .context("--ctx auto cannot establish safe host RAM headroom (including model working set); specify --ctx N after checking memory")?;
+        if self.cache_ram.is_none() { self.cache_ram = Some(0); } // don't compete with the budgeted context
+        self.ctx = if let Some(gpu) = gpu {
+            // The native loader enforces the same explicit floor after allocation.
+            let margin_mb = vram_margins(&self.margin_spec(), &self.device)?[0].max(Self::DEFAULT_VRAM_MARGIN_MB);
+            self.vram_margin = vec![margin_mb.to_string()];
+            let margin = margin_mb.saturating_mul(1 << 20);
+            GpuModel::auto_context(m, gpu, trained, self.chunk(), margin, room)?
+        } else {
+            let attention = c.layers.iter().filter(|&&k| k == kitt_inference::config::LayerKind::Attn).count();
+            let kv = if c.arch == "ouro" && self.cpu_kv.as_deref() == Some("f16") { kitt_inference::model::CpuKvType::F16 }
+                else { kitt_inference::model::CpuKvType::F32 };
+            let width = c.n_head_kv.checked_mul(kv.row_bytes(c.head_dim)).context("KV width overflow")?;
+            anyhow::ensure!(attention > 0 && width > 0, "--ctx auto has no measured CPU attention geometry");
+            kitt_inference::auto_context::largest_fitting(trained, |n|
+                kitt_inference::auto_context::cpu_attention_bytes(n, attention, width).is_some_and(|bytes| bytes <= room))
+                .context("no safe automatic context fits the measured CPU RAM headroom")?
+        };
+        let cpu_mode = if c.arch == "ouro" && self.cpu_kv.as_deref() == Some("f16") { "CPU F16 KV" } else { "CPU F32 KV" };
+        anyhow::ensure!(self.ctx >= trained.min(128), "automatic context is too small for a usable server; free memory or specify --ctx N");
+        say!("auto context: {} tokens (trained ceiling {}, {} MiB host room after reserves, {})",
+            self.ctx, trained, room >> 20, gpu.map_or(cpu_mode, |d| d.name()));
+        Ok(())
+    }
+
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
-        if m.cfg.arch == "nanbeige" {
+        let auto_context_requested = self.ctx == 0;
+        anyhow::ensure!(self.ctx != 0 || !m.cfg.supports_matrix_offload(),
+            "--ctx auto has no measured matrix-offload context plan; specify --ctx N");
+        if self.ctx == 0 && !self.gpu { self.resolve_auto_ctx(m, None)?; }
+        if matches!(m.cfg.arch.as_str(), "nanbeige" | "ouro") {
             anyhow::ensure!(self.parallel <= 1 && self.rpc.is_empty() && self.mtp.unwrap_or(0) == 0,
-                "Nanbeige currently requires a single sequence without RPC or external drafts");
+                "Looped models currently require a single sequence without RPC or external drafts");
+        }
+        anyhow::ensure!(self.cpu_kv.is_none() || (m.cfg.arch == "ouro" && !self.gpu), "--cpu-kv currently supports Ouro CPU only");
+        let ouro_kv = if self.cpu_kv.as_deref() == Some("f16") { kitt_inference::model::CpuKvType::F16 }
+            else { kitt_inference::model::CpuKvType::F32 };
+        if m.cfg.arch == "ouro" {
+            anyhow::ensure!(!self.gpu, "Ouro GPU execution is not qualified; use CPU");
+            let trained = m.w.g.get("ouro.context_length")?.as_u64().context("invalid Ouro context")?;
+            anyhow::ensure!(self.ctx > 0 && self.ctx as u64 <= trained, "Ouro context exceeds trained limit or is zero");
+            let required = m.cfg.n_head_kv.checked_mul(ouro_kv.row_bytes(m.cfg.head_dim))
+                .and_then(|row| kitt_inference::auto_context::cpu_kv_bytes(self.ctx, m.cfg.n_layer, row))
+                .and_then(|n| n.checked_add(m.ram_estimate()))
+                .context("Ouro CPU KV size overflow")? as u64;
+            let available = memory::available_ram().map(|ram| ram.saturating_sub((self.ram_margin as u64).saturating_mul(1 << 20)));
+            anyhow::ensure!(self.ram_cap().is_none_or(|n| required <= n) && available.is_none_or(|n| required <= n),
+                "Ouro full-depth CPU KV needs up to {} MiB at --ctx {}; reduce context rather than sharing loop caches", required.div_ceil(1 << 20), self.ctx);
         }
         let cap_room_mb = if let Some(cap) = self.ram_cap() {
             let kv = if m.cfg.supports_matrix_offload() {
@@ -1096,6 +1209,10 @@ impl Engine {
             self.mtp = Some(cal_mtp.unwrap_or(0));
             mtp_cal = cal_mtp.is_some();
         }
+        if self.ctx == 0 {
+            anyhow::ensure!(bk.as_ref().is_none_or(|b| b.len() == 1), "--ctx auto requires one measured local GPU");
+            self.resolve_auto_ctx(m, bk.as_ref().map(|b| &*b[0]))?;
+        }
         let short = self.short.unwrap_or_else(|| get("short").unwrap_or(32));
         // The global pool can be built once; a model loaded later by `serve` keeps the first one's threads.
         // GPU expert work is memory-bound, so SMT siblings only add contention (6 threads beat 12 on the reference
@@ -1106,11 +1223,11 @@ impl Engine {
         // Every tuning value and where it came from, so a run says what it uses.
         let settings = |e: &Self, chunk: usize, mtp: usize, cache_ram_mb: usize| {
             // The `--kv` flag alone lies when `--k`/`--v` override a half: say the resolved combination.
-            let kv = match effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()) {
+            let kv = if m.cfg.arch == "ouro" { e.cpu_kv.as_deref().unwrap_or("f32").to_owned() } else { match effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()) {
                 Ok((k, v)) if k == v => k,
                 Ok((k, v)) => format!("{k}/{v}"),
                 Err(_) => e.kv.clone(),
-            };
+            }};
             say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB",
             e.ctx, kv, setting_source("chunk", !auto_chunk || auto_given, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
             setting_source("short", short_given, get("short").is_some()),
@@ -1124,7 +1241,10 @@ impl Engine {
             self.mtp = Some(mtp);
             let cache_mb = resolve_cache_ram_mb(self.cache_ram, cap_room_mb, memory::available_ram(), self.ram_margin, !self.rpc.is_empty());
             settings(self, 0, mtp, cache_mb);
-            return Ok(Runner::Cpu(m, State::new(&m.cfg)));
+            let mut st = if m.cfg.arch == "ouro" { State::with_kv(&m.cfg, ouro_kv, ouro_kv) }
+                else { State::new(&m.cfg) };
+            if m.cfg.arch == "ouro" { st.context_limit = Some(self.ctx); }
+            return Ok(Runner::Cpu(m, st));
         };
         let (notes, parallel, mtp) = resolve_flags(true, self.parallel, self.mtp(), aux_heads)?;
         for n in notes { say!("{n}"); }
@@ -1174,7 +1294,9 @@ impl Engine {
         let mut profile_tried = false;
         let mut g = loop {
             let mut devices = bk.take().unwrap();
-            let adaptive = start == 0 && self.rpc.is_empty() && devices.len() == 1 && ns == 1 && k == 0
+            // Auto ctx has already budgeted its exact chosen placement. A
+            // calibrated/adaptive relocation would spend a different RAM budget.
+            let adaptive = !auto_context_requested && start == 0 && self.rpc.is_empty() && devices.len() == 1 && ns == 1 && k == 0
                 && std::env::var_os("STRATA_KV_HOST").is_none()
                 && GpuModel::supports_adaptive_host_kv(m, &*devices[0]);
             // A one-shot qualification profile may choose host KV even when the GPU could
@@ -3023,8 +3145,9 @@ fn start() -> anyhow::Result<()> {
     if verbose_requested(&m) {
         unsafe { std::env::set_var("STRATA_VERBOSE", "1") };
     }
-    if let Some((_, sm)) = m.subcommand() && let Ok(Some(&n)) = sm.try_get_one::<usize>("ctx")
+    if let Some((command, sm)) = m.subcommand() && let Ok(Some(&n)) = sm.try_get_one::<usize>("ctx")
         && sm.value_source("ctx") == Some(clap::parser::ValueSource::CommandLine) {
+        anyhow::ensure!(n != 0 || command == "serve", "--ctx auto is currently supported by serve only; use a fixed numeric context for benchmarks and other commands");
         kitt_inference::CTX.store(n, std::sync::atomic::Ordering::Relaxed);
     }
     if let Some((_, sm)) = m.subcommand() && sm.try_contains_id("device").is_ok()
@@ -3147,6 +3270,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             println!("{}", json!({"schema":"kitt-reference/1", "engine_version":env!("CARGO_PKG_VERSION"), "backend":actual_backend,
                 "context":engine.ctx, "prompt_tokens":request.prompt.len(), "cached_tokens":0,
+                "cpu_kv": if matches!(&r, Runner::Cpu(..)) && m.cfg.arch == "ouro" { Some(engine.cpu_kv.as_deref().unwrap_or("f32")) } else { None },
                 "handoff_layout_fingerprint":handoff_layout_fingerprint,
                 "temperature":0, "drafts":false, "token_ids":reference.token_ids,
                 "finish_reason":reference.finish_reason, "eos_token_ids":tok.eos_ids()}));
@@ -3602,13 +3726,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let n_attn = c.layers.len() - n_delta;
                 println!("check: sensenova_loop ok: {} virtual layers ({phys_layers} physical, mhc_streams={}, {} DeltaNet, {} Attn), {} tensors", c.n_layer, c.mhc_streams, n_delta, n_attn, g.tensors.len());
             }
-            if g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("nanbeige") {
+            if matches!(g.meta.get("general.architecture").and_then(|v| v.as_str()), Some("nanbeige" | "ouro")) {
                 let c = ModelConfig::from_gguf(&g)?;
                 let tok = Tokenizer::from_gguf(&g)?;
-                anyhow::ensure!(tok.vocab_size() == c.n_vocab, "Nanbeige tokenizer/vocabulary mismatch");
+                anyhow::ensure!(tok.vocab_size() == c.n_vocab, "Looped-model tokenizer/vocabulary mismatch");
                 let physical = c.phys_layer.iter().copied().max().map_or(0, |i| i + 1);
-                println!("check: nanbeige ok: {physical} physical / {} logical layers, {} vocabulary, {} tensors", c.n_layer, c.n_vocab, g.tensors.len());
+                println!("check: {} ok: {physical} physical / {} logical layers, {} vocabulary, {} tensors", c.arch, c.n_layer, c.n_vocab, g.tensors.len());
                 if backend.is_none() { return Ok(()); }
+                anyhow::ensure!(c.arch != "ouro", "Ouro GPU execution is not qualified");
             }
             let types = kitt_inference::gpu_model::gpu_weight_types(&g);
             let b = backend::open(backend.as_deref(), device)?;
@@ -4158,6 +4283,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                                 "loaded_model": if loaded { state.model.as_deref() } else { None },
                                 "model_fingerprint": if loaded { state.model_fingerprint.as_deref() } else { None },
                                 "backend": loaded.then_some(state.backend.as_str()), "device": loaded.then_some(state.device.as_str()),
+                                "context_window": if loaded { state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0) } else { None },
+                                "trained_context": if loaded { state.ctx_train } else { None },
                                 "memory_placement": if loaded { state.memory_placement } else { None },
                                 "capabilities": state.inference_capabilities(),
                                 "active": state.busy, "capacity": state.slots, "queued": null, "estimated_wait_ms": null,
@@ -5977,6 +6104,7 @@ fn template(g: &Gguf, e: &Engine) -> anyhow::Result<(Template, Option<Jinja>)> {
         (None, true) => ("of the model".into(), own.context("the model has no chat template")?.to_string()),
         (None, false) if muse => ("Muse Glimmer GGUF".into(), own.context("Muse Glimmer requires a chat template")?.to_string()),
         (None, false) if nanbeige => ("Nanbeige GGUF".into(), own.context("Nanbeige requires its GGUF chat template")?.to_string()),
+        (None, false) if g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("ouro") => ("Ouro GGUF".into(), own.context("Ouro requires its embedded GGUF chat template")?.to_string()),
         (None, false) if loyal => ("explicit-post GGUF".into(), own.context("Loyal-style GGUF requires a chat template")?.to_string()),
         (None, false) if llama => ("Llama-3 GGUF".into(), own.context("Llama-3 requires a chat template")?.to_string()),
         (None, false) if g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("smollm3") =>
@@ -7292,6 +7420,10 @@ fn semantic_model_fingerprint(
     h.update(format!("{tpl:?}|{has_jinja}|{}|{}|{}|{}|{}|{:?}|{}|{ctx}|{slots}|{own}",
         engine.kv, engine.think_default, engine.preserve_thinking, engine.thinking_budget, engine.jinja, engine.reasoning_effort, engine.mtp()
     ).as_bytes());
+    if g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("ouro") {
+        h.update(b"ouro-cpu-kv/");
+        h.update(engine.cpu_kv.as_deref().unwrap_or("f32").as_bytes());
+    }
     format!("sha256:{}", h.finish_hex())
 }
 
