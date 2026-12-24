@@ -63,3 +63,7 @@ mod testutil;
 
 pub mod nemotron;
 pub mod nemotron_chat;
+
+pub mod mla_model;
+pub mod mla_cache;
+pub mod mla_chat;

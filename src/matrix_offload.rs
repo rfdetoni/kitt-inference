@@ -74,7 +74,7 @@ impl Offload {
     pub(crate) fn load_matrices(
         matrices: Vec<Tensor<'_>>, devices: Vec<Box<dyn crate::backend::Backend>>, margins: &[usize],
     ) -> anyhow::Result<Self> {
-        ensure!(devices.len() == 1 && devices[0].name() == "cuda", "Nemotron matrix offload requires a single CUDA device");
+        ensure!(devices.len() == 1 && devices[0].name() == "cuda", "matrix offload requires a single CUDA device");
         Self::load_views(matrices, devices, margins, false, true)
     }
 
@@ -154,6 +154,12 @@ impl Offload {
             crate::say!("CUDA matrix prefill: {}-token batches, {} MiB weight staging", Self::CUDA_BATCH, staging.len() >> 20);
         }
         Ok(Self { parts, index, bytes })
+    }
+
+    /// The single-device hybrid model can dispatch attention on the same device
+    /// as resident weights. Call only after single-CUDA-device validation.
+    pub(crate) fn backend(&self) -> &dyn crate::backend::Backend {
+        &*self.parts[0].gpu
     }
 
     pub(crate) fn names(&self) -> (&'static str, String) {

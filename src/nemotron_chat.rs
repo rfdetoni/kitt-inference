@@ -15,14 +15,42 @@ pub fn compile_template(g: &Gguf) -> anyhow::Result<Jinja> {
     Jinja::new("Nemotron GGUF", source.to_owned(), "", "", false)
 }
 
-pub fn prefill(m: &NemotronModel, st: &mut NemotronState, ids: &[u32]) -> anyhow::Result<Vec<f32>> {
+/// Shared serial decoder contract for native host-state models.
+pub trait SerialModel {
+    type State;
+    fn architecture(&self) -> &'static str;
+    fn vocab(&self) -> usize;
+    fn state(&self, ctx: usize) -> anyhow::Result<Self::State>;
+    fn reset(st: &mut Self::State);
+    fn rewind(_st: &mut Self::State, _len: usize) -> anyhow::Result<bool> { Ok(false) }
+    fn step(&self, token: u32, st: &mut Self::State) -> anyhow::Result<Vec<f32>>;
+    fn prompt(&self, ids: &[u32], st: &mut Self::State) -> anyhow::Result<Vec<f32>>;
+}
+impl SerialModel for NemotronModel<'_> {
+    type State = NemotronState;
+    fn architecture(&self) -> &'static str { ARCH }
+    fn vocab(&self) -> usize { self.cfg.n_vocab }
+    fn state(&self, ctx: usize) -> anyhow::Result<Self::State> { self.new_state(ctx) }
+    fn reset(st: &mut Self::State) { st.reset(); }
+    fn step(&self, id: u32, st: &mut Self::State) -> anyhow::Result<Vec<f32>> { self.forward(id, st) }
+    fn prompt(&self, ids: &[u32], st: &mut Self::State) -> anyhow::Result<Vec<f32>> { self.prefill(ids, st) }
+}
+fn render<M: SerialModel>(m: &M, j: &Jinja, msgs: &[Msg], tools: &[crate::chat::Json], think: bool, preserve: bool) -> anyhow::Result<String> {
+    if m.architecture() == crate::mla_chat::ARCH {
+        crate::mla_chat::render(j, msgs, tools, think, preserve)
+    } else { j.render(msgs, tools, think, preserve, None, true) }
+}
+fn thinking(think: bool, prompt: &str) -> Think {
+    Think::new(think && prompt.trim_end().ends_with("<think>"))
+}
+pub fn prefill<M: SerialModel>(m: &M, st: &mut M::State, ids: &[u32]) -> anyhow::Result<Vec<f32>> {
     ensure!(!ids.is_empty(), "cannot encode empty prompt");
-    m.prefill(ids, st)
+    m.prompt(ids, st)
 }
 
 /// Fresh request state is deliberate: Mamba cannot rewind a token without
 /// restoring its recurrent state, and prefix snapshots are not yet qualified.
-pub fn decode(m: &NemotronModel, st: &mut NemotronState, tok: &Tokenizer, mut logits: Vec<f32>, n: usize,
+pub fn decode<M: SerialModel>(m: &M, st: &mut M::State, tok: &Tokenizer, mut logits: Vec<f32>, n: usize,
     smp: &mut Sampler, mut emit: impl FnMut(&str) -> anyhow::Result<bool>) -> anyhow::Result<(usize, bool)> {
     let mut pending = vec![];
     let eos = tok.eos_ids();
@@ -38,16 +66,16 @@ pub fn decode(m: &NemotronModel, st: &mut NemotronState, tok: &Tokenizer, mut lo
             pending.clear();
             if emit(&text)? { return Ok((count, true)); }
         }
-        if i + 1 < n { logits = m.forward(id, st)?; }
+        if i + 1 < n { logits = m.step(id, st)?; }
     }
     if !pending.is_empty() { let _ = emit(&tok.decode(&pending)?)?; }
     Ok((count, false))
 }
 
-pub fn generate(m: &NemotronModel, tok: &Tokenizer, prompt: &str, ctx: usize, n: usize, mut smp: Sampler) -> anyhow::Result<()> {
+pub fn generate<M: SerialModel>(m: &M, tok: &Tokenizer, prompt: &str, ctx: usize, n: usize, mut smp: Sampler) -> anyhow::Result<()> {
     let ids = tok.encode_special(prompt, true)?;
     ensure!(ids.len() < ctx, "{}", crate::serve::too_long(ids.len(), ctx));
-    let mut st = m.new_state(ctx)?;
+    let mut st = m.state(ctx)?;
     let logits = prefill(m, &mut st, &ids)?;
     decode(m, &mut st, tok, logits, n.min(ctx-ids.len()), &mut smp, |s| {
         print!("{s}"); std::io::stdout().flush()?; Ok(false)
@@ -56,7 +84,7 @@ pub fn generate(m: &NemotronModel, tok: &Tokenizer, prompt: &str, ctx: usize, n:
     Ok(())
 }
 
-pub fn chat(m: &NemotronModel, tok: &Tokenizer, j: &Jinja, system: Option<String>, ctx: usize, n: usize,
+pub fn chat<M: SerialModel>(m: &M, tok: &Tokenizer, j: &Jinja, system: Option<String>, ctx: usize, n: usize,
     think: bool, preserve: bool, sampler: Sampler) -> anyhow::Result<()> {
     let mut msgs = Vec::new();
     if let Some(s) = system { msgs.push(Msg::new("system", &s)); }
@@ -65,12 +93,12 @@ pub fn chat(m: &NemotronModel, tok: &Tokenizer, j: &Jinja, system: Option<String
         if line.trim() == "/exit" || line.trim() == "/quit" { break; }
         if line.trim() == "/reset" { msgs.retain(|m| m.role == "system"); continue; }
         msgs.push(Msg::new("user", &line));
-        let prompt = j.render(&msgs, &[], think, preserve, None, true)?;
+        let prompt = render(m, j, &msgs, &[], think, preserve)?;
         let ids = tok.encode(&prompt)?;
         ensure!(ids.len() < ctx, "{}", crate::serve::too_long(ids.len(), ctx));
-        let mut st = m.new_state(ctx)?;
+        let mut st = m.state(ctx)?;
         let logits = prefill(m, &mut st, &ids)?;
-        let mut split = Think::new(think);
+        let mut split = thinking(think, &prompt);
         let (mut reasoning, mut answer) = (String::new(), String::new());
         let mut sampler = sampler.clone();
         decode(m, &mut st, tok, logits, n.min(ctx-ids.len()), &mut sampler, |piece| {
@@ -85,20 +113,25 @@ pub fn chat(m: &NemotronModel, tok: &Tokenizer, j: &Jinja, system: Option<String
     Ok(())
 }
 
-pub fn serve<'a>(m: NemotronModel<'a>, tok: &'a Tokenizer, name: &'a str, j: Jinja, ctx: usize,
-    sampler: Sampler, think_default: bool, preserve_default: bool) -> anyhow::Result<crate::serve::Own<'a>> {
-    ensure!(m.cfg.n_vocab == tok.vocab_size(), "Nemotron tokenizer size differs from head");
-    let mut state = m.new_state(ctx)?;
+pub fn serve<'a, M: SerialModel + 'a>(m: M, tok: &'a Tokenizer, name: &'a str, j: Jinja, ctx: usize,
+    sampler: Sampler, think_default: bool, preserve_default: bool) -> anyhow::Result<crate::serve::Own<'a>> where M::State: 'a {
+    let state = m.state(ctx)?;
+    serve_with_state(m, state, tok, name, j, ctx, sampler, think_default, preserve_default)
+}
+pub(crate) fn serve_with_state<'a, M: SerialModel + 'a>(m: M, mut state: M::State, tok: &'a Tokenizer, name: &'a str, j: Jinja, ctx: usize,
+    sampler: Sampler, think_default: bool, preserve_default: bool) -> anyhow::Result<crate::serve::Own<'a>> where M::State: 'a {
+    ensure!(m.vocab() == tok.vocab_size(), "tokenizer size differs from head");
     let mut seq = 0u64;
+    let mut previous_prompt = Vec::<u32>::new();
     Ok(Box::new(move |c, q| {
-        ensure!(!q.messages.iter().any(|m| !m.images.is_empty()), "Nemotron is text-only");
-        ensure!(q.thinking_budget.unwrap_or(0) == 0, "Nemotron does not support forced thinking budget");
-        ensure!(q.think_temperature.is_none() && q.answer_temperature.is_none(), "Nemotron phase-specific temperature not qualified");
-        ensure!(q.messages.last().is_none_or(|m| m.role != "assistant"), "Nemotron assistant continuation not qualified");
+        ensure!(!q.messages.iter().any(|m| !m.images.is_empty()), "native serial model is text-only");
+        ensure!(q.thinking_budget.unwrap_or(0) == 0, "native serial model does not support forced thinking budget");
+        ensure!(q.think_temperature.is_none() && q.answer_temperature.is_none(), "native serial phase-specific temperature not qualified");
+        ensure!(q.messages.last().is_none_or(|m| m.role != "assistant"), "native serial assistant continuation not qualified");
         let think = q.think.unwrap_or_else(|| q.reasoning_effort.as_deref().map_or(think_default, |e| !matches!(e, "none" | "off" | "0")));
         let preserve = q.preserve_thinking.unwrap_or(preserve_default);
         let tools = if q.tool_calls { &q.tools[..] } else { &[] };
-        let prompt = j.render(&q.messages, tools, think, preserve, None, true)?;
+        let prompt = render(&m, &j, &q.messages, tools, think, preserve)?;
         let ids = tok.encode(&prompt)?;
         ensure!(ids.len() < ctx, "{}", crate::serve::too_long(ids.len(), ctx));
         let mut smp = sampler.clone();
@@ -116,14 +149,16 @@ pub fn serve<'a>(m: NemotronModel<'a>, tok: &'a Tokenizer, name: &'a str, j: Jin
         if let Some(v) = q.dry_allowed_length { smp.dry_allowed = v; }
         smp.limit = crate::grammar::Constraint::new(q, tok)?;
         let t = Instant::now();
-        state.reset();
-        let logits = crate::serve::alive(c, q.stream && q.head_sent, || prefill(&m, &mut state, &ids))?;
+        let common = previous_prompt.iter().zip(&ids).take_while(|(a,b)| a == b).count().min(ids.len()-1);
+        previous_prompt.clear();
+        let cached = if common > 0 && M::rewind(&mut state, common)? { common } else { M::reset(&mut state); 0 };
+        let logits = crate::serve::alive(c, q.stream && q.head_sent, || prefill(&m, &mut state, &ids[cached..]))?;
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx-ids.len());
         seq = seq.wrapping_add(1);
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object":"chat.completion.chunk","model":name,"choices":[{"index":0,"delta":d,"finish_reason":fin}]});
         if q.stream && !q.head_sent { write!(c, "{}", crate::serve::sse_head(c))?; }
-        let mut parts = Think::new(think);
+        let mut parts = thinking(think, &prompt);
         let mut hold = Hold::new(!tools.is_empty(), q.stop.clone());
         let mut reasoning = String::new();
         let mut alive = Instant::now();
@@ -139,21 +174,26 @@ pub fn serve<'a>(m: NemotronModel<'a>, tok: &'a Tokenizer, name: &'a str, j: Jin
         let (r,a) = parts.finish();
         let finish_send = send(r,a);
         drop(send);
-        state.reset();
+        if result.is_ok() && finish_send.is_ok() && M::rewind(&mut state, ids.len())? {
+            previous_prompt.extend_from_slice(&ids);
+        } else { M::reset(&mut state); }
         let (count, stopped) = match result.and_then(|res| finish_send.map(|_| res)) {
             Ok(res) => res,
             Err(err) if q.stream => {
                 let _ = write!(c, "data: {}\n\n", json!({"error":{"type":"server_error","message":format!("{err:#}")}}));
-                return Ok(crate::serve::Done { prompt:ids.len(), cached:0, completion:0, prefill_s, finish:"error", drafts:None });
+                return Ok(crate::serve::Done { prompt:ids.len(), cached, completion:0, prefill_s, finish:"error", drafts:None });
             }
             Err(err) => return Err(err),
         };
         // Parse only complete calls from the answer phase, never from reasoning.
-        let parsed = (!tools.is_empty()).then(|| Template::Xml.parse_calls(&hold.text, tools)).flatten();
+        let parsed = (!tools.is_empty()).then(|| {
+            if m.architecture() == crate::mla_chat::ARCH { crate::mla_chat::parse_calls(&hold.text, tools) }
+            else { Template::Xml.parse_calls(&hold.text, tools) }
+        }).flatten();
         let (content, calls) = parsed.unwrap_or_else(|| (hold.text.clone(), vec![]));
         let finish = if !calls.is_empty() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
-        let done = crate::serve::Done { prompt: ids.len(), cached: 0, completion: count, prefill_s, finish, drafts: None };
-        let usage = json!({"prompt_tokens":ids.len(),"completion_tokens":count,"total_tokens":ids.len()+count,"prompt_tokens_details":{"cached_tokens":0}});
+        let done = crate::serve::Done { prompt: ids.len(), cached, completion: count, prefill_s, finish, drafts: None };
+        let usage = json!({"prompt_tokens":ids.len(),"completion_tokens":count,"total_tokens":ids.len()+count,"prompt_tokens_details":{"cached_tokens":cached}});
         let calls: Vec<_> = calls.into_iter().enumerate().map(|(i,(name,args))| {
             let mut v = json!({"id":format!("call_{seq}_{i}"),"type":"function","function":{"name":name,"arguments":args}});
             if q.stream { v["index"] = i.into(); } v

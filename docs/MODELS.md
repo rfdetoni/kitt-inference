@@ -21,6 +21,7 @@ Which GGUF families the engine implements, with which command, and what is limit
 | Qwen3.8-Flash-Next, [Qwen4-35B-A3B](#qwen4-35b-a3b-ud-q5_k_m-395-gb) | `qwen4exp` | same | sampling | pass the first shard |
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | `minicpm5_moe` | CUDA with `--gpu`, CPU without it | sampling | text; `--mtp 0` |
 | [Nanbeige4.3-3B](#nanbeige43-3b) | `nanbeige` | CPU; single-slot CUDA implementation (hardware unqualified) | sampling | 22 shared-weight physical blocks, 44 distinct KV layers |
+| [Youtu-LLM-2B](YOUTU_MLA.md) | `deepseek2` (specific dense geometry) | CPU; experimental CUDA MLA/weight offload | sampling | 1.96B, 128K, latent KV F32/F16/Q8; single-slot |
 | [Nemotron Cascade-3](NEMOTRON_CASCADE3.md) | `nemotron_h_moe` | CPU; experimental hybrid CUDA weight offload | sampling | 23 Mamba-2, 23 MoE, 6 attention; single-slot |
 | [Ouro 1.4B](#ouro-14b) | `ouro` | CPU only | sampling | 24 shared-weight blocks, 4 trained loops, 96 independent K/V slots |
 | SenseNova-Loop | `sensenova_loop` | same | sampling | |

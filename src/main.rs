@@ -278,8 +278,8 @@ struct Engine {
     /// cache types independently.
     #[arg(long, default_value = "f16", value_parser = parse_kv_arg)]
     kv: String,
-    /// Ouro CPU KV precision: f32 (default) or explicitly opt in to f16. GPU uses --kv.
-    #[arg(long, value_parser = ["f32", "f16"])]
+    /// Host KV precision: Ouro f32/f16; Youtu MLA f32/f16/q8. Default f32.
+    #[arg(long, value_parser = ["f32", "f16", "q8"])]
     cpu_kv: Option<String>,
     /// K cache type; overrides the K half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
     #[arg(long, value_parser = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
@@ -717,16 +717,19 @@ impl Engine {
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
             defer_preload,
         })?;
+        if g.get("general.architecture")?.as_str() == Some(kitt_inference::mla_chat::ARCH) {
+            anyhow::ensure!(kitt_inference::mla_chat::is_arch(&g), "unsupported deepseek2 geometry; only Youtu dense MLA is qualified");
+        }
         if kitt_inference::nemotron_chat::is_arch(&g) {
             self.nemotron_options(&g)?;
-        }
+        } else if kitt_inference::mla_chat::is_arch(&g) { self.mla_options(&g)?; }
         if self.ctx == 0 {
             let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
             anyhow::ensure!(!kitt_inference::config::OWN_ARCHS.contains(&arch),
                 "--ctx auto does not yet have a measured memory plan for {arch}; specify --ctx N");
         }
         let ouro = g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("ouro");
-        anyhow::ensure!(self.cpu_kv.is_none() || (ouro && !self.gpu), "--cpu-kv currently supports Ouro CPU only");
+        anyhow::ensure!(self.cpu_kv.is_none() || (ouro && !self.gpu && self.cpu_kv.as_deref() != Some("q8")) || kitt_inference::mla_chat::is_arch(&g), "--cpu-kv supports Ouro CPU (f32/f16) and Youtu MLA host cache (f32/f16/q8)");
         if ouro {
             anyhow::ensure!(!self.gpu, "Ouro GPU execution is not qualified; use CPU");
             anyhow::ensure!(self.kv == "f16" && self.k.is_none() && self.v.is_none(),
@@ -811,6 +814,67 @@ impl Engine {
             let bytes = model.enable_matrix_offload(vec![dev], &margins)?;
             anyhow::ensure!(bytes > 0, "Nemotron no matrices fit device margin");
             say!("Nemotron experimental matrix offload: {} MiB on CUDA; recurrent and KV state stay in RAM", bytes >> 20);
+        }
+        Ok(model)
+    }
+
+    fn mla_precision(&self) -> kitt_inference::mla_cache::MlaPrecision {
+        use kitt_inference::mla_cache::MlaPrecision;
+        match self.cpu_kv.as_deref() {
+            Some("f16") => MlaPrecision::F16,
+            Some("q8") => MlaPrecision::Q8,
+            _ => MlaPrecision::F32,
+        }
+    }
+
+    fn mla_options(&mut self, g: &Gguf) -> anyhow::Result<()> {
+        if self.gpu {
+            anyhow::ensure!(self.backend.as_deref() == Some("cuda") && self.device.len() == 1
+                && std::env::var("KITT_INFERENCE_EXPERIMENTAL_MLA_CUDA").as_deref() == Ok("1"),
+                "Youtu MLA GPU is experimental: explicitly select --backend cuda --gpu and KITT_INFERENCE_EXPERIMENTAL_MLA_CUDA=1");
+        }
+        // Non-server commands leave the CLI's skipped parallel field at zero.
+        // They still execute exactly one serial sequence.
+        if self.parallel == 0 { self.parallel = 1; }
+        anyhow::ensure!(self.parallel == 1 && self.rpc.is_empty() && self.prompt_cache.is_none()
+            && self.aux_model_path().is_none() && self.mtp.unwrap_or(0) == 0 && self.spec_type == "none"
+            && self.ple.is_none() && self.lora.is_empty() && self.mmproj.is_none()
+            && self.kv == "f16" && self.k.is_none() && self.v.is_none()
+            && self.thinking_budget == 0 && self.think_temp.is_none() && self.answer_temp.is_none()
+            && self.chat_template.is_none() && !self.jinja && !self.arena && !self.pin && self.split.is_none(),
+            "Youtu MLA requires single-slot native CPU, embedded template, no drafts, persisted state, vision, GPU KV flags or forced thinking");
+        let cfg = kitt_inference::mla_model::MlaConfig::from_gguf(g)?;
+        let margin = (self.ram_margin as u64).saturating_mul(1 << 20);
+        let budget = memory::available_ram().map(|n| n.saturating_sub(margin))
+            .into_iter().chain(self.ram_cap()).min();
+        // Dense weights are all used; count the entire mapping plus a safety
+        // reserve, even during experimental weight offload.
+        let reserve = g.mapped_file_bytes().checked_add(512u64 << 20).context("MLA working set overflow")?;
+        let precision = self.mla_precision();
+        let fits = |ctx| cfg.ram_estimate(ctx, precision).and_then(|n| (n as u64).checked_add(reserve))
+            .is_some_and(|required| budget.is_none_or(|room| required <= room));
+        if self.ctx == 0 {
+            anyhow::ensure!(budget.is_some(), "cannot measure RAM for Youtu MLA --ctx auto");
+            self.ctx = kitt_inference::auto_context::largest_fitting(cfg.n_ctx, fits)
+                .context("Youtu MLA weights and latent cache do not fit measured RAM")?;
+        }
+        anyhow::ensure!(self.ctx > 0 && self.ctx <= cfg.n_ctx && fits(self.ctx), "Youtu MLA --ctx {} exceeds trained or available RAM limit", self.ctx);
+        if let Some(n) = self.threads { global_pool(n); }
+        say!("Youtu MLA context: {} tokens (host latent cache, mmap working set {} MiB)", self.ctx, reserve >> 20);
+        Ok(())
+    }
+
+    fn mla_model<'a>(&self, g: &'a Gguf) -> anyhow::Result<kitt_inference::mla_model::MlaModel<'a>> {
+        let mut model = kitt_inference::mla_model::MlaModel::load(g)?;
+        model.set_cache_precision(self.mla_precision());
+        if self.fast_cpu { model.enable_fast_cpu(); }
+        if self.gpu {
+            let dev = backend::open(Some("cuda"), self.device[0])?;
+            anyhow::ensure!(dev.name() == "cuda", "Youtu MLA experimental offload requires CUDA");
+            let margins = vram_margins(&self.margin_spec(), &self.device)?.into_iter().map(|m| m.max(512).saturating_mul(1 << 20)).collect::<Vec<_>>();
+            let bytes = model.enable_matrix_offload(vec![dev], &margins)?;
+            anyhow::ensure!(bytes > 0, "Youtu MLA no matrices fit device margin");
+            say!("Youtu MLA experimental matrix offload: {} MiB on CUDA; latent cache keeps a host copy", bytes >> 20);
         }
         Ok(model)
     }
@@ -936,7 +1000,7 @@ impl Engine {
         restore_calib_env();
         // The header only: a full open maps the other shards and `--ple` and says so, and `open_model` says it again.
         let Some(arch) = Gguf::arch(model) else { return };
-        if arch == kitt_inference::nemotron_chat::ARCH { return; }
+        if matches!(arch.as_str(), kitt_inference::nemotron_chat::ARCH | kitt_inference::mla_chat::ARCH) { return; }
         if !kitt_inference::config::OWN_ARCHS.contains(&arch.as_str()) { return; }
         // A CPU-only DeepSeek run has no GPU chunk to calibrate. Avoid opening a device
         // and compiling its kernels just to look for a calibration file.
@@ -1561,7 +1625,7 @@ impl Engine {
     fn take_sampling(&mut self, g: &Gguf) {
         self.sampling = kitt_inference::sampling::Sampling::from_meta(&g.meta);
         let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
-        if kitt_inference::config::OWN_ARCHS.contains(&arch) && !kitt_inference::inkling2::is_arch(arch) && arch != kitt_inference::nemotron_chat::ARCH { return; }
+        if kitt_inference::config::OWN_ARCHS.contains(&arch) && !kitt_inference::inkling2::is_arch(arch) && arch != kitt_inference::nemotron_chat::ARCH && arch != kitt_inference::mla_chat::ARCH { return; }
         if let Some(line) = self.sampling.describe() { say!("{line}"); }
         if let Some(line) = self.sampling_flags().resolve(&self.sampling).warning { kitt_inference::detail!("{line}"); }
     }
@@ -3283,7 +3347,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Info { model } => {
             let g = Gguf::open(&model)?;
-            if kitt_inference::nemotron_chat::is_arch(&g) { println!("{:#?}", kitt_inference::nemotron::NemotronConfig::from_gguf(&g)?); } else { println!("{:#?}", ModelConfig::from_gguf(&g)?); }
+            if kitt_inference::nemotron_chat::is_arch(&g) { println!("{:#?}", kitt_inference::nemotron::NemotronConfig::from_gguf(&g)?); } else if kitt_inference::mla_chat::is_arch(&g) { println!("{:#?}", kitt_inference::mla_model::MlaConfig::from_gguf(&g)?); } else { println!("{:#?}", ModelConfig::from_gguf(&g)?); }
             let mut hist = BTreeMap::<String, usize>::new();
             for t in g.tensors.values() {
                 let name = GgmlType::from_u32(t.ty).map(|ty| ty.name().to_string()).unwrap_or(format!("type{}", t.ty));
@@ -3326,6 +3390,21 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 if let Some(path) = expect { reference::require_parity(&output,&reference::read_bounded(std::fs::File::open(path)?)?)?; }
                 println!("{}",json!({"schema":"kitt-reference/1","engine_version":env!("CARGO_PKG_VERSION"),"backend":"cpu","context":engine.ctx,
                     "prompt_tokens":request.prompt.len(),"cached_tokens":0,"cpu_kv":"f32","handoff_layout_fingerprint":null,
+                    "temperature":0,"drafts":false,"token_ids":output.token_ids,"finish_reason":output.finish_reason,"eos_token_ids":tok.eos_ids()}));
+                return Ok(());
+            }
+            if kitt_inference::mla_chat::is_arch(&g) {
+                anyhow::ensure!(!handoff_layout_fingerprint, "Youtu MLA reference does not support handoff");
+                let m = engine.mla_model(&g)?;
+                let tok = Tokenizer::from_gguf(&g)?;
+                let vocab = m.cfg.n_vocab;
+                anyhow::ensure!(tok.vocab_size() == vocab, "reference tokenizer/model vocabulary mismatch");
+                request.validate(engine.ctx,vocab)?;
+                let mut state = m.new_state(engine.ctx)?;
+                let output = reference::generate(&request,vocab,&tok.eos_ids(),|token| m.forward(token,&mut state))?;
+                if let Some(path) = expect { reference::require_parity(&output,&reference::read_bounded(std::fs::File::open(path)?)?)?; }
+                println!("{}",json!({"schema":"kitt-reference/1","engine_version":env!("CARGO_PKG_VERSION"),"backend":m.matrix_device().as_ref().map_or("cpu", |d| d.0),"context":engine.ctx,
+                    "prompt_tokens":request.prompt.len(),"cached_tokens":0,"cpu_kv":engine.cpu_kv.as_deref().unwrap_or("f32"),"handoff_layout_fingerprint":null,
                     "temperature":0,"drafts":false,"token_ids":output.token_ids,"finish_reason":output.finish_reason,"eos_token_ids":tok.eos_ids()}));
                 return Ok(());
             }
@@ -3379,6 +3458,23 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let mut state = m.new_state(engine.ctx)?;
                 let (mut argmax, mut top5) = (Vec::new(),Vec::new());
                 let mut logits = kitt_inference::nemotron_chat::prefill(&m,&mut state,&prompt)?;
+                for i in 0..cont.len() {
+                    if i > 0 { logits = m.forward(cont[i-1], &mut state)?; }
+                    let max = logits.iter().fold(f32::NEG_INFINITY, |a,&b| a.max(b));
+                    let lse = max + logits.iter().map(|x| (x-max).exp()).sum::<f32>().ln();
+                    argmax.push(ops::argmax(&logits));
+                    top5.push(ops::top_k(&logits,5).into_iter().map(|j| (j,logits[j]-lse)).collect::<Vec<_>>());
+                }
+                println!("{}",json!({"argmax":argmax,"top5":top5}));
+                return Ok(());
+            }
+            if kitt_inference::mla_chat::is_arch(&g) {
+                let m = engine.mla_model(&g)?;
+                anyhow::ensure!(prompt.len().checked_add(cont.len()).is_some_and(|n| n <= engine.ctx), "score exceeds context");
+                anyhow::ensure!(prompt.iter().chain(&cont).all(|&id| (id as usize) < m.cfg.n_vocab), "token id outside vocabulary");
+                let mut state = m.new_state(engine.ctx)?;
+                let (mut argmax, mut top5) = (Vec::new(),Vec::new());
+                let mut logits = kitt_inference::mla_chat::prefill(&m,&mut state,&prompt)?;
                 for i in 0..cont.len() {
                     if i > 0 { logits = m.forward(cont[i-1], &mut state)?; }
                     let max = logits.iter().fold(f32::NEG_INFINITY, |a,&b| a.max(b));
@@ -3447,6 +3543,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let m = engine.nemotron_model(&g)?;
                 return kitt_inference::nemotron_chat::generate(&m, &Tokenizer::from_gguf(&g)?, &prompt, engine.ctx, n, engine.sampler());
+            }
+            if kitt_inference::mla_chat::is_arch(&g) {
+                anyhow::ensure!(image.is_empty() && video.is_none(), "Youtu MLA is text-only");
+                let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let m = engine.mla_model(&g)?;
+                return kitt_inference::mla_chat::generate(&m, &Tokenizer::from_gguf(&g)?, &prompt, engine.ctx, n, engine.sampler());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 anyhow::ensure!(video.is_none(), "--video is not supported for gemma4");
@@ -3638,7 +3740,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             let g = engine.open_model(&model)?;
             engine.own_warn(&g);
-            engine.ctx = engine.ctx.max(pp.iter().max().unwrap_or(&0) + tg);
+            engine.ctx = engine.ctx.max(pp.iter().max().unwrap_or(&0).checked_add(tg).context("bench context overflow")?);
             if kitt_inference::nemotron_chat::is_arch(&g) {
                 engine.nemotron_options(&g)?;
                 let m = engine.nemotron_model(&g)?;
@@ -3662,6 +3764,38 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 }
                 let dev = m.matrix_device();
                 let meta = BenchMeta { backend:dev.as_ref().map_or("cpu", |d| d.0), backend_arg:engine.backend.as_deref(), device:if dev.is_some() { &engine.device } else { &[] }, model:&model, ctx:engine.ctx, chunk:1, kv:"f32", mtp:0, tg, reps };
+                return write_bench_json(json_out,&meta,&results,None);
+            }
+            if kitt_inference::mla_chat::is_arch(&g) {
+                anyhow::ensure!(!pp.is_empty() && pp.iter().all(|&n| n > 0) && tg > 0 && reps > 0,
+                    "Youtu benchmark requires positive prompt/decode lengths and repetitions");
+                engine.mla_options(&g)?;
+                let m = engine.mla_model(&g)?;
+                let tok = Tokenizer::from_gguf(&g)?;
+                let mut results = Vec::new();
+                let cache_bytes = kitt_inference::mla_cache::MlaCache::bytes_for(1,m.cfg.kv_rank,m.cfg.rope,engine.mla_precision())
+                    .and_then(|n| n.checked_mul(m.cfg.n_layer)).context("MLA cache row size overflow")?;
+                say!("Youtu MLA host latent cache: {cache_bytes} bytes/token");
+                for &n in &pp {
+                    let ids = prose(&tok, n)?;
+                    let (mut p, mut d) = (Vec::new(), Vec::new());
+                    for _ in 0..reps {
+                        let mut st = m.new_state(engine.ctx)?;
+                        let t = Instant::now();
+                        let mut l = kitt_inference::mla_chat::prefill(&m, &mut st, &ids)?;
+                        p.push(n as f64 / t.elapsed().as_secs_f64());
+                        let t = Instant::now();
+                        // Synthetic benchmark runs exactly tg forwards, ignoring EOS;
+                        // chat/generate still stop at EOS.
+                        for _ in 0..tg { l = m.forward(ops::argmax(&l) as u32, &mut st)?; }
+                        d.push(tg as f64 / t.elapsed().as_secs_f64());
+                    }
+                    let (prefill, decode) = (Stat::of(&p), Stat::of(&d));
+                    println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s", prefill.text(), decode.text());
+                    results.push(BenchResult { pp:n, prefill, decode, bytes_per_token:0, decode_median:0.0 });
+                }
+                let dev = m.matrix_device();
+                let meta = BenchMeta { backend:dev.as_ref().map_or("cpu", |d| d.0), backend_arg:engine.backend.as_deref(), device:if dev.is_some() { &engine.device } else { &[] }, model:&model, ctx:engine.ctx, chunk:m.prefill_chunk(), kv:engine.cpu_kv.as_deref().unwrap_or("f32"), mtp:0, tg, reps };
                 return write_bench_json(json_out,&meta,&results,None);
             }
             if let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) {
@@ -3815,6 +3949,15 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 println!("check: nemotron_h_moe ok: {} layers, {} tokens, {} tensors", m.cfg.n_layer, m.cfg.n_vocab, g.tensors.len());
                 return Ok(());
             }
+            if kitt_inference::mla_chat::is_arch(&g) {
+                anyhow::ensure!(backend.is_none(), "Youtu MLA check supports CPU only");
+                let m = kitt_inference::mla_model::MlaModel::load(&g)?;
+                let tok = Tokenizer::from_gguf(&g)?;
+                anyhow::ensure!(tok.vocab_size() == m.cfg.n_vocab, "Youtu MLA tokenizer/vocabulary mismatch");
+                kitt_inference::mla_chat::compile_template(&g)?;
+                println!("check: deepseek2 (Youtu) ok: {} layers, {} tokens, {} tensors", m.cfg.n_layer, m.cfg.n_vocab, g.tensors.len());
+                return Ok(());
+            }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(kitt_inference::inkling2::is_arch) {
                 let m = kitt_inference::inkling2::forward::Inkling2Model::new(&g)?;
                 println!("check: inkling2 ok: {} layers ({} layer runs a token), {} experts ({} used), {} tensors, every tensor of the forward is present", m.cfg.n_layer, m.cfg.n_slot(), m.cfg.n_expert, m.cfg.n_used, g.tensors.len());
@@ -3928,6 +4071,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let tok = Tokenizer::from_gguf(&g)?;
                 let j = kitt_inference::nemotron_chat::compile_template(&g)?;
                 return kitt_inference::nemotron_chat::chat(&m, &tok, &j, system, engine.ctx, n, think, engine.preserve_thinking, engine.sampler());
+            }
+            if kitt_inference::mla_chat::is_arch(&g) {
+                anyhow::ensure!(image.is_empty() && video.is_none(), "Youtu MLA is text-only");
+                let m = engine.mla_model(&g)?;
+                let tok = Tokenizer::from_gguf(&g)?;
+                let j = kitt_inference::mla_chat::compile_template(&g)?;
+                return kitt_inference::mla_chat::chat(&m, &tok, &j, system, engine.ctx, n, think, engine.preserve_thinking, engine.sampler());
             }
             let (tpl, jinja) = template(&g, &engine)?;
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
@@ -6236,6 +6386,7 @@ fn room(e: &Engine, used: usize, n: usize) -> usize { n.min(e.ctx.saturating_sub
 /// `--chat-template` or `--jinja` asks for one.
 fn template(g: &Gguf, e: &Engine) -> anyhow::Result<(Template, Option<Jinja>)> {
     if kitt_inference::nemotron_chat::is_arch(g) { return Ok((Template::Xml, Some(kitt_inference::nemotron_chat::compile_template(g)?))); }
+    if kitt_inference::mla_chat::is_arch(g) { return Ok((Template::Json { reasoning: true, hybrid: true }, Some(kitt_inference::mla_chat::compile_template(g)?))); }
     let own = g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str());
     let t = Template::detect(own);
     let muse = g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("muse-glimmer");
@@ -7086,6 +7237,8 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     let _own = kitt_inference::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
     let (aux_g, m);
     let mut nemotron_device = None;
+    let mut mla_layers = 0;
+    let mut mla_gpu_layers = 0;
     let mut r = if _own.is_some() {
         aux_g = None;
         let mmproj = engine.mmproj_for(model);
@@ -7095,6 +7248,16 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
                 nemotron_device = m.matrix_device();
                 kitt_inference::nemotron_chat::serve(m, &tok, &name, kitt_inference::nemotron_chat::compile_template(&g)?, engine.ctx,
                     engine.sampler(), engine.think_default, engine.preserve_thinking)?
+            }
+            kitt_inference::mla_chat::ARCH => {
+                let m = engine.mla_model(&g)?;
+                nemotron_device = m.matrix_device();
+                mla_layers = m.cfg.n_layer;
+                let (handler, gpu_layers) = kitt_inference::mla_chat::serve(m, &tok, &name, kitt_inference::mla_chat::compile_template(&g)?, engine.ctx,
+                    engine.sampler(), engine.think_default, engine.preserve_thinking)?;
+                mla_gpu_layers = gpu_layers;
+                say!("Youtu MLA latent cache: {} host layers, {} CUDA mirrors", mla_layers, mla_gpu_layers);
+                handler
             }
             "gemma4" => kitt_inference::gemma4::serve(&g, &tok, &name, mmproj.as_deref())?,
             "glm5-next" => kitt_inference::glm::serve(&g, &tok, &name)?,
@@ -7136,12 +7299,13 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         let mut st = s.stats.lock().unwrap();
         (st.backend, st.device, st.ctx, st.slots) = match &r {
             Runner::Gpu(g) => (g.gpu.name().into(), g.parts().map(|p| p.gpu.device()).collect::<Vec<_>>().join(" + "), engine.ctx, g.slots()),
-            Runner::Own(_) if arch == kitt_inference::nemotron_chat::ARCH => { let d = nemotron_device.as_ref(); (d.map_or("cpu", |d| d.0).into(), d.map(|d| d.1.clone()).unwrap_or_default(), engine.ctx, 1) },
+            Runner::Own(_) if matches!(arch, kitt_inference::nemotron_chat::ARCH | kitt_inference::mla_chat::ARCH) => { let d = nemotron_device.as_ref(); (d.map_or("cpu", |d| d.0).into(), d.map(|d| d.1.clone()).unwrap_or_default(), engine.ctx, 1) },
             Runner::Own(_) => { let d = kitt_inference::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), kitt_inference::ctx_limit(st.ctx_train.unwrap_or(0) as usize), 1) }
             Runner::Cpu(m, _) => { let d = m.matrix_device(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), engine.ctx, 1) },
             _ => ("cpu".into(), String::new(), engine.ctx, 1),
         };
         st.memory_placement = match &r {
+            Runner::Own(_) if arch == kitt_inference::mla_chat::ARCH => Some(serve::MemoryPlacement { local_kv_host_layers:mla_layers, local_kv_gpu_layers:mla_gpu_layers, pinned_host_kv_bytes:None, mapped_weight_bytes:0 }),
             Runner::Own(_) if arch == kitt_inference::nemotron_chat::ARCH => Some(serve::MemoryPlacement { local_kv_host_layers:6, local_kv_gpu_layers:0, pinned_host_kv_bytes:None, mapped_weight_bytes:0 }),
             Runner::Gpu(g) => {
                 let (host, total, pinned, weights) = g.parts().fold((0usize, 0usize, 0usize, 0usize), |(host, total, pinned, weights), p| {
@@ -7159,7 +7323,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         st.own = matches!(r, Runner::Own(_));
         st.oecp_arch = Some(arch.to_owned());
         st.oecp_tokenizer = serve::oecp::tokenizer_descriptor(&tok);
-        st.model_fingerprint = Some(semantic_model_fingerprint(&g, aux_g.as_ref(), if st.own { Template::Xml } else { tpl }, jinja.is_some(), &engine, st.ctx, st.slots, st.own));
+        st.model_fingerprint = Some(semantic_model_fingerprint(&g, aux_g.as_ref(), if st.own && arch != kitt_inference::mla_chat::ARCH { Template::Xml } else { tpl }, jinja.is_some(), &engine, st.ctx, st.slots, st.own));
         if !st.own && st.ctx > 0 && engine.prompt_cache.is_none() && s.slot_dir.is_none() {
             let mut epoch = [0; 24];
             getrandom::getrandom(&mut epoch).map_err(|err| anyhow::anyhow!("cannot establish model epoch: {err}"))?;
@@ -7168,7 +7332,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         gpu_stats(&r, &mut st);
         st.handoff = handoff;
     }
-    let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { tpl }, jinja: jinja.as_ref(), name: name.clone(), path: model.to_path_buf() };
+    let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() && arch != kitt_inference::mla_chat::ARCH { Template::Xml } else { tpl }, jinja: jinja.as_ref(), name: name.clone(), path: model.to_path_buf() };
     // The Raon GGUF's steering levels, with the default RaonConfig uses when it names none (src/raon/mod.rs:115).
     let raon_names: Option<Vec<String>> = (arch == kitt_inference::raon::ARCH && g.meta.contains_key("raon1.reasoning_effort.alpha")).then(|| {
         g.meta.get("raon1.reasoning_effort.names")
@@ -7577,6 +7741,9 @@ fn semantic_model_fingerprint(
     ).as_bytes());
     if g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("ouro") {
         h.update(b"ouro-cpu-kv/");
+        h.update(engine.cpu_kv.as_deref().unwrap_or("f32").as_bytes());
+    } else if kitt_inference::mla_chat::is_arch(g) {
+        h.update(b"youtu-mla-kv/");
         h.update(engine.cpu_kv.as_deref().unwrap_or("f32").as_bytes());
     }
     format!("sha256:{}", h.finish_hex())

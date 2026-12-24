@@ -20,3 +20,6 @@ ouro-1.4b	BrandeisPatrick/Ouro-1.4B-GGUF	7f177b067b0bfd2db2b777c0005120b24a9b7f3
 nemotron-cascade3-q2	netprojects/Nemotron-Labs-Cascade-3-30B-A3B-GGUF	43f4c8cdeef43868b13768e6d35d8954799f669f	Nemotron-Labs-Cascade-3-30B-A3B-LayerFit-Q2_0.gguf	9715461248	8cfd526dff05fc92827df6ac136c36b5b8e9569e6f0e1a4601b4c183b2a51c8d
 nemotron-cascade3-q2m	netprojects/Nemotron-Labs-Cascade-3-30B-A3B-GGUF	43f4c8cdeef43868b13768e6d35d8954799f669f	Nemotron-Labs-Cascade-3-30B-A3B-LayerFit-Q2_0_M.gguf	13846293632	2ebc3e3cca04629db838d638517a73b2e1b05ed1f24bed8c40736a16e0e1e23d
 nemotron-cascade3-iq4	netprojects/Nemotron-Labs-Cascade-3-30B-A3B-GGUF	43f4c8cdeef43868b13768e6d35d8954799f669f	Nemotron-Labs-Cascade-3-30B-A3B-LayerFit-IQ4_NL.gguf	17977126016	02d520299dabb410b0089d92e8084069d90b4feddde4258536719d7906adf424
+youtu-2b-q8	tencent/Youtu-LLM-2B	4465ef1752434c10be07a245a35e994dea2f82c6	Youtu-LLM-2B-Q8_0.gguf	2089462528	621a3484fa5da1615dd0c65d4b091b32db09eb69ca94c3b61da1b38a894a76a0
+youtu-2b-q4	mradermacher/Youtu-LLM-2B-GGUF	7ed9dd15ff15523ac42e0d5ad33e23e4a6c54318	Youtu-LLM-2B.Q4_K_M.gguf	1232600224	0dc5a0a2111d0698d553c51b78df501d74081ea8cf623523627253fb84490301
+youtu-2b-f16	tencent/Youtu-LLM-2B	4465ef1752434c10be07a245a35e994dea2f82c6	Youtu-LLM-2B-F16.gguf	3928238848	332fe8e6f8254e5e9c9b2590a8adb0075c744e78c2af51d94cd85396e38d3ac2

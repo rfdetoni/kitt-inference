@@ -1436,7 +1436,7 @@ impl Stats {
             return Vec::new();
         }
         let mut caps = vec!["sse", "full_chat"];
-        if self.own && self.oecp_arch.as_deref() == Some(crate::nemotron_chat::ARCH) {
+        if self.own && matches!(self.oecp_arch.as_deref(), Some(crate::nemotron_chat::ARCH | crate::mla_chat::ARCH)) {
             caps.extend(["grammar", "json_schema", "thinking"]);
         } else if !self.own {
             match self.oecp_arch.as_deref() {

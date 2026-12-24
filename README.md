@@ -80,6 +80,11 @@ State, cache, and data use separate KITT Inference directories. Existing Rusting
 
 See [adaptive speculation, cache, OECP discovery and performance validation](docs/NEURALSPLICE.md). Hardware-specific results require a measured reference run.
 
+### Version 0.2.11
+
+- Native Youtu-LLM-2B dense MLA, exact GGUF geometry, tokenizer/template, absorbed key projection and one latent row per token. Host F32/F16/Q8, prefix reuse, RAM-aware auto context, experimental CUDA hybrid and F16 cache mirror. See [Youtu MLA qualification](docs/YOUTU_MLA.md).
+- Pinned official Q8 and community Q4 weights; no new dependencies. Host-verified API microtask panel and native benchmark.
+
 ### Version 0.2.10
 
 - Native Nemotron-H Cascade-3 (30B/A3B) reference path: Mamba-2 recurrent state, ReLU-squared routed and shared experts, and NoPE attention. GGUF geometry, tokenizer and model-specific chat template validated separately; see [qualification notes](docs/NEMOTRON_CASCADE3.md).
