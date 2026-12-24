@@ -1133,6 +1133,7 @@ impl Jinja {
             ("enable_thinking".into(), Json::Bool(think)),
             ("preserve_thinking".into(), Json::Bool(preserve)),
         ];
+        if self.name.starts_with("Nemotron GGUF") { ctx.push(("truncate_history_thinking".into(), Json::Bool(!preserve))); }
         if !tools.is_empty() { ctx.push(("tools".into(), Json::Arr(tools.to_vec()))); }
         if let Some(e) = effort { ctx.push(("reasoning_effort".into(), s(e))); }
         let template = self.flat_muse.as_deref().filter(|_| crate::muse::flat_tools(tools)).unwrap_or(&self.name);

@@ -717,6 +717,9 @@ impl Engine {
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
             defer_preload,
         })?;
+        if kitt_inference::nemotron_chat::is_arch(&g) {
+            self.nemotron_options(&g)?;
+        }
         if self.ctx == 0 {
             let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
             anyhow::ensure!(!kitt_inference::config::OWN_ARCHS.contains(&arch),
@@ -748,6 +751,68 @@ impl Engine {
             if let Some(n) = self.worker_threads(&cal, true) { global_pool(n); }
         }
         Ok(g)
+    }
+
+    /// Nemotron's recurrence is CPU-resident and not interchangeable with Qwen DeltaNet.
+    fn nemotron_options(&mut self, g: &Gguf) -> anyhow::Result<()> {
+        if self.gpu {
+            anyhow::ensure!(self.backend.as_deref() == Some("cuda") && self.device.len() == 1
+                && std::env::var("KITT_INFERENCE_EXPERIMENTAL_NEMOTRON_CUDA").as_deref() == Ok("1"),
+                "Nemotron GPU is experimental: explicitly select --backend cuda --gpu and KITT_INFERENCE_EXPERIMENTAL_NEMOTRON_CUDA=1");
+        }
+        // Non-server commands leave the CLI's skipped parallel field at zero.
+        // They still execute exactly one serial sequence.
+        if self.parallel == 0 { self.parallel = 1; }
+        anyhow::ensure!(self.parallel == 1 && self.rpc.is_empty() && self.prompt_cache.is_none()
+            && self.aux_model_path().is_none() && self.mtp.unwrap_or(0) == 0 && self.spec_type == "none"
+            && self.ple.is_none() && self.lora.is_empty() && self.mmproj.is_none() && self.cpu_kv.is_none()
+            && self.kv == "f16" && self.k.is_none() && self.v.is_none()
+            && self.thinking_budget == 0 && self.think_temp.is_none() && self.answer_temp.is_none()
+            && self.chat_template.is_none() && !self.jinja && !self.arena && !self.pin && self.split.is_none(),
+            "Nemotron requires single-slot native CPU, embedded template, no drafts, persisted state, vision, alternate KV or forced thinking");
+        let cfg = kitt_inference::nemotron::NemotronConfig::from_gguf(g)?;
+        let margin = (self.ram_margin as u64).saturating_mul(1 << 20);
+        let budget = memory::available_ram().map(|n| n.saturating_sub(margin))
+            .into_iter().chain(self.ram_cap()).min();
+        // The immutable mmap is reclaimable; reserve common tensors and
+        // twice the active routed expert working set, not the entire file.
+        // This bounds RAM without claiming inactive experts are resident.
+        let reserve = g.tensors.values().try_fold(512u64 << 20, |sum, t| -> anyhow::Result<u64> {
+            let ty = kitt_inference::quant::GgmlType::from_u32(t.ty)?;
+            let cols = *t.dims.first().context("missing tensor dimensions")?;
+            let rows = t.dims[1..].iter().try_fold(1u64, |a, &b| a.checked_mul(b)).context("tensor dimensions overflow")?;
+            anyhow::ensure!(cols % ty.block_elems() as u64 == 0, "invalid tensor quantization");
+            let bytes = (ty.row_bytes(cols) as u64).checked_mul(rows).context("tensor byte size overflow")?;
+            let charge = if t.name.ends_with("ffn_up_exps.weight") || t.name.ends_with("ffn_down_exps.weight") {
+                bytes.div_ceil(cfg.n_expert as u64).checked_mul((2*cfg.n_used) as u64).context("expert budget overflow")?
+            } else { bytes };
+            sum.checked_add(charge).context("Nemotron working set overflow")
+        })?;
+        let fits = |ctx| cfg.ram_estimate(ctx).and_then(|n| (n as u64).checked_add(reserve))
+            .is_some_and(|required| budget.is_none_or(|room| required <= room));
+        if self.ctx == 0 {
+            anyhow::ensure!(budget.is_some(), "cannot measure RAM for Nemotron --ctx auto");
+            self.ctx = kitt_inference::auto_context::largest_fitting(cfg.n_ctx, fits)
+                .context("Nemotron weights and recurrent state do not fit measured RAM")?;
+        }
+        anyhow::ensure!(self.ctx > 0 && self.ctx <= cfg.n_ctx && fits(self.ctx), "Nemotron --ctx {} exceeds trained or available RAM limit", self.ctx);
+        if let Some(n) = self.threads { global_pool(n); }
+        say!("Nemotron context: {} tokens (host recurrent state, mmap working set {} MiB, inactive experts pageable)", self.ctx, reserve >> 20);
+        Ok(())
+    }
+
+    fn nemotron_model<'a>(&self, g: &'a Gguf) -> anyhow::Result<kitt_inference::nemotron::NemotronModel<'a>> {
+        let mut model = kitt_inference::nemotron::NemotronModel::load(g)?;
+        if self.fast_cpu { model.enable_fast_cpu(); }
+        if self.gpu {
+            let dev = backend::open(Some("cuda"), self.device[0])?;
+            anyhow::ensure!(dev.name() == "cuda", "Nemotron experimental offload requires CUDA");
+            let margins = vram_margins(&self.margin_spec(), &self.device)?.into_iter().map(|m| m.max(512).saturating_mul(1 << 20)).collect::<Vec<_>>();
+            let bytes = model.enable_matrix_offload(vec![dev], &margins)?;
+            anyhow::ensure!(bytes > 0, "Nemotron no matrices fit device margin");
+            say!("Nemotron experimental matrix offload: {} MiB on CUDA; recurrent and KV state stay in RAM", bytes >> 20);
+        }
+        Ok(model)
     }
 
     fn worker_threads(&self, cal: &serde_json::Value, memory_bound: bool) -> Option<usize> {
@@ -871,6 +936,7 @@ impl Engine {
         restore_calib_env();
         // The header only: a full open maps the other shards and `--ple` and says so, and `open_model` says it again.
         let Some(arch) = Gguf::arch(model) else { return };
+        if arch == kitt_inference::nemotron_chat::ARCH { return; }
         if !kitt_inference::config::OWN_ARCHS.contains(&arch.as_str()) { return; }
         // A CPU-only DeepSeek run has no GPU chunk to calibrate. Avoid opening a device
         // and compiling its kernels just to look for a calibration file.
@@ -1495,7 +1561,7 @@ impl Engine {
     fn take_sampling(&mut self, g: &Gguf) {
         self.sampling = kitt_inference::sampling::Sampling::from_meta(&g.meta);
         let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
-        if kitt_inference::config::OWN_ARCHS.contains(&arch) && !kitt_inference::inkling2::is_arch(arch) { return; }
+        if kitt_inference::config::OWN_ARCHS.contains(&arch) && !kitt_inference::inkling2::is_arch(arch) && arch != kitt_inference::nemotron_chat::ARCH { return; }
         if let Some(line) = self.sampling.describe() { say!("{line}"); }
         if let Some(line) = self.sampling_flags().resolve(&self.sampling).warning { kitt_inference::detail!("{line}"); }
     }
@@ -3217,7 +3283,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Info { model } => {
             let g = Gguf::open(&model)?;
-            println!("{:#?}", ModelConfig::from_gguf(&g)?);
+            if kitt_inference::nemotron_chat::is_arch(&g) { println!("{:#?}", kitt_inference::nemotron::NemotronConfig::from_gguf(&g)?); } else { println!("{:#?}", ModelConfig::from_gguf(&g)?); }
             let mut hist = BTreeMap::<String, usize>::new();
             for t in g.tensors.values() {
                 let name = GgmlType::from_u32(t.ty).map(|ty| ty.name().to_string()).unwrap_or(format!("type{}", t.ty));
@@ -3248,6 +3314,21 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             request.validate(engine.ctx, usize::MAX)?;
             let g = engine.open_model(&model)?;
             let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
+            if kitt_inference::nemotron_chat::is_arch(&g) {
+                anyhow::ensure!(!engine.gpu && !engine.fast_cpu && !handoff_layout_fingerprint, "Nemotron reference requires exact CPU and no handoff");
+                let m = engine.nemotron_model(&g)?;
+                let tok = Tokenizer::from_gguf(&g)?;
+                let vocab = m.cfg.n_vocab;
+                anyhow::ensure!(tok.vocab_size() == vocab, "reference tokenizer/model vocabulary mismatch");
+                request.validate(engine.ctx,vocab)?;
+                let mut state = m.new_state(engine.ctx)?;
+                let output = reference::generate(&request,vocab,&tok.eos_ids(),|token| m.forward(token,&mut state))?;
+                if let Some(path) = expect { reference::require_parity(&output,&reference::read_bounded(std::fs::File::open(path)?)?)?; }
+                println!("{}",json!({"schema":"kitt-reference/1","engine_version":env!("CARGO_PKG_VERSION"),"backend":"cpu","context":engine.ctx,
+                    "prompt_tokens":request.prompt.len(),"cached_tokens":0,"cpu_kv":"f32","handoff_layout_fingerprint":null,
+                    "temperature":0,"drafts":false,"token_ids":output.token_ids,"finish_reason":output.finish_reason,"eos_token_ids":tok.eos_ids()}));
+                return Ok(());
+            }
             anyhow::ensure!(!kitt_inference::config::OWN_ARCHS.contains(&arch),
                 "reference is not implemented for this model architecture");
             let m = engine.load_inference_model(&g, None)?;
@@ -3291,6 +3372,23 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let (prompt, cont) = (ids("prompt")?, ids("continuation")?);
             anyhow::ensure!(!prompt.is_empty() && !cont.is_empty(), "empty prompt or continuation");
             let g = engine.open_model(&model)?;
+            if kitt_inference::nemotron_chat::is_arch(&g) {
+                let m = engine.nemotron_model(&g)?;
+                anyhow::ensure!(prompt.len().checked_add(cont.len()).is_some_and(|n| n <= engine.ctx), "score exceeds context");
+                anyhow::ensure!(prompt.iter().chain(&cont).all(|&id| (id as usize) < m.cfg.n_vocab), "token id outside vocabulary");
+                let mut state = m.new_state(engine.ctx)?;
+                let (mut argmax, mut top5) = (Vec::new(),Vec::new());
+                let mut logits = kitt_inference::nemotron_chat::prefill(&m,&mut state,&prompt)?;
+                for i in 0..cont.len() {
+                    if i > 0 { logits = m.forward(cont[i-1], &mut state)?; }
+                    let max = logits.iter().fold(f32::NEG_INFINITY, |a,&b| a.max(b));
+                    let lse = max + logits.iter().map(|x| (x-max).exp()).sum::<f32>().ln();
+                    argmax.push(ops::argmax(&logits));
+                    top5.push(ops::top_k(&logits,5).into_iter().map(|j| (j,logits[j]-lse)).collect::<Vec<_>>());
+                }
+                println!("{}",json!({"argmax":argmax,"top5":top5}));
+                return Ok(());
+            }
             // Kolibri and Inkling 2 have their own forwards: the continuation goes in a token at a time.
             macro_rules! score_tokenwise { ($chat:path, $model:path) => {{
                 use $chat as chat; use $model as Fwd;
@@ -3344,6 +3442,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.take_sampling(&g);
             engine.own_reserve(&g);
             engine.own_warn(&g);
+            if kitt_inference::nemotron_chat::is_arch(&g) {
+                anyhow::ensure!(image.is_empty() && video.is_none(), "Nemotron is text-only");
+                let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let m = engine.nemotron_model(&g)?;
+                return kitt_inference::nemotron_chat::generate(&m, &Tokenizer::from_gguf(&g)?, &prompt, engine.ctx, n, engine.sampler());
+            }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 anyhow::ensure!(video.is_none(), "--video is not supported for gemma4");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
@@ -3535,6 +3639,31 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let g = engine.open_model(&model)?;
             engine.own_warn(&g);
             engine.ctx = engine.ctx.max(pp.iter().max().unwrap_or(&0) + tg);
+            if kitt_inference::nemotron_chat::is_arch(&g) {
+                engine.nemotron_options(&g)?;
+                let m = engine.nemotron_model(&g)?;
+                let tok = Tokenizer::from_gguf(&g)?;
+                let mut results = Vec::new();
+                for &n in &pp {
+                    let ids = prose(&tok, n)?;
+                    let (mut p, mut d) = (Vec::new(), Vec::new());
+                    for _ in 0..reps {
+                        let mut st = m.new_state(engine.ctx)?;
+                        let t = Instant::now();
+                        let l = kitt_inference::nemotron_chat::prefill(&m, &mut st, &ids)?;
+                        p.push(n as f64 / t.elapsed().as_secs_f64());
+                        let t = Instant::now();
+                        let k = kitt_inference::nemotron_chat::decode(&m, &mut st, &tok, l, tg, &mut Sampler::greedy(), |_| Ok(false))?.0;
+                        d.push(k as f64 / t.elapsed().as_secs_f64());
+                    }
+                    let (prefill, decode) = (Stat::of(&p), Stat::of(&d));
+                    println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s", prefill.text(), decode.text());
+                    results.push(BenchResult { pp:n, prefill, decode, bytes_per_token:0, decode_median:0.0 });
+                }
+                let dev = m.matrix_device();
+                let meta = BenchMeta { backend:dev.as_ref().map_or("cpu", |d| d.0), backend_arg:engine.backend.as_deref(), device:if dev.is_some() { &engine.device } else { &[] }, model:&model, ctx:engine.ctx, chunk:1, kv:"f32", mtp:0, tg, reps };
+                return write_bench_json(json_out,&meta,&results,None);
+            }
             if let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) {
                 if arch == "deepseek41" || arch == "glm5-next" || arch == "gemma4" || arch == kitt_inference::hy4::ARCH || arch == kitt_inference::kolibri::ARCH || arch == kitt_inference::gigachat4::ARCH || arch == kitt_inference::raon::ARCH || kitt_inference::inkling2::is_arch(arch) {
                     engine.ds_env()?;
@@ -3677,6 +3806,15 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Check { model, backend, device } => {
             let g = Gguf::open(&model)?;
+            if kitt_inference::nemotron_chat::is_arch(&g) {
+                anyhow::ensure!(backend.is_none(), "Nemotron check supports CPU only");
+                let m = kitt_inference::nemotron::NemotronModel::load(&g)?;
+                let tok = Tokenizer::from_gguf(&g)?;
+                anyhow::ensure!(tok.vocab_size() == m.cfg.n_vocab, "Nemotron tokenizer/vocabulary mismatch");
+                kitt_inference::nemotron_chat::compile_template(&g)?;
+                println!("check: nemotron_h_moe ok: {} layers, {} tokens, {} tensors", m.cfg.n_layer, m.cfg.n_vocab, g.tensors.len());
+                return Ok(());
+            }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(kitt_inference::inkling2::is_arch) {
                 let m = kitt_inference::inkling2::forward::Inkling2Model::new(&g)?;
                 println!("check: inkling2 ok: {} layers ({} layer runs a token), {} experts ({} used), {} tensors, every tensor of the forward is present", m.cfg.n_layer, m.cfg.n_slot(), m.cfg.n_expert, m.cfg.n_used, g.tensors.len());
@@ -3784,6 +3922,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.take_sampling(&g);
             engine.own_reserve(&g);
             engine.own_warn(&g);
+            if kitt_inference::nemotron_chat::is_arch(&g) {
+                anyhow::ensure!(image.is_empty() && video.is_none(), "Nemotron is text-only");
+                let m = engine.nemotron_model(&g)?;
+                let tok = Tokenizer::from_gguf(&g)?;
+                let j = kitt_inference::nemotron_chat::compile_template(&g)?;
+                return kitt_inference::nemotron_chat::chat(&m, &tok, &j, system, engine.ctx, n, think, engine.preserve_thinking, engine.sampler());
+            }
             let (tpl, jinja) = template(&g, &engine)?;
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 anyhow::ensure!(video.is_none(), "--video is not supported for gemma4");
@@ -4338,7 +4483,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                                 "backend": loaded.then_some(state.backend.as_str()), "device": loaded.then_some(state.device.as_str()),
                                 "memory_placement": if loaded { state.memory_placement } else { None },
                                 "context_window": if loaded { state.slot_list.iter().map(|slot| slot.n_ctx).min().or(Some(state.ctx)).filter(|&n| n > 0) } else { None },
-                                "kitt_state_handoff": if loaded { state.handoff.as_ref() } else { None }, "session_protocols": if loaded { vec!["kitt-session/1"] } else { Vec::new() }, "session_limits": serve::sessions::limits(), "capabilities": state.inference_capabilities(),
+                                "kitt_state_handoff": if loaded { state.handoff.as_ref() } else { None }, "session_protocols": if loaded && state.session_epoch.is_some() { vec!["kitt-session/1"] } else { Vec::new() }, "session_limits": serve::sessions::limits(), "capabilities": state.inference_capabilities(),
                                 "role": "model", "model_alias": state.model, "total_slots": state.slots.max(1),
                                 "default_generation_settings": {"n_ctx": state.ctx, "params": {}}, "n_ctx_train": state.ctx_train,
                                 "build_info": concat!("kitt-inference ", env!("CARGO_PKG_VERSION")), "build_revision": option_env!("KITT_INFERENCE_BUILD_REVISION"),
@@ -6090,6 +6235,7 @@ fn room(e: &Engine, used: usize, n: usize) -> usize { n.min(e.ctx.saturating_sub
 /// The model's template family (tool calls, thinking), and the Jinja template that builds the prompt when
 /// `--chat-template` or `--jinja` asks for one.
 fn template(g: &Gguf, e: &Engine) -> anyhow::Result<(Template, Option<Jinja>)> {
+    if kitt_inference::nemotron_chat::is_arch(g) { return Ok((Template::Xml, Some(kitt_inference::nemotron_chat::compile_template(g)?))); }
     let own = g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str());
     let t = Template::detect(own);
     let muse = g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("muse-glimmer");
@@ -6939,10 +7085,17 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     // Declared before the model, so it is dropped after it.
     let _own = kitt_inference::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
     let (aux_g, m);
+    let mut nemotron_device = None;
     let mut r = if _own.is_some() {
         aux_g = None;
         let mmproj = engine.mmproj_for(model);
         Runner::Own(match arch {
+            kitt_inference::nemotron_chat::ARCH => {
+                let m = engine.nemotron_model(&g)?;
+                nemotron_device = m.matrix_device();
+                kitt_inference::nemotron_chat::serve(m, &tok, &name, kitt_inference::nemotron_chat::compile_template(&g)?, engine.ctx,
+                    engine.sampler(), engine.think_default, engine.preserve_thinking)?
+            }
             "gemma4" => kitt_inference::gemma4::serve(&g, &tok, &name, mmproj.as_deref())?,
             "glm5-next" => kitt_inference::glm::serve(&g, &tok, &name)?,
             "deepseek41" => { engine.ds_threads(); kitt_inference::deepseek::chat::serve_images(&g, &tok, &name, mmproj)? }
@@ -6983,11 +7136,13 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         let mut st = s.stats.lock().unwrap();
         (st.backend, st.device, st.ctx, st.slots) = match &r {
             Runner::Gpu(g) => (g.gpu.name().into(), g.parts().map(|p| p.gpu.device()).collect::<Vec<_>>().join(" + "), engine.ctx, g.slots()),
+            Runner::Own(_) if arch == kitt_inference::nemotron_chat::ARCH => { let d = nemotron_device.as_ref(); (d.map_or("cpu", |d| d.0).into(), d.map(|d| d.1.clone()).unwrap_or_default(), engine.ctx, 1) },
             Runner::Own(_) => { let d = kitt_inference::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), kitt_inference::ctx_limit(st.ctx_train.unwrap_or(0) as usize), 1) }
             Runner::Cpu(m, _) => { let d = m.matrix_device(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), engine.ctx, 1) },
             _ => ("cpu".into(), String::new(), engine.ctx, 1),
         };
         st.memory_placement = match &r {
+            Runner::Own(_) if arch == kitt_inference::nemotron_chat::ARCH => Some(serve::MemoryPlacement { local_kv_host_layers:6, local_kv_gpu_layers:0, pinned_host_kv_bytes:None, mapped_weight_bytes:0 }),
             Runner::Gpu(g) => {
                 let (host, total, pinned, weights) = g.parts().fold((0usize, 0usize, 0usize, 0usize), |(host, total, pinned, weights), p| {
                     let (h, t) = p.kv_placement_counts();
@@ -7932,7 +8087,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     }
                     Err(err) => {
                         say!("request: {err:#}");
-                        send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}))
+                        let error = json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}});
+                        if head_sent { Ok(write!(w, "data: {error}\n\n")?) } else { send(&mut w, "400 Bad Request", error) }
                     }
                 };
             }

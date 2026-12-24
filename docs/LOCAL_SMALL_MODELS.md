@@ -25,6 +25,8 @@ The exact checkpoint bytes, repository revision and LFS SHA-256 are recorded in 
 | minicpm5-moe | [MiniCPM5-15B-A2.5B-Q4_K_M.gguf](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF/blob/b88a7997e986940c7c55bb6f584ff73d2322ae66/MiniCPM5-15B-A2.5B-Q4_K_M.gguf) | 9.12 | minicpm5_moe; 15B total / 2.5B active, requires host memory |
 | sensenova-loop-9b | [SenseNova-Loop-9B-Q4_K_M.gguf](https://huggingface.co/sensenova/SenseNova-Loop-9B-GGUF/blob/921744aac9f0f2d4b55908b2e06def8056236867/SenseNova-Loop-9B-Q4_K_M.gguf) | 5.82 | sensenova_loop; existing, capacity unqualified |
 
+For larger MoE models with small active sets, the pinned Cascade-3 candidates (30B total / 3B active) are described in [NEMOTRON_CASCADE3.md](NEMOTRON_CASCADE3.md): 9.72 GB Q2_0, 13.85 GB mixed Q2_0_M and 17.98 GB IQ4_NL. They are not 3 GB models.
+
 Llama checkpoints use the [Llama 3.2 license](https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct/blob/main/LICENSE.txt); consult model-specific terms, particularly commercial conditions. Weights are not bundled with KITT.
 
 For constrained hardware, start with Qwen3.5 0.8B/2B, Qwen2.5-Coder 0.5B/1.5B, Llama 3.2 1B, Granite 1B MoE and Nanbeige. A MoE with small **active** count still needs storage for all experts. The existing Muse Glimmer model is a 30B family with 15.69 GB Q4 weights; it is not a 6 GB all-VRAM model.

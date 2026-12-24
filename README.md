@@ -80,6 +80,11 @@ State, cache, and data use separate KITT Inference directories. Existing Rusting
 
 See [adaptive speculation, cache, OECP discovery and performance validation](docs/NEURALSPLICE.md). Hardware-specific results require a measured reference run.
 
+### Version 0.2.10
+
+- Native Nemotron-H Cascade-3 (30B/A3B) reference path: Mamba-2 recurrent state, ReLU-squared routed and shared experts, and NoPE attention. GGUF geometry, tokenizer and model-specific chat template validated separately; see [qualification notes](docs/NEMOTRON_CASCADE3.md).
+- Model panel records three exact community GGUF revisions and checksums, including the 9.72 GB low-memory variant. Low active parameter count does not mean all weights fit into 6 GB VRAM.
+
 ### Version 0.2.9
 
 - Native fixed-depth CPU Ouro 1.4B: 24 shared physical blocks, 96 distinct logical K/V slots, four trained loops and the complete sandwich-normalization graph. Strict context/RAM checks, optional qualified F16 CPU cache (half the memory) and explicit unsupported GPU/adaptive-depth diagnostics. Pinned real-model tokenizer and F32 greedy/logit comparison against independent NumPy. See [Ouro qualification](docs/OURO_CANDIDATE.md).

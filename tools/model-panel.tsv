@@ -17,3 +17,6 @@ qwen3-4b-2507	unsloth/Qwen3-4B-Instruct-2507-GGUF	a06e946bb6b655725eafa393f4a974
 minicpm5-moe	openbmb/MiniCPM5-15B-A2.5B-GGUF	b88a7997e986940c7c55bb6f584ff73d2322ae66	MiniCPM5-15B-A2.5B-Q4_K_M.gguf	9115883936	658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523
 sensenova-loop-9b	sensenova/SenseNova-Loop-9B-GGUF	921744aac9f0f2d4b55908b2e06def8056236867	SenseNova-Loop-9B-Q4_K_M.gguf	5818631168	e3b64397ee6f0280004e7c7842df6a49135bdd1497c8bf13b1cf8aaa35fd7e80
 ouro-1.4b	BrandeisPatrick/Ouro-1.4B-GGUF	7f177b067b0bfd2db2b777c0005120b24a9b7f3c	Ouro-1.4B-Q4_K_M.gguf	895967072	5151e6a6c398e661f67f254be725700c27242461533ba4d8e4d13e33784fc3fe
+nemotron-cascade3-q2	netprojects/Nemotron-Labs-Cascade-3-30B-A3B-GGUF	43f4c8cdeef43868b13768e6d35d8954799f669f	Nemotron-Labs-Cascade-3-30B-A3B-LayerFit-Q2_0.gguf	9715461248	8cfd526dff05fc92827df6ac136c36b5b8e9569e6f0e1a4601b4c183b2a51c8d
+nemotron-cascade3-q2m	netprojects/Nemotron-Labs-Cascade-3-30B-A3B-GGUF	43f4c8cdeef43868b13768e6d35d8954799f669f	Nemotron-Labs-Cascade-3-30B-A3B-LayerFit-Q2_0_M.gguf	13846293632	2ebc3e3cca04629db838d638517a73b2e1b05ed1f24bed8c40736a16e0e1e23d
+nemotron-cascade3-iq4	netprojects/Nemotron-Labs-Cascade-3-30B-A3B-GGUF	43f4c8cdeef43868b13768e6d35d8954799f669f	Nemotron-Labs-Cascade-3-30B-A3B-LayerFit-IQ4_NL.gguf	17977126016	02d520299dabb410b0089d92e8084069d90b4feddde4258536719d7906adf424

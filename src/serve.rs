@@ -906,7 +906,7 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         },
     };
     Ok(ChatRequest { messages, tools, tool_calls, max_tokens, stream: v["stream"].as_bool().unwrap_or(false), include_usage, think, reasoning_effort, thinking_budget,
-        preserve_thinking: v["chat_template_kwargs"]["preserve_thinking"].as_bool(),
+        preserve_thinking: v["chat_template_kwargs"]["preserve_thinking"].as_bool().or_else(|| v["chat_template_kwargs"]["truncate_history_thinking"].as_bool().map(|truncate| !truncate)),
         temperature: num("temperature", |f| f >= 0.0, "a number >= 0")?, think_temperature: num("think_temperature", |f| f >= 0.0, "a number >= 0")?, answer_temperature: num("answer_temperature", |f| f >= 0.0, "a number >= 0")?, top_k: int("top_k", 0)?.map(|n| n as usize),
         top_p: num("top_p", |f| f > 0.0 && f <= 1.0, "a number in (0, 1]")?,
         min_p: num("min_p", |f| (0.0..=1.0).contains(&f), "a number in [0, 1]")?,
@@ -1436,7 +1436,9 @@ impl Stats {
             return Vec::new();
         }
         let mut caps = vec!["sse", "full_chat"];
-        if !self.own {
+        if self.own && self.oecp_arch.as_deref() == Some(crate::nemotron_chat::ARCH) {
+            caps.extend(["grammar", "json_schema", "thinking"]);
+        } else if !self.own {
             match self.oecp_arch.as_deref() {
                 Some("qwen3") => caps.extend(["grammar", "json_schema", "thinking"]),
                 Some("qwen2") => caps.extend(["grammar", "json_schema"]),
@@ -2037,6 +2039,15 @@ mod messages_tests {
         let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
         q.default_effort(None);
         assert_eq!((q.reasoning_effort, q.think), (None, None));
+    }
+
+    #[test]
+    fn truncate_history_thinking_alias_preserves_explicit_override() {
+        let req = |kw: serde_json::Value| super::chat_request(
+            &serde_json::to_vec(&serde_json::json!({"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":kw})).unwrap()).unwrap();
+        assert_eq!(req(serde_json::json!({"truncate_history_thinking":true})).preserve_thinking, Some(false));
+        assert_eq!(req(serde_json::json!({"truncate_history_thinking":false})).preserve_thinking, Some(true));
+        assert_eq!(req(serde_json::json!({"truncate_history_thinking":true,"preserve_thinking":true})).preserve_thinking, Some(true));
     }
 
     /// `--reasoning-effort` must not re-enable thinking on requests that disabled it (`enable_thinking: false`,
