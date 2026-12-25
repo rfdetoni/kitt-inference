@@ -116,6 +116,7 @@ impl Inkling2Config {
             loop_count,
             ctx: g.get(&k("context_length")).ok().and_then(|v| v.as_u64()).map(|x| x as usize).unwrap_or(262_144),
         };
+        ensure!(cfg.n_head > 0 && cfg.n_head_kv > 0 && cfg.head_dim > 0 && cfg.n_expert > 0 && (1..=cfg.n_expert).contains(&cfg.n_used), "invalid Inkling heads or expert count");
         ensure!(cfg.n_head % cfg.n_head_kv == 0, "head_count {} is not a multiple of head_count_kv {}", cfg.n_head, cfg.n_head_kv);
         ensure!(cfg.loop_end <= cfg.n_layer, "bad loop range");
         ensure!(cfg.n_conv >= 2 && cfg.block_size >= 1 && cfg.rel_extent >= 1 && cfg.n_swa >= 1, "bad shortconv, block or window size");
@@ -124,6 +125,45 @@ impl Inkling2Config {
         ensure!(cfg.qk_clip > 0.0, "attention.qk_clip must be positive (got {})", cfg.qk_clip);
         ensure!(g.meta.get(&k("loop.varying")).and_then(|v| v.as_u64()).unwrap_or(0) == 0, "loop.varying is not supported");
         Ok(cfg)
+    }
+
+    /// Conservative CPU working allocation for a text-only session. Every logical
+    /// visit keeps distinct KV and convolution state. SWA storage drops rows only
+    /// before a chunk reaches the 2*window threshold; it is not an ideal ring.
+    /// Count Vec growth, one saved turn, a temporary allocation during restore,
+    /// concurrent score rows, and residual/router/prefill scratch.
+    pub fn host_state_bytes(&self, ctx: usize, chunk: usize, threads: usize, q8: bool) -> Option<usize> {
+        if ctx == 0 || chunk == 0 || threads == 0 || self.n_head_kv == 0
+            || self.n_head % self.n_head_kv != 0 || self.head_dim == 0
+            || (q8 && !self.head_dim.is_multiple_of(32)) { return None; }
+        let core = self.loop_end.checked_sub(self.loop_start)?;
+        let repeats = self.loop_count.checked_sub(1)?;
+        let slots = self.n_layer.checked_add(core.checked_mul(repeats)?)?;
+        let n_swa = self.swa.iter().enumerate().try_fold(0usize, |sum, (i, &swa)| {
+            let count = if swa { if (self.loop_start..self.loop_end).contains(&i) { self.loop_count } else { 1 } } else { 0 };
+            sum.checked_add(count)
+        })?;
+        let n_full = slots.checked_sub(n_swa)?;
+        let chunk = chunk.min(ctx);
+        let row_units = if q8 { self.head_dim / 32 } else { self.head_dim };
+        let unit_bytes = if q8 { 36 } else { 2 };
+        let cache = |rows: usize| rows.checked_mul(row_units)?.checked_next_power_of_two()?.max(4)
+            .checked_mul(unit_bytes)?.checked_mul(self.n_head_kv)?.checked_mul(2);
+        let window_rows = ctx.min(self.n_swa.checked_mul(2)?.checked_add(chunk)?);
+        let full = cache(ctx)?.checked_mul(n_full)?;
+        let sliding = cache(window_rows)?.checked_mul(n_swa)?;
+        let hist = self.n_head_kv.checked_mul(self.head_dim)?.checked_add(self.n_embd)?
+            .checked_mul(2)?.checked_mul(self.n_conv.checked_sub(1)?)?.checked_mul(4)?.checked_mul(slots)?;
+        let saved = full.checked_add(sliding)?.checked_add(hist)?.checked_mul(3)?;
+        let active_heads = threads.min(chunk.checked_mul(self.n_head_kv)?);
+        let scores = self.n_head.checked_div(self.n_head_kv)?.checked_mul(active_heads)?.checked_mul(ctx)?.checked_mul(4)?;
+        let heads = self.n_head.checked_mul(self.head_dim.checked_add(self.n_rel)?)?;
+        let routed = self.n_used.checked_mul(self.n_ff_exp.checked_mul(3)?.checked_add(self.n_embd.checked_mul(3)?)?)?;
+        let residuals = self.n_embd.checked_mul(slots.checked_add(32)?)?;
+        let scratch = heads.checked_mul(8)?.checked_add(routed)?.checked_add(residuals)?
+            .checked_mul(chunk)?.checked_mul(4)?;
+        saved.checked_add(scores)?.checked_add(scratch)?.checked_add(self.n_vocab.checked_mul(16)?)?
+            .checked_add(ctx.checked_mul(24)?)
     }
 
     /// Layer runs per token: every pass of the core keeps its own attention rows and convolution state.

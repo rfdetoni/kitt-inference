@@ -10,6 +10,7 @@ use std::io::{BufRead, Write};
 #[derive(Clone, Debug)]
 pub struct Inkling2Opts {
     pub max_ctx: usize,
+    pub cpu_q8: bool,
     pub sampler: Sampler,
     pub thinking_budget: usize,
     pub think_default: bool,
@@ -22,6 +23,7 @@ impl Default for Inkling2Opts {
     fn default() -> Self {
         Self {
             max_ctx: 0,
+            cpu_q8: false,
             sampler: Sampler::greedy(),
             thinking_budget: 0,
             think_default: true,
@@ -37,10 +39,14 @@ impl Inkling2Opts {
     /// and `NgramDrafter`.
     pub fn build_model<'a>(&self, g: &'a Gguf, tok: &Tokenizer) -> anyhow::Result<Inkling2Model<'a>> {
         let dspark = match &self.draft_model {
-            Some(p) => Some(super::dspark::DsparkDrafter::open(p)?),
+            Some(p) => {
+                let draft = super::dspark::DsparkDrafter::open(p)?;
+                draft.validate_target(&super::Inkling2Config::from_gguf(g)?)?;
+                Some(draft)
+            },
             None => None,
         };
-        let mut m = Inkling2Model::new_with_ctx(g, self.max_ctx)?;
+        let mut m = Inkling2Model::new_with_cache(g, self.max_ctx, self.cpu_q8)?;
         m.dspark = dspark;
         // DSpark drafts 3 unless --spec-draft-n-max says otherwise (16 is its default): a `--spec-type` alone must not
         // lengthen them, 8-row verifies cost a bandwidth-bound iGPU more than the extra drafts return (#154).
@@ -227,6 +233,11 @@ pub fn parse_call(body: &str) -> Option<(String, String)> {
     Some((v["name"].as_str()?.to_string(), v.get("args").map_or("{}".into(), |a| a.to_string())))
 }
 
+/// A verified round may emit one bonus token in addition to accepted drafts.
+fn draft_cap(remaining_output: usize, room_after_anchor: usize) -> usize {
+    remaining_output.saturating_sub(1).min(room_after_anchor)
+}
+
 /// Decode up to `n` tokens with `Sampler`, optional `thinking_budget` (0 = unlimited), and `stops` (`Hold`).
 /// Returns `(tokens_generated, stopped_by_eos_or_stop_string)`.
 pub fn decode_with(
@@ -328,13 +339,12 @@ pub fn decode_with(
         if i < n {
             if let Some(t) = pending.pop_front() {
                 next = t;
-            } else if m.has_spec() && stops.is_empty() && smp.limit.is_none() {
-                let budget_cap = if part == Some(Part::Think) && thinking_budget > 0 {
-                    thinking_budget.saturating_sub(think_tokens)
-                } else {
-                    usize::MAX
-                };
-                let rem = (n - i).min(m.max_ctx.saturating_sub(m.toks.len() + 1)).min(budget_cap);
+            // A forced thinking close rewrites the current token stream.
+            // A speculative row could already commit its anchor or following
+            // tokens when that boundary is reached; use scalar decode until
+            // the verifier supports rollback at an arbitrary output boundary.
+            } else if m.has_spec() && stops.is_empty() && smp.limit.is_none() && thinking_budget == 0 {
+                let rem = draft_cap(n - i, m.max_ctx.saturating_sub(m.toks.len() + 1));
                 let batch = m.spec_step(next, rem, &eos, smp);
                 pending.extend(batch);
                 next = pending.pop_front().unwrap();
@@ -408,7 +418,7 @@ pub fn generate_image_opts(
             if let Some(t) = pending.pop_front() {
                 next = t;
             } else if m.has_spec() {
-                let rem = (max_gen - (i + 1)).min(m.max_ctx.saturating_sub(m.toks.len() + 1));
+                let rem = draft_cap(max_gen - (i + 1), m.max_ctx.saturating_sub(m.toks.len() + 1));
                 let batch = m.spec_step(next, rem, &eos, smp);
                 pending.extend(batch);
                 next = pending.pop_front().unwrap();
@@ -507,7 +517,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
     use serde_json::json;
     gpu_defaults();
     let mut m = opts.build_model(g, tok)?;
-    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
+    crate::serve::warm_up(tok, |ids| { m.prefill(&ids[..ids.len().min(m.max_ctx)]); m.reset(); })?;
     let projector = opts.mmproj.as_deref().map(crate::vision::VisionProjector::open).transpose()?;
     if let Some(p) = &projector { crate::vision::validate_projection(p.cfg(), m.cfg.n_embd)?; }
     // The images in the model's state and in the checkpoint, by hash of their source, in prompt order: a prefix is
@@ -672,4 +682,18 @@ fn template_and_calls() {
         render_with_effort(&[Msg::new("user", "hi")], &[], "0.7"),
         "<|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
     );
+}
+
+#[cfg(test)]
+mod draft_limit_tests {
+    use super::draft_cap;
+
+    #[test]
+    fn reserve_bonus_and_respect_context_limit() {
+        assert_eq!(draft_cap(0, 32), 0);
+        assert_eq!(draft_cap(1, 32), 0);
+        assert_eq!(draft_cap(2, 32), 1);
+        assert_eq!(draft_cap(10, 4), 4);
+        assert_eq!(draft_cap(10, 0), 0);
+    }
 }

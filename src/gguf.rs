@@ -473,7 +473,12 @@ impl Gguf {
         }
         let mut mmap = Map(Bytes::File(mmap), path.to_path_buf(), false);
         let mut c = Cur { b: &mmap.0, p: 0 };
-        if c.take(4)? != b"GGUF" { bail!("{}: not a GGUF file", path.display()); }
+        if c.take(4)? != b"GGUF" {
+            if c.b.starts_with(b"FERMV510") || c.b.starts_with(b"FV51MAC1") {
+                bail!("{}: Fermion Neutrino-2 weights are not GGUF; native V5.1 reconstruction is not supported. See docs/NEUTRINO2.md for the verified alternatives", path.display());
+            }
+            bail!("{}: not a GGUF file", path.display());
+        }
         let ver = c.u32()?;
         if !(2..=3).contains(&ver) { bail!("unsupported GGUF version {ver}"); }
         let (nt, nkv) = (c.u64()?, c.u64()?);
@@ -1738,5 +1743,23 @@ mod checkpoint_identity_tests {
         drop((ga, gb));
         std::fs::remove_file(a).unwrap();
         std::fs::remove_file(b).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod fermion_format_tests {
+    use super::*;
+
+    #[test]
+    fn native_fermion_headers_are_recognized_but_never_loaded_as_gguf() {
+        let path = std::env::temp_dir().join(format!("kitt-fermion-format-{}.weights", std::process::id()));
+        for magic in [b"FERMV510", b"FV51MAC1"] {
+            std::fs::write(&path, magic).unwrap();
+            let err = Gguf::head(&path).err().unwrap().to_string();
+            assert!(err.contains("native V5.1 reconstruction is not supported"), "{err}");
+        }
+        std::fs::write(&path, b"not-gguf").unwrap();
+        assert!(Gguf::head(&path).err().unwrap().to_string().contains("not a GGUF file"));
+        std::fs::remove_file(path).unwrap();
     }
 }

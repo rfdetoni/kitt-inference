@@ -1,0 +1,54 @@
+{
+  "schema": "kitt-inkling-gate/1",
+  "sha256": "4d3cab7e88016548136e13f7ec465db7fc49ab8cf9559a60f3daad1f3f15c9d5",
+  "rows": [
+    {
+      "text": "2 + 2 =",
+      "prompt": [
+        17,
+        196986,
+        220,
+        17,
+        196977
+      ],
+      "continuation": [
+        220,
+        20,
+        68014
+      ]
+    },
+    {
+      "text": "def add(a, b):",
+      "prompt": [
+        1719,
+        150563,
+        7,
+        64,
+        11,
+        149963,
+        8,
+        25
+      ],
+      "continuation": [
+        198,
+        149862,
+        150583
+      ]
+    },
+    {
+      "text": "A capital do Brasil \u00e9",
+      "prompt": [
+        32,
+        151451,
+        149906,
+        152479,
+        150005
+      ],
+      "continuation": [
+        149878,
+        156400,
+        149877
+      ]
+    }
+  ]
+}

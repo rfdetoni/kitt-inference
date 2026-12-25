@@ -278,7 +278,7 @@ struct Engine {
     /// cache types independently.
     #[arg(long, default_value = "f16", value_parser = parse_kv_arg)]
     kv: String,
-    /// Host KV precision: Ouro f32/f16; Youtu MLA f32/f16/q8. Default f32.
+    /// Host KV precision: Ouro f32/f16; Youtu MLA f32/f16/q8; CPU Inkling f16/q8. Defaults are architecture-specific.
     #[arg(long, value_parser = ["f32", "f16", "q8"])]
     cpu_kv: Option<String>,
     /// K cache type; overrides the K half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
@@ -723,13 +723,15 @@ impl Engine {
         if kitt_inference::nemotron_chat::is_arch(&g) {
             self.nemotron_options(&g)?;
         } else if kitt_inference::mla_chat::is_arch(&g) { self.mla_options(&g)?; }
+        let inkling = g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(kitt_inference::inkling2::is_arch);
+        if inkling && (self.ctx == 0 || self.cpu_kv.is_some()) { self.inkling_cpu_options(&g, path)?; }
         if self.ctx == 0 {
             let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
             anyhow::ensure!(!kitt_inference::config::OWN_ARCHS.contains(&arch),
                 "--ctx auto does not yet have a measured memory plan for {arch}; specify --ctx N");
         }
         let ouro = g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("ouro");
-        anyhow::ensure!(self.cpu_kv.is_none() || (ouro && !self.gpu && self.cpu_kv.as_deref() != Some("q8")) || kitt_inference::mla_chat::is_arch(&g), "--cpu-kv supports Ouro CPU (f32/f16) and Youtu MLA host cache (f32/f16/q8)");
+        anyhow::ensure!(self.cpu_kv.is_none() || (ouro && !self.gpu && self.cpu_kv.as_deref() != Some("q8")) || kitt_inference::mla_chat::is_arch(&g) || inkling, "--cpu-kv supports Ouro CPU (f32/f16), Youtu MLA (f32/f16/q8) and CPU Inkling (f16/q8)");
         if ouro {
             anyhow::ensure!(!self.gpu, "Ouro GPU execution is not qualified; use CPU");
             anyhow::ensure!(self.kv == "f16" && self.k.is_none() && self.v.is_none(),
@@ -877,6 +879,52 @@ impl Engine {
             say!("Youtu MLA experimental matrix offload: {} MiB on CUDA; latent cache keeps a host copy", bytes >> 20);
         }
         Ok(model)
+    }
+
+    fn inkling_cpu_options(&mut self, g: &Gguf, path: &Path) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.gpu && std::env::var("STRATA_DS_GPU").as_deref() == Ok("0"),
+            "Inkling --ctx auto / --cpu-kv currently require explicit CPU-only STRATA_DS_GPU=0");
+        anyhow::ensure!(self.cpu_kv.as_deref().is_none_or(|p| matches!(p, "f16" | "q8"))
+            && self.kv == "f16" && self.k.is_none() && self.v.is_none(),
+            "CPU Inkling uses --cpu-kv f16/q8; GPU cache flags are not supported");
+        anyhow::ensure!(self.parallel <= 1 && self.rpc.is_empty() && self.aux_model_path().is_none()
+            && self.mmproj_for(path).is_none() && self.prompt_cache.is_none() && self.lora.is_empty()
+            && self.spec_type == "none" && !self.arena && !self.pin,
+            "Inkling CPU memory planner currently supports single-slot text without drafts, vision, persisted state, arena or pin");
+        let cfg = kitt_inference::inkling2::Inkling2Config::from_gguf(g)?;
+        let q8 = self.cpu_kv.as_deref() == Some("q8");
+        if let Some(n) = self.threads { global_pool(n); }
+        let threads = rayon::current_num_threads();
+        let chunk = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(512).max(1);
+        let margin = (self.ram_margin as u64).saturating_mul(1 << 20);
+        let budget = memory::available_ram().map(|n| n.saturating_sub(margin))
+            .into_iter().chain(self.ram_cap()).min();
+        // Reserve common weights and twice the active routed working set;
+        // inactive experts are mapped/pageable, not permanently resident.
+        let reserve = g.tensors.values().try_fold(512u64 << 20, |sum, t| -> anyhow::Result<u64> {
+            let ty = kitt_inference::quant::GgmlType::from_u32(t.ty)?;
+            let cols = *t.dims.first().context("missing tensor dimensions")?;
+            let rows = t.dims[1..].iter().try_fold(1u64, |a, &b| a.checked_mul(b)).context("tensor dimensions overflow")?;
+            anyhow::ensure!(cols % ty.block_elems() as u64 == 0, "invalid tensor quantization");
+            let bytes = (ty.row_bytes(cols) as u64).checked_mul(rows).context("tensor byte size overflow")?;
+            let charge = if t.name.ends_with("ffn_gate_up_exps.weight") || t.name.ends_with("ffn_down_exps.weight") {
+                bytes.div_ceil(cfg.n_expert as u64).checked_mul((2 * cfg.n_used).min(cfg.n_expert) as u64).context("expert budget overflow")?
+            } else { bytes };
+            sum.checked_add(charge).context("Inkling working set overflow")
+        })?;
+        let fits = |ctx| cfg.host_state_bytes(ctx, chunk, threads, q8).and_then(|n| (n as u64).checked_add(reserve))
+            .is_some_and(|need| budget.is_none_or(|room| need <= room));
+        if self.ctx == 0 {
+            anyhow::ensure!(budget.is_some(), "cannot measure RAM for Inkling --ctx auto");
+            self.ctx = kitt_inference::auto_context::largest_fitting(cfg.ctx, fits)
+                .context("Inkling weights and CPU state do not fit measured RAM")?;
+        }
+        anyhow::ensure!(self.ctx > 0 && self.ctx <= cfg.ctx && fits(self.ctx),
+            "Inkling --ctx {} exceeds trained or available RAM budget", self.ctx);
+        // Resolve the host precision explicitly even for automatic F16.
+        self.cpu_kv = Some(if q8 { "q8".into() } else { "f16".into() });
+        say!("Inkling CPU context: {} tokens, {} host KV (mapped expert working set {} MiB)", self.ctx, self.cpu_kv.as_deref().unwrap_or("f16"), reserve >> 20);
+        Ok(())
     }
 
     fn worker_threads(&self, cal: &serde_json::Value, memory_bound: bool) -> Option<usize> {
@@ -3486,12 +3534,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return Ok(());
             }
             // Kolibri and Inkling 2 have their own forwards: the continuation goes in a token at a time.
-            macro_rules! score_tokenwise { ($chat:path, $model:path) => {{
-                use $chat as chat; use $model as Fwd;
+            macro_rules! score_tokenwise { ($chat:path, $model:expr) => {{
+                use $chat as chat;
                 engine.ds_env()?;
                 engine.own_reserve(&g);
                 chat::gpu_defaults();
-                let mut m = Fwd::new(&g)?;
+                let mut m = $model?;
                 let (mut argmax, mut top5) = (Vec::new(), Vec::new());
                 let mut logits = m.prefill(&prompt);
                 for i in 0..cont.len() {
@@ -3505,9 +3553,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return Ok(());
             }} }
             let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
-            if arch == kitt_inference::kolibri::ARCH { score_tokenwise!(kitt_inference::kolibri::chat, kitt_inference::kolibri::forward::KolibriModel) }
-            if arch == kitt_inference::gigachat4::ARCH { score_tokenwise!(kitt_inference::gigachat4::chat, kitt_inference::gigachat4::forward::GigaChat4Model) }
-            if kitt_inference::inkling2::is_arch(arch) { score_tokenwise!(kitt_inference::inkling2::chat, kitt_inference::inkling2::forward::Inkling2Model) }
+            if arch == kitt_inference::kolibri::ARCH { score_tokenwise!(kitt_inference::kolibri::chat, kitt_inference::kolibri::forward::KolibriModel::new(&g)) }
+            if arch == kitt_inference::gigachat4::ARCH { score_tokenwise!(kitt_inference::gigachat4::chat, kitt_inference::gigachat4::forward::GigaChat4Model::new(&g)) }
+            if kitt_inference::inkling2::is_arch(arch) {
+                let cfg = kitt_inference::inkling2::Inkling2Config::from_gguf(&g)?;
+                let max_ctx = if engine.cpu_kv.is_some() { engine.ctx } else { cfg.n_ctx.min(cfg.ctx) };
+                anyhow::ensure!(prompt.len().checked_add(cont.len()).is_some_and(|n| n <= max_ctx), "score exceeds context");
+                anyhow::ensure!(prompt.iter().chain(&cont).all(|&id| (id as usize) < cfg.n_vocab), "token id outside vocabulary");
+                score_tokenwise!(kitt_inference::inkling2::chat,
+                    kitt_inference::inkling2::forward::Inkling2Model::new_with_cache(&g, max_ctx, engine.cpu_kv.as_deref() == Some("q8")))
+            }
             let aux_g = open_mtp_gguf(engine.aux_model_path())?;
             let m = engine.load_inference_model(&g, aux_g.as_ref())?;
             if let Some(&t) = prompt.iter().chain(&cont).find(|&&t| t as usize >= m.cfg.n_vocab) {
@@ -3606,10 +3661,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(video.is_none(), "--video is not supported for inkling2");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
-                let max_ctx = 0;
+                let max_ctx = if engine.cpu_kv.is_some() { engine.ctx } else { 0 };
                 let mmproj = engine.mmproj_for(&model);
                 let opts = kitt_inference::inkling2::chat::Inkling2Opts {
                     max_ctx,
+                    cpu_q8: engine.cpu_kv.as_deref() == Some("q8"),
                     sampler: engine.sampler(),
                     thinking_budget: engine.thinking_budget,
                     think_default: engine.think_default,
@@ -4131,10 +4187,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(kitt_inference::inkling2::is_arch) {
                 anyhow::ensure!(video.is_none(), "--video is not supported for inkling2");
-                let max_ctx = 0;
+                let max_ctx = if engine.cpu_kv.is_some() { engine.ctx } else { 0 };
                 let mmproj = engine.mmproj_for(&model);
                 let opts = kitt_inference::inkling2::chat::Inkling2Opts {
                     max_ctx,
+                    cpu_q8: engine.cpu_kv.as_deref() == Some("q8"),
                     sampler: engine.sampler(),
                     thinking_budget: engine.thinking_budget,
                     think_default: think,
@@ -5067,9 +5124,12 @@ fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     // `Device::new` refuses the second one and the whole benchmark runs the host path (about a fifth of the speed).
     kitt_inference::inkling2::chat::gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
-    let max_ctx = engine.ctx.max(pp.iter().copied().max().unwrap_or(0) + tg + 64);
+    let needed = pp.iter().copied().max().unwrap_or(0).saturating_add(tg).saturating_add(64);
+    anyhow::ensure!(engine.cpu_kv.is_none() || needed <= engine.ctx, "CPU Inkling benchmark exceeds planned context; raise --ctx or reduce prompt/decode length");
+    let max_ctx = engine.ctx.max(needed);
     let opts = kitt_inference::inkling2::chat::Inkling2Opts {
         max_ctx,
+        cpu_q8: engine.cpu_kv.as_deref() == Some("q8"),
         draft_model: engine.draft_model.clone(),
         ngram_cfg: engine.ngram_config()?,
         ..Default::default()
@@ -5130,7 +5190,7 @@ fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
         model,
         ctx: engine.ctx,
         chunk: 1,
-        kv: &engine.kv,
+        kv: engine.cpu_kv.as_deref().unwrap_or(&engine.kv),
         mtp: 0,
         tg,
         reps,
@@ -7267,7 +7327,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
             kitt_inference::gigachat4::ARCH => kitt_inference::gigachat4::chat::serve(&g, &tok, &name)?,
             kitt_inference::raon::ARCH => kitt_inference::raon::chat::serve(&g, &tok, &name)?,
             _ => kitt_inference::inkling2::chat::serve(&g, &tok, &name, kitt_inference::inkling2::chat::Inkling2Opts {
-                max_ctx: 0, sampler: engine.sampler(), thinking_budget: engine.thinking_budget, think_default: engine.think_default,
+                max_ctx: if engine.cpu_kv.is_some() { engine.ctx } else { 0 }, cpu_q8: engine.cpu_kv.as_deref() == Some("q8"), sampler: engine.sampler(), thinking_budget: engine.thinking_budget, think_default: engine.think_default,
                 mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()? })?,
         })
     } else {
@@ -7300,6 +7360,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         (st.backend, st.device, st.ctx, st.slots) = match &r {
             Runner::Gpu(g) => (g.gpu.name().into(), g.parts().map(|p| p.gpu.device()).collect::<Vec<_>>().join(" + "), engine.ctx, g.slots()),
             Runner::Own(_) if matches!(arch, kitt_inference::nemotron_chat::ARCH | kitt_inference::mla_chat::ARCH) => { let d = nemotron_device.as_ref(); (d.map_or("cpu", |d| d.0).into(), d.map(|d| d.1.clone()).unwrap_or_default(), engine.ctx, 1) },
+            Runner::Own(_) if kitt_inference::inkling2::is_arch(arch) && engine.cpu_kv.is_some() => ("cpu".into(), String::new(), engine.ctx, 1),
             Runner::Own(_) => { let d = kitt_inference::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), kitt_inference::ctx_limit(st.ctx_train.unwrap_or(0) as usize), 1) }
             Runner::Cpu(m, _) => { let d = m.matrix_device(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), engine.ctx, 1) },
             _ => ("cpu".into(), String::new(), engine.ctx, 1),
@@ -7745,6 +7806,9 @@ fn semantic_model_fingerprint(
     } else if kitt_inference::mla_chat::is_arch(g) {
         h.update(b"youtu-mla-kv/");
         h.update(engine.cpu_kv.as_deref().unwrap_or("f32").as_bytes());
+    } else if g.meta.get("general.architecture").and_then(|v| v.as_str()).is_some_and(kitt_inference::inkling2::is_arch) {
+        h.update(b"inkling-host-kv/");
+        h.update(engine.cpu_kv.as_deref().unwrap_or("f16").as_bytes());
     }
     format!("sha256:{}", h.finish_hex())
 }

@@ -80,6 +80,11 @@ State, cache, and data use separate KITT Inference directories. Existing Rusting
 
 See [adaptive speculation, cache, OECP discovery and performance validation](docs/NEURALSPLICE.md). Hardware-specific results require a measured reference run.
 
+### Version 0.2.12
+
+- Native Inkling 2 Mini: optional CPU Q8 cache and RAM-aware auto context, smaller hybrid GPU KV-growth reservations and adaptive small prefill chunks, independently checked speculative draft geometry and bounded n-gram verification.
+- [Neutrino-2 compatibility and qualification](docs/NEUTRINO2.md): V5.1 proprietary weights are identified but intentionally not loaded as GGUF; the official runtime can be used separately through the Agent's OpenAI-compatible provider. The open base model is pinned separately.
+
 ### Version 0.2.11
 
 - Native Youtu-LLM-2B dense MLA, exact GGUF geometry, tokenizer/template, absorbed key projection and one latent row per token. Host F32/F16/Q8, prefix reuse, RAM-aware auto context, experimental CUDA hybrid and F16 cache mirror. See [Youtu MLA qualification](docs/YOUTU_MLA.md).

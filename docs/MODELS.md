@@ -452,6 +452,8 @@ cache:
 
 ## Inkling 2 Mini (IQ4_NL, 17.6 GB)
 
+For lighter pinned variants, CPU F16/Q8 cache, auto context and Neutrino-2 format limitations, see [Neutrino-2 and Inkling 2 Mini](NEUTRINO2.md).
+
 ```bash
 M=Inkling-2-Mini-IQ4_NL.gguf
 kitt-inference chat     --model $M

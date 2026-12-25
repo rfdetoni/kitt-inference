@@ -250,18 +250,27 @@ fn room(d: &mut dev::Dev, need: usize) {
     if free < need { d.release(0, need - free); }
 }
 
-/// Bytes GPU 0 still needs free after the expert pool: the K/V rows of the layers that grow, to `rows` (the configured
-/// context), plus as many again for the rows they hold during a growth (`prepare` allocates the new buffer before it
-/// frees the old, and after earlier prompts the old one can be up to `rows` long, not the rows of the load), the
-/// score buffer for them, the prefill scratch of `pf_tokens()` rows (allocated before the K/V growth) and the reserve
-/// `prepare` keeps. The pool leaves this much (or `--vram-margin`, whichever is larger) free, so the K/V growth of a 16k
-/// prompt finds the room it needs instead of dropping the pool, and the prompt scratch is allocated once instead of
-/// being halved to 256 rows (`prefill_rows`).
+/// Extra bytes for sequential KV growth. Each K or V allocation copies and synchronizes before dropping its
+/// old buffer, so only one old side coexists with the enlarged cache, not all old layers at once.
+fn kv_growth_bytes(slots: usize, old: usize, new: usize, k_words: usize, v_words: usize) -> usize {
+    if slots == 0 || new <= old { return 0; }
+    let delta = slots.saturating_mul(new - old).saturating_mul(k_words.saturating_add(v_words));
+    let overlap = old.saturating_mul(k_words.max(v_words));
+    delta.saturating_add(overlap).saturating_mul(2)
+}
+
+/// Reserve the growing full-attention rows, one temporary old side, score buffer, prefill and graph scratch.
+/// Existing rows are not counted as free a second time; SWA slots are already allocated.
 fn state_bytes(be: &dyn Backend, c: &Inkling2Config, kw: usize, rows: usize, nt: usize, vocab_rows: usize, rank: usize) -> usize {
     let n_att = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
-    let kv = |r: usize| 2 * n_att * r * be.kv_row_words(kw, c.head_dim);
-    2 * kv(rows) + sc_bytes(c, rows) + PrefillScratch::bytes(be, c, rank, vocab_rows, nt, false)
-        + Scratch::at(0, c, rank, vocab_rows).end as usize + (512 << 20)
+    let (k, v) = (be.kv_words(kw, c.head_dim), be.kv_words_v(kw, c.head_dim));
+    // Conservative: the full future cache plus the largest possible temporary side.
+    let kv = kv_growth_bytes(n_att, 0, rows, k, v);
+    kv.saturating_add(if n_att == 0 { 0 } else { 2usize.saturating_mul(rows).saturating_mul(k.max(v)) })
+        .saturating_add(sc_bytes(c, rows))
+        .saturating_add(PrefillScratch::bytes(be, c, rank, vocab_rows, nt, false))
+        .saturating_add(Scratch::at(0, c, rank, vocab_rows).end as usize)
+        .saturating_add(512 << 20)
 }
 
 /// Bytes of the attention partials for `rows` full-attention rows.
@@ -428,7 +437,7 @@ impl Device {
                     let kv_rows = std::env::var("STRATA_DS_KV_TOKENS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(m.max_ctx)
                         .min(m.max_ctx).max(full);
                     let n_att = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
-                    let kv = 4 * n_att * kv_rows * be0.kv_words(kw, c.head_dim) + sc_bytes(c, kv_rows);
+                    let kv = 2 * n_att * kv_rows * be0.kv_row_words(kw, c.head_dim) + sc_bytes(c, kv_rows);
                     let pf0 = PrefillScratch::bytes(be0, c, rank, vocab, pf_cap, false);
                     let pf1 = if n_parts > 1 { PrefillScratch::bytes(&*d.parts[1].be, c, rank, vocab, pf_cap, true) } else { 0 };
                     // One card keeps the floor the pool keeps (`pool_floor` of `state_bytes`): with 384 MB the decode
@@ -595,7 +604,8 @@ impl Device {
             let new_cap = grown(need, m.max_ctx);
             let n = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
             // The margin is the one of `new`: the prompt scratch and the graphs of the reply come after this.
-            let bytes = 2 * n * new_cap * (kwk + kwv) + sc_bytes(c, new_cap) + (512 << 20);
+            let bytes = kv_growth_bytes(n, cap, new_cap, kwk, kwv)
+                .saturating_add(sc_bytes(c, new_cap)).saturating_add(512 << 20);
             room(&mut d, bytes);
             // Free above the margin, as `room` counts it: the backend refuses what would cut into the margin.
             let bytes = bytes + margin_held();
@@ -686,7 +696,7 @@ impl Device {
                     let first = host[0].len() / hd - (pos - a);
                     let mut x = vec![f16::ZERO; rows * kw];
                     for (r, x) in x.chunks_exact_mut(hd).enumerate() {
-                        x.copy_from_slice(&host[r % c.n_head_kv][(first + r / c.n_head_kv) * hd..][..hd]);
+                        x.copy_from_slice(&host[r % c.n_head_kv].f16_rows()[(first + r / c.n_head_kv) * hd..][..hd]);
                     }
                     be.put(x.reinterpret_cast(), buf, row * kw)?;
                 }
@@ -712,8 +722,8 @@ impl Device {
             for (_, row, rows) in runs(self.synced, pos, ring) {
                 for (host, buf) in [(&mut hs.k, &ds.k), (&mut hs.v, &ds.v)] {
                     let x: Vec<u16> = be.get(buf, row * kw, rows * kw).expect("inkling2 device state");
-                    host.resize(c.n_head_kv, vec![]);
-                    for (r, x) in x.chunks_exact(hd).enumerate() { host[r % c.n_head_kv].extend_from_slice(x.reinterpret_cast::<f16>()); }
+                    host.resize_with(c.n_head_kv, || super::host_cache::Rows::new(false));
+                    for (r, x) in x.chunks_exact(hd).enumerate() { host[r % c.n_head_kv].extend_f16(x.reinterpret_cast::<f16>()); }
                 }
             }
         }
@@ -1137,13 +1147,11 @@ impl Device {
 
     /// Run a chunk of token IDs or raw vision embeddings (`Some(emb)` skips `tok_norm`, matching `inkling2.cpp::build_inputs`).
     /// When `capture_dspark` is true, also returns the 4 target layer hidden states `[5, 23, 41, 48]` (`[4][nt][n_embd]`).
-    /// Rows the next prompt chunks may have: `want`, or half of it down to 256 when VRAM has no room for that scratch.
+    /// Try progressively smaller chunks before abandoning the GPU path. Small cards may fit fewer than 256 rows.
     pub(super) fn prefill_rows(&mut self, m: &Inkling2Model, want: usize) -> usize {
         let d = dev::get().unwrap().lock().unwrap();
         let be = &*d.parts[0].be;
-        let mut cap = want;
-        while cap > 256 && self.ensure_pf(be, &m.cfg, m.output.rows, cap).is_err() { cap /= 2; }
-        cap
+        fitting_chunk(want, |cap| self.ensure_pf(be, &m.cfg, m.output.rows, cap).is_ok())
     }
 
     pub(super) fn prefill_chunk_seq(
@@ -2162,5 +2170,50 @@ impl Device {
             be.add(s.x, s.acc, n)
         })().expect("inkling2 device step");
         (self.s.cur, self.s.x) = (s.x, s.cur);
+    }
+}
+
+/// Pick the largest probed fitting chunk; one row preserves the existing caller's error/fallback handling.
+fn fitting_chunk(want: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
+    let mut cap = want.max(1);
+    loop {
+        if fits(cap) || cap == 1 { return cap; }
+        cap /= 2;
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn growth_counts_only_delta_and_one_previous_side() {
+        // Compare the reserve against the actual sequential K-then-V allocation peaks.
+        for (slots, old, new, k, v) in [(1, 32, 128, 8, 8), (12, 4096, 6144, 144, 72), (24, 8192, 12288, 64, 128)] {
+            let mut resident = 2 * slots * old * (k + v);
+            let initial = resident;
+            let mut peak = initial;
+            for _ in 0..slots {
+                for words in [k, v] {
+                    peak = peak.max(resident + 2 * new * words);
+                    resident += 2 * (new - old) * words;
+                }
+            }
+            let reserve = kv_growth_bytes(slots, old, new, k, v);
+            assert!(reserve >= peak - initial);
+            assert!(reserve <= 2 * slots * new * (k + v));
+        }
+        assert_eq!(kv_growth_bytes(0, 0, 512, 64, 64), 0);
+        assert_eq!(kv_growth_bytes(4, 512, 512, 64, 64), 0);
+    }
+
+    #[test]
+    fn small_vram_chunk_can_use_fewer_than_256_rows() {
+        let mut attempts = Vec::new();
+        assert_eq!(fitting_chunk(2048, |cap| { attempts.push(cap); cap <= 64 }), 64);
+        assert_eq!(attempts, [2048, 1024, 512, 256, 128, 64]);
+        assert_eq!(fitting_chunk(13, |cap| cap <= 4), 3);
+        assert_eq!(fitting_chunk(2, |_| false), 1);
+        assert_eq!(fitting_chunk(0, |_| false), 1);
     }
 }

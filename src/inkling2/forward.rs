@@ -16,6 +16,7 @@ use half::{f16, slice::HalfFloatSliceExt};
 use rayon::prelude::*;
 
 mod device;
+mod host_cache;
 mod pool;
 mod worker;
 
@@ -67,10 +68,9 @@ struct Loop {
 
 #[derive(Default, Clone)]
 struct Slot {
-    /// Key and value rows of the visible positions per key head, the newest last. f16, as llama.cpp keeps them: a
-    /// token reads all of them, so the scores run at the speed of the memory.
-    k: Vec<Vec<f16>>,
-    v: Vec<Vec<f16>>,
+    /// Key and value rows of the visible positions per key head, newest last.
+    k: Vec<host_cache::Rows>,
+    v: Vec<host_cache::Rows>,
     /// The last `n_conv - 1` inputs of the four convolutions, the oldest first.
     hist: [Vec<f32>; 4],
 }
@@ -99,6 +99,8 @@ pub struct Inkling2Model<'a> {
     out_norm: Vec<f32>,
     output: Mat<'a>,
     slots: Vec<Slot>,
+    /// Optional Q8 host cache (never a GPU mirror).
+    cpu_q8: bool,
     /// Share of a verify chunk's VRAM-cache misses the CPU computes; it follows the two sides' times.
     cpu_share: std::cell::Cell<f32>,
     /// The same share for a chunk of tokens, where an expert runs once for all its tokens.
@@ -473,10 +475,18 @@ impl<'a> Inkling2Model<'a> {
 
     /// Load the model with a context limit up to `cfg.ctx`.
     pub fn new_with_ctx(g: &'a Gguf, max_ctx: usize) -> Result<Self> {
+        Self::new_with_cache(g, max_ctx, false)
+    }
+
+    /// CPU-only quantized host KV; GPU KV formats are independently configured.
+    pub fn new_with_cache(g: &'a Gguf, max_ctx: usize, cpu_q8: bool) -> Result<Self> {
+        ensure!(!cpu_q8 || std::env::var("STRATA_DS_GPU").as_deref() == Ok("0"),
+            "Inkling CPU Q8 cache requires STRATA_DS_GPU=0");
         if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() {
             unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.6,0.9"); }
         }
         let cfg = Inkling2Config::from_gguf(g)?;
+        ensure!(!cpu_q8 || cfg.head_dim.is_multiple_of(32), "Inkling CPU Q8 cache requires head width divisible by 32");
         crate::detail!("inkling2: {} layers (core {}..{} x{}), n_embd {}, n_head {} @ head_dim {}, n_head_kv {}, n_expert {}, used {}, n_ff_exp {}, n_conv {}, window {}",
             cfg.n_layer, cfg.loop_start, cfg.loop_end, cfg.loop_count, cfg.n_embd, cfg.n_head, cfg.head_dim,
             cfg.n_head_kv, cfg.n_expert, cfg.n_used, cfg.n_ff_exp, cfg.n_conv, cfg.n_swa);
@@ -560,6 +570,7 @@ impl<'a> Inkling2Model<'a> {
             out_norm: f32s(g, "output_norm.weight")?,
             output: Mat::load(g, "output.weight")?,
             slots: (0..cfg.n_slot()).map(|_| Slot::default()).collect(),
+            cpu_q8,
             cpu_share: std::cell::Cell::new(0.5),
             chunk_share: std::cell::Cell::new(0.3),
             split: Default::default(),
@@ -576,7 +587,8 @@ impl<'a> Inkling2Model<'a> {
             ds_gate: DraftGate::default(),
             cfg,
         };
-        if !m.trace && std::env::var_os("STRATA_DS_DUMP").is_none() {
+        m.no_device = cpu_q8;
+        if !cpu_q8 && !m.trace && std::env::var_os("STRATA_DS_DUMP").is_none() {
             m.device = device::Device::new(&m).map(Box::new);
             m.no_device = m.device.is_none();
         }
@@ -598,7 +610,38 @@ impl<'a> Inkling2Model<'a> {
     }
 
     pub fn has_spec(&self) -> bool {
-        self.ngram.as_ref().is_some_and(|ng| ng.cfg.is_enabled()) || self.dspark.is_some()
+        // Host decode cannot batch verification, so the scalar path avoids
+        // allocating draft/pending buffers after a GPU fallback.
+        !self.no_device && (self.ngram.as_ref().is_some_and(|ng| ng.cfg.is_enabled()) || self.dspark_active())
+    }
+
+    fn dspark_active(&self) -> bool {
+        !self.no_device && self.dspark.as_ref().is_some_and(|ds| ds.can_capture(self.toks.len(), 1))
+    }
+
+    fn prepare_draft_capture(&mut self, count: usize) -> bool {
+        if let Some(ds) = &mut self.dspark {
+            if self.no_device {
+                ds.release_cache();
+                return false;
+            }
+            return ds.prepare_capture(self.toks.len(), count);
+        }
+        false
+    }
+
+    fn standalone_spec_start(&self) -> Option<std::time::Instant> {
+        (!self.dspark_active() && self.ngram.is_some() && !self.no_device)
+            .then(std::time::Instant::now)
+    }
+
+    fn accept_ngram(&mut self, tokens: &[u32], started: Option<std::time::Instant>) {
+        if let Some(ng) = &mut self.ngram {
+            if let Some(started) = started {
+                ng.observe_round(started.elapsed(), tokens.len().saturating_sub(1));
+            }
+            ng.accept(tokens);
+        }
     }
 
     /// Look up `tok` in `tok_embd`, writing the row to `out` (`[n_embd]`) with no norm.
@@ -686,7 +729,6 @@ impl<'a> Inkling2Model<'a> {
     fn attention(&self, ip: usize, slot: &mut Slot, ins: &[Vec<Vec<f32>>], pos: usize) -> Vec<Vec<f32>> {
         let (cfg, l, nt) = (&self.cfg, &self.layers[ip], ins.len());
         let (hd, nh, nkv, nr, nc) = (cfg.head_dim, cfg.n_head, cfg.n_head_kv, cfg.n_rel, cfg.n_conv);
-        let kw = hd * nkv;
         // Q, the relative-position code, the sink and the output gate read the Q input, K and V (and their tap
         // projections) their own. One token: every projection in one round trip. A chunk: one GEMM per matrix.
         let t = std::time::Instant::now();
@@ -712,14 +754,14 @@ impl<'a> Inkling2Model<'a> {
         let row = |m: usize, t: usize| { let w = ms[m].0.rows; &ys[at[m] + t * w..at[m] + (t + 1) * w] };
         let t0 = self.lap(1, t);
         // A sliding-window layer sees the last `n_swa` positions; drop the older rows now and then.
-        slot.k.resize(nkv, vec![]);
-        slot.v.resize(nkv, vec![]);
+        let new = || host_cache::Rows::new(self.cpu_q8);
+        slot.k.resize_with(nkv, new);
+        slot.v.resize_with(nkv, new);
         if l.swa && slot.k[0].len() >= 2 * cfg.n_swa * hd {
             let cut = slot.k[0].len() - cfg.n_swa * hd;
-            for h in slot.k.iter_mut().chain(&mut slot.v) { h.drain(..cut); }
+            for h in slot.k.iter_mut().chain(&mut slot.v) { h.drop_prefix(cut); }
         }
         let base = slot.k[0].len() / hd;
-        let mut half = vec![f16::ZERO; kw];
         let (mut qs, mut rs) = (Vec::with_capacity(nt * nh * hd), Vec::with_capacity(nt * nh * nr));
         let rows_of = |m: usize| -> Vec<&[f32]> { (0..nt).map(|t| row(m, t)).collect() };
         let taps = l.conv_proj.map(|_| (rows_of(6), rows_of(7)));
@@ -750,8 +792,7 @@ impl<'a> Inkling2Model<'a> {
             qs.extend_from_slice(q);
             rs.extend_from_slice(r);
             for (rows, x) in [(&mut slot.k, k), (&mut slot.v, v)] {
-                half.convert_from_f32_slice(x);
-                for (rows, h) in rows.iter_mut().zip(half.chunks_exact(hd)) { rows.extend_from_slice(h); }
+                for (rows, h) in rows.iter_mut().zip(x.chunks_exact(hd)) { rows.append(h); }
             }
         }
         let (scale, group) = (1.0 / (hd as f32).sqrt(), nh / nkv);
@@ -776,7 +817,7 @@ impl<'a> Inkling2Model<'a> {
                     for (s, b) in sc[n - m..].iter_mut().zip(&l.rel_bias[(c + 1) * ext - m..(c + 1) * ext]) { *s += r * b; }
                 }
             }
-            dots_h(&mut sc, scale, &keys[first * hd..rows * hd], &qs[h0 * hd..(h0 + group) * hd], n);
+            keys.scores(&mut sc, scale, &qs[h0 * hd..(h0 + group) * hd], hd, first, rows);
             for sc in sc.chunks_exact_mut(n) {
                 let mx = sc.iter().cloned().fold(0f32, f32::max);
                 let mut z = (-mx).exp();
@@ -785,7 +826,7 @@ impl<'a> Inkling2Model<'a> {
                 for s in sc.iter() { z += *s; }
                 for s in sc.iter_mut() { *s /= z; }
             }
-            mix_h(o, &sc, &vals[first * hd..rows * hd], n);
+            vals.mix(o, &sc, hd, first, rows);
         };
         out.par_chunks_mut(group * hd).enumerate().for_each(head);
         for (t, o) in out.chunks_exact_mut(nh * hd).enumerate() {
@@ -1140,28 +1181,32 @@ impl<'a> Inkling2Model<'a> {
     }
 
     pub fn step(&mut self, tok: u32) -> Vec<f32> {
-        if self.dspark.is_some() {
+        if self.prepare_draft_capture(1) {
             return self.verify_one(tok);
         }
         let out = self.step_with(tok, |d, m| d.step(m, tok), |l| l);
-        if let Some(ng) = &mut self.ngram { ng.accept(&[tok]); }
+        self.accept_ngram(&[tok], None);
         out
     }
 
     pub fn step_argmax(&mut self, tok: u32) -> u32 {
-        if self.dspark.is_some() {
+        self.step_argmax_timed(tok, None)
+    }
+
+    fn step_argmax_timed(&mut self, tok: u32, started: Option<std::time::Instant>) -> u32 {
+        if self.prepare_draft_capture(1) {
             let l = self.verify_one(tok);
             return crate::ops::argmax(&l) as u32;
         }
         let out = self.step_with(tok, |d, m| d.step_argmax(m, tok), |l| crate::ops::argmax(&l) as u32);
-        if let Some(ng) = &mut self.ngram { ng.accept(&[tok]); }
+        self.accept_ngram(&[tok], started);
         out
     }
 
     fn verify_one(&mut self, tok: u32) -> Vec<f32> {
         let pos0 = self.toks.len();
-        let (mut logits, feats) = self.verify_batch(&[tok], self.dspark.is_some());
-        self.commit_batch(pos0, 1, 1, &[tok], feats.as_deref());
+        let (mut logits, feats) = self.verify_batch(&[tok], true);
+        self.commit_batch(pos0, 1, 1, &[tok], feats.as_deref(), None);
         logits.pop().unwrap_or_default()
     }
 
@@ -1191,17 +1236,16 @@ impl<'a> Inkling2Model<'a> {
                 }
             }
         }
+        if let Some(ds) = &mut self.dspark { ds.release_cache(); }
         self.host_verify_forward(cand, capture_dspark)
     }
 
-    fn commit_batch(&mut self, pos0: usize, keep: usize, nt: usize, cand: &[u32], feats: Option<&[f32]>) {
+    fn commit_batch(&mut self, pos0: usize, keep: usize, nt: usize, cand: &[u32], feats: Option<&[f32]>, started: Option<std::time::Instant>) {
         if let Some(d) = &self.device {
             d.commit_verify(self, pos0, keep, nt).expect("inkling2 commit_verify");
             self.toks.extend_from_slice(&cand[..keep]);
         }
-        if let Some(ng) = &mut self.ngram {
-            ng.accept(&cand[..keep]);
-        }
+        self.accept_ngram(&cand[..keep], started);
         if let (Some(ds), Some(f)) = (&mut self.dspark, feats) {
             ds.inject_subset(pos0, keep, nt, f);
         }
@@ -1211,13 +1255,22 @@ impl<'a> Inkling2Model<'a> {
     fn propose_drafts(&mut self, anchor_tok: u32, max_draft: usize, eos: &[u32]) -> (Vec<u32>, bool) {
         // Drafts are verified in one batch on the GPU; without a device there is nothing to gain from them.
         if self.device.is_none() && self.no_device { return (Vec::new(), false); }
+        // The anchor occupies one additional KV position. Enforce this
+        // here as well as in CLI callers, including direct library users.
+        let max_draft = max_draft.min(self.max_ctx.saturating_sub(self.toks.len().saturating_add(1)));
         let cap_ng = max_draft.min(device::VERIFY_MAX - 1);
-        let cap_ds = max_draft.min(self.spec_draft_max).min(device::VERIFY_MAX - 1);
+        let use_ds = self.prepare_draft_capture(1);
+        let cap_ds = max_draft.min(self.spec_draft_max).min(device::VERIFY_MAX - 1)
+            .min(super::dspark::MAX_CONTEXT.saturating_sub(self.toks.len().saturating_add(1)));
         let mut draft = Vec::new();
         if cap_ng > 0 && let Some(ng) = &mut self.ngram && ng.cfg.is_enabled() {
-            draft = ng.draft(anchor_tok, cap_ng);
+            draft = if !use_ds {
+                ng.draft_standalone(anchor_tok, cap_ng)
+            } else {
+                ng.draft(anchor_tok, cap_ng)
+            };
         }
-        let ds = draft.is_empty() && cap_ds > 0 && self.dspark.is_some();
+        let ds = draft.is_empty() && cap_ds > 0 && use_ds;
         if ds {
             let n = self.ds_gate.take(cap_ds);
             if n > 0 {
@@ -1238,15 +1291,17 @@ impl<'a> Inkling2Model<'a> {
     /// tokens `[accepted_drafts.., bonus]` (where `bonus` is the next anchor token, not yet in `self.toks`, unless an
     /// accepted draft was EOS).
     pub fn spec_step_argmax(&mut self, anchor_tok: u32, max_draft: usize, eos: &[u32]) -> Vec<u32> {
+        let started = self.standalone_spec_start();
         let (draft, from_ds) = self.propose_drafts(anchor_tok, max_draft, eos);
         if draft.is_empty() {
-            return vec![self.step_argmax(anchor_tok)];
+            return vec![self.step_argmax_timed(anchor_tok, started)];
         }
         let pos0 = self.toks.len();
         let mut cand = Vec::with_capacity(1 + draft.len());
         cand.push(anchor_tok);
         cand.extend_from_slice(&draft);
-        let (logits, feats) = self.verify_batch(&cand, self.dspark.is_some());
+        let capture_dspark = self.prepare_draft_capture(cand.len());
+        let (logits, feats) = self.verify_batch(&cand, capture_dspark);
         // The host fallback verifies the anchor only.
         cand.truncate(logits.len());
         let (draft, nt) = (&draft[..cand.len() - 1], cand.len());
@@ -1276,7 +1331,7 @@ impl<'a> Inkling2Model<'a> {
         self.drafts.0 += draft.len();
         self.drafts.1 += accepted;
         if from_ds { self.ds_gate.feedback(draft.len(), accepted, self.spec_draft_max.min(device::VERIFY_MAX - 1)); }
-        self.commit_batch(pos0, keep, nt, &cand, feats.as_deref());
+        self.commit_batch(pos0, keep, nt, &cand, feats.as_deref(), started);
         out
     }
 
@@ -1292,17 +1347,28 @@ impl<'a> Inkling2Model<'a> {
         if pure_greedy {
             return self.spec_step_argmax(anchor_tok, max_draft, eos);
         }
+        let started = self.standalone_spec_start();
         let (draft, from_ds) = self.propose_drafts(anchor_tok, max_draft, eos);
         if draft.is_empty() {
-            let l = self.step(anchor_tok);
-            let next = smp.pick(&l).unwrap_or_else(|_| crate::ops::argmax(&l)) as u32;
+            // Standalone timing includes the same sampler work as batched
+            // verification, and must precede accept() clearing the proposal.
+            let next = if started.is_some() {
+                let l = self.step_with(anchor_tok, |d, m| d.step(m, anchor_tok), |l| l);
+                let next = smp.pick(&l).unwrap_or_else(|_| crate::ops::argmax(&l)) as u32;
+                self.accept_ngram(&[anchor_tok], started);
+                next
+            } else {
+                let l = self.step(anchor_tok);
+                smp.pick(&l).unwrap_or_else(|_| crate::ops::argmax(&l)) as u32
+            };
             return vec![next];
         }
         let pos0 = self.toks.len();
         let mut cand = Vec::with_capacity(1 + draft.len());
         cand.push(anchor_tok);
         cand.extend_from_slice(&draft);
-        let (logits, feats) = self.verify_batch(&cand, self.dspark.is_some());
+        let capture_dspark = self.prepare_draft_capture(cand.len());
+        let (logits, feats) = self.verify_batch(&cand, capture_dspark);
         // The host fallback verifies the anchor only.
         cand.truncate(logits.len());
         let (draft, nt) = (&draft[..cand.len() - 1], cand.len());
@@ -1353,7 +1419,7 @@ impl<'a> Inkling2Model<'a> {
         self.drafts.0 += draft.len();
         self.drafts.1 += accepted;
         if from_ds { self.ds_gate.feedback(draft.len(), accepted, self.spec_draft_max.min(device::VERIFY_MAX - 1)); }
-        self.commit_batch(pos0, keep, nt, &cand, feats.as_deref());
+        self.commit_batch(pos0, keep, nt, &cand, feats.as_deref(), started);
         out
     }
 
@@ -1401,7 +1467,7 @@ impl<'a> Inkling2Model<'a> {
         assert!(self.toks.len() + seq.len() <= self.max_ctx, "context is limited to {} tokens", self.max_ctx);
         let dump_or_trace = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
         let env_chunk: Option<usize> = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok());
-        let cap_ds = self.dspark.is_some();
+        let cap_ds = self.prepare_draft_capture(seq.len());
         if !dump_or_trace && env_chunk != Some(0) {
             if self.device.is_none() && !self.no_device {
                 self.device = device::Device::new(self).map(Box::new);
@@ -1437,6 +1503,7 @@ impl<'a> Inkling2Model<'a> {
                             let pos = self.toks.len();
                             d.to_host(&self.cfg, &self.layers, &mut self.slots, pos, self.max_ctx);
                             self.no_device = true;
+                            if let Some(ds) = &mut self.dspark { ds.release_cache(); }
                             for (i, c) in seq[done..].chunks(512).enumerate() {
                                 let want = done + (i + 1) * 512 >= seq.len();
                                 logits = self.run_seq(c, want);
@@ -1457,6 +1524,7 @@ impl<'a> Inkling2Model<'a> {
                 }
             }
         }
+        if let Some(ds) = &mut self.dspark { ds.release_cache(); }
         let mut chunk = env_chunk.unwrap_or(512);
         if dump_or_trace { chunk = 1; }
         let mut logits = vec![];
@@ -1652,6 +1720,24 @@ mod tests {
             rel_extent: 1024, qk_clip: 22.6, rel_clip: 8.0, log_floor: 8192.0, log_alpha: 0.1,
             loop_start: 1, loop_end: 2, loop_count: 1, ctx: 4096,
         }
+    }
+
+    #[test]
+    fn cpu_context_estimate_accounts_for_repeated_slots_and_q8() {
+        let mut c = scratch_cfg(2048, 24, 8);
+        c.loop_count = 3;
+        let f16 = c.host_state_bytes(8192, 64, 4, false).unwrap();
+        let q8 = c.host_state_bytes(8192, 64, 4, true).unwrap();
+        assert!(q8 < f16);
+        assert!(c.host_state_bytes(8193, 64, 4, true).unwrap() > q8);
+        c.loop_count = 1;
+        assert!(c.host_state_bytes(8192, 64, 4, true).unwrap() < q8);
+        c.swa.fill(true);
+        assert!(c.host_state_bytes(8192, 64, 4, true).unwrap() < q8);
+        assert_eq!(c.host_state_bytes(0, 64, 4, true), None);
+        assert_eq!(c.host_state_bytes(usize::MAX, 64, 4, true), None);
+        c.head_dim = 127;
+        assert_eq!(c.host_state_bytes(8192, 64, 4, true), None);
     }
 
     /// Every region of the decode scratch is 16-byte aligned: `situ_q` reads `float4` from `y`, which follows `hn`,

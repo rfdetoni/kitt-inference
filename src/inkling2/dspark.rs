@@ -16,7 +16,25 @@ use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use std::path::Path;
 
-use super::forward::Inkling2Model;
+use super::{Inkling2Config, forward::Inkling2Model};
+
+pub(super) const TARGET_VISITS: [usize; 4] = [5, 23, 41, 48];
+/// Native DSpark keeps full F32 context features and K/V for all three
+/// layers, even the local ones. Bound this additional allocation separately
+/// from the target's context (which can be much longer).
+pub const MAX_CONTEXT: usize = 32_768;
+
+fn capture_fits(kv_len: usize, pos: usize, count: usize) -> bool {
+    pos == kv_len && count != 0 && pos.checked_add(count).is_some_and(|end| end <= MAX_CONTEXT)
+}
+
+fn check_target_geometry(n_embd: usize, draft_embd: usize, geometry: (usize, usize, usize, usize), layers: [usize; 4]) -> Result<()> {
+    ensure!(n_embd == draft_embd, "dspark: target hidden width {n_embd} differs from draft width {draft_embd}");
+    ensure!(geometry == (24, 6, 18, 3),
+        "dspark: Inkling 2 Mini requires 24 physical layers and three passes through layers 6..18; got {geometry:?}");
+    ensure!(layers == TARGET_VISITS, "dspark: target features {layers:?} do not match the native capture {TARGET_VISITS:?}");
+    Ok(())
+}
 
 struct DsparkLayer {
     swa: bool,
@@ -114,6 +132,11 @@ impl DsparkDrafter {
         let eps = f("dflash.attention.layer_norm_rms_epsilon").unwrap_or(1e-6);
         let block_size = u("dflash.block_size").unwrap_or(8);
         let n_swa = u("dflash.attention.sliding_window").unwrap_or(1024);
+        ensure!(n_layer > 0 && n_embd > 0 && n_ff > 0 && n_head > 0 && n_head_kv > 0 && head_dim > 0
+            && n_head % n_head_kv == 0 && (2..=16).contains(&block_size) && n_swa > 0,
+            "dspark: incompatible draft geometry");
+        ensure!(eps.is_finite() && eps > 0.0 && rope_theta.is_finite() && rope_theta > 0.0,
+            "dspark: invalid normalization epsilon or RoPE base");
         let swa: Vec<bool> = g_ref
             .get("dflash.attention.sliding_window_pattern")?
             .as_arr()
@@ -132,6 +155,7 @@ impl DsparkDrafter {
             target_layers[i] = v.as_u64().context("dflash.target_layers entry")? as usize;
         }
 
+        ensure!(target_layers == TARGET_VISITS, "dspark: unsupported target feature capture {target_layers:?}");
         let markov_w1 = host_mat(g_ref, "markov_w1.weight")?;
         let rank = markov_w1.cols;
         let fuse = if g_ref.tensors.contains_key("dspark_fuse.weight") {
@@ -238,6 +262,40 @@ impl DsparkDrafter {
         })
     }
 
+    /// Refuse a draft for another architecture before initializing the target
+    /// backend or gathering incompatible feature rows. Matching the geometry
+    /// does not imply the proprietary Fermion draft uses this format.
+    pub fn validate_target(&self, cfg: &Inkling2Config) -> Result<()> {
+        check_target_geometry(cfg.n_embd, self.n_embd,
+            (cfg.n_layer, cfg.loop_start, cfg.loop_end, cfg.loop_count), self.target_layers)?;
+        if let MarkovHead::Logits { w2, .. } = &self.markov_head {
+            ensure!(w2.rows >= cfg.n_vocab, "dspark: draft vocabulary {} is smaller than target vocabulary {}", w2.rows, cfg.n_vocab);
+        }
+        Ok(())
+    }
+
+    pub(super) fn can_capture(&self, pos: usize, count: usize) -> bool {
+        capture_fits(self.kv_len, pos, count)
+    }
+
+    pub(super) fn release_cache(&mut self) {
+        // Dropping the backing vectors, not just truncating them, restores
+        // the target's memory headroom after long-context fallback.
+        for v in self.k_cache.iter_mut().chain(self.v_cache.iter_mut()) {
+            *v = Vec::new();
+        }
+        self.ctx_cache = Vec::new();
+        self.kv_len = 0;
+    }
+
+    pub(super) fn prepare_capture(&mut self, pos: usize, count: usize) -> bool {
+        if self.can_capture(pos, count) {
+            return true;
+        }
+        if self.kv_len != 0 || self.ctx_cache.capacity() != 0 { self.release_cache(); }
+        false
+    }
+
     pub fn reset(&mut self) {
         self.truncate(0);
     }
@@ -276,7 +334,7 @@ impl DsparkDrafter {
     /// Inject the first `keep` tokens (`pos0 .. pos0 + keep`) of a target batch (`nt` tokens, `target_feats` `[4][nt][n_embd]`)
     /// into the DSpark KV cache and `committed_context`.
     pub fn inject_subset(&mut self, pos0: usize, keep: usize, nt: usize, target_feats: &[f32]) {
-        if keep == 0 { return; }
+        if !self.prepare_capture(pos0, keep) { return; }
         let (n, kw, hd, nkv) = (self.n_embd, self.n_head_kv * self.head_dim, self.head_dim, self.n_head_kv);
         assert_eq!(target_feats.len(), 4 * nt * n, "dspark: invalid target_feats size");
         self.truncate(pos0);
@@ -311,7 +369,7 @@ impl DsparkDrafter {
     /// Uses `committed_context[pos0 - 1]` and the committed KV cache `[0..pos0]`.
     pub fn draft(&self, target: &mut Inkling2Model, anchor_tok: u32, pos0: usize, max_draft: usize) -> Vec<u32> {
         let count = max_draft.min(self.block_size.saturating_sub(1));
-        if count == 0 || pos0 == 0 || pos0 > self.kv_len {
+        if count == 0 || pos0 == 0 || !self.can_capture(pos0, 1 + count) {
             return Vec::new();
         }
         let (bs, n, nh, nkv, hd, nf) = (self.block_size, self.n_embd, self.n_head, self.n_head_kv, self.head_dim, self.n_ff);
@@ -524,5 +582,62 @@ impl DsparkDrafter {
             }
         }
         drafts
+    }
+}
+
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+
+    // No automatic downloads: opt-in public real artifact.
+    #[test]
+    #[ignore = "requires STRATA_INKLING2_DSPARK real model file"]
+    fn real_draft_opens_and_has_expected_features() {
+        let path = std::env::var_os("STRATA_INKLING2_DSPARK").expect("set STRATA_INKLING2_DSPARK");
+        let mut model = DsparkDrafter::open(Path::new(&path)).unwrap();
+        assert_eq!(model.n_embd, 2304);
+        assert_eq!(model.target_layers, TARGET_VISITS);
+        assert_eq!(model.block_size, 8);
+        if let Some(path) = std::env::var_os("STRATA_INKLING2_MODEL") {
+            let g = Gguf::open(Path::new(&path)).unwrap();
+            model.validate_target(&Inkling2Config::from_gguf(&g).unwrap()).unwrap();
+        }
+
+        // Emulate a prefix at the cap without allocating a GiB merely to test
+        // memory ownership. No stale K/V or features remain after transition.
+        model.kv_len = MAX_CONTEXT - 1;
+        model.k_cache[0] = vec![1.0; 8];
+        model.v_cache[0] = vec![2.0; 8];
+        model.ctx_cache = vec![3.0; 8];
+        assert!(model.prepare_capture(MAX_CONTEXT - 1, 1));
+        assert!(!model.prepare_capture(MAX_CONTEXT - 1, 2));
+        assert_eq!(model.kv_len, 0);
+        assert_eq!(model.k_cache[0].capacity(), 0);
+        assert_eq!(model.v_cache[0].capacity(), 0);
+        assert_eq!(model.ctx_cache.capacity(), 0);
+        model.truncate(100);
+        assert!(!model.prepare_capture(100, 1)); // rollback cannot create a missing prefix
+        assert!(model.prepare_capture(0, 1)); // a true fresh prefill can rebuild it
+    }
+
+    #[test]
+    fn capture_requires_contiguous_prefix_and_bounded_context() {
+        assert!(capture_fits(0, 0, 1));
+        assert!(capture_fits(MAX_CONTEXT - 1, MAX_CONTEXT - 1, 1));
+        assert!(!capture_fits(MAX_CONTEXT - 1, MAX_CONTEXT - 1, 2));
+        assert!(!capture_fits(0, 100, 1));
+        assert!(!capture_fits(10, 9, 1));
+        assert!(!capture_fits(0, 0, 0));
+        assert!(!capture_fits(usize::MAX, usize::MAX, 2));
+    }
+
+    #[test]
+    fn only_supported_target_geometry_and_feature_order_are_accepted() {
+        let geometry = (24, 6, 18, 3);
+        assert!(check_target_geometry(2304, 2304, geometry, TARGET_VISITS).is_ok());
+        assert!(check_target_geometry(2304, 4096, geometry, TARGET_VISITS).is_err());
+        assert!(check_target_geometry(2304, 2304, (24, 5, 17, 3), TARGET_VISITS).is_err());
+        assert!(check_target_geometry(2304, 2304, geometry, [5, 23, 40, 48]).is_err());
     }
 }
