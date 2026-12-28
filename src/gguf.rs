@@ -1740,6 +1740,7 @@ mod checkpoint_identity_tests {
         let (ga, gb) = (Gguf::open(&a).unwrap(), Gguf::open(&b).unwrap());
         assert_eq!(header(&ga), header(&gb));
         assert_ne!(checkpoint(&ga), checkpoint(&gb));
+        assert_ne!(crate::gpu_model::rpc::model_identity(&ga), crate::gpu_model::rpc::model_identity(&gb));
         drop((ga, gb));
         std::fs::remove_file(a).unwrap();
         std::fs::remove_file(b).unwrap();

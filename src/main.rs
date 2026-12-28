@@ -1608,13 +1608,14 @@ impl Engine {
     #[allow(clippy::type_complexity)]
     fn rpc_load(&self, m: &Model<'_>, bk: &[Box<dyn backend::Backend>], k: usize) -> anyhow::Result<(Vec<(Remote, usize, usize)>, usize, Option<Vec<f64>>)> {
         kitt_inference::gpu_model::rpc::refuse(m)?;
-        let hash = m.w.g.header_hash();
+        let hash = kitt_inference::gpu_model::rpc::model_identity(m.w.g);
         let mut conns = vec![];
         for a in &self.rpc {
             let mut r = Remote::connect(a)?;
             let h = r.hello()?;
             kitt_inference::gpu_model::rpc::check_model(a, &h, hash)?;
-            detail!("worker {a}: {} {} ({}), {} MB free", h.backend, h.device, h.n_layer, h.free_vram >> 20);
+            if h.backend == "cpu" { anyhow::ensure!(k == 0 && !self.ngram_config()?.is_enabled(), "CPU RPC workers require --mtp 0 and no speculative decoding"); }
+            detail!("worker {a}: {} {} ({}), {} MB free {} capacity", h.backend, h.device, h.n_layer, h.free_vram >> 20, if h.backend == "cpu" { "RAM" } else { "VRAM" });
             conns.push((r, h.free_vram as f64));
         }
         let n = self.rpc.len() + bk.len();
@@ -2633,9 +2634,12 @@ enum Cmd {
     RpcWorker {
         #[arg(long)]
         model: PathBuf,
-        /// Address to listen on. 0.0.0.0:50052 takes other machines.
+        /// Address to listen on; use loopback and a secure tunnel.
         #[arg(long, default_value = "127.0.0.1:50052")]
         addr: String,
+        /// Restrict load requests to the exact assigned START:END layer range (end exclusive).
+        #[arg(long)]
+        layer_range: Option<String>,
         #[command(flatten)]
         engine: Engine,
     },
@@ -3361,10 +3365,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             else { print!("{}", u.table()); println!("({})", f.display()); }
         }
         Cmd::Update { check } => kitt_inference::update::run(check)?,
-        Cmd::RpcWorker { model, addr, mut engine } => {
+        Cmd::RpcWorker { model, addr, layer_range, mut engine } => {
+            kitt_inference::gpu_model::rpc::guard_parent()?;
             anyhow::ensure!(engine.device.len() == 1, "rpc-worker uses one GPU");
             anyhow::ensure!(engine.rpc.is_empty(), "rpc-worker does not take --rpc");
-            engine.gpu = true;
+            let cpu = engine.backend.as_deref() == Some("cpu");
+            engine.gpu = !cpu;
             let g = engine.open_model(&model)?;
             anyhow::ensure!(g.get("general.architecture").ok().and_then(|v| v.as_str()).is_none_or(|a| !kitt_inference::config::OWN_ARCHS.contains(&a)),
                 "--rpc needs a Qwen-family model");
@@ -3376,7 +3382,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             set_kv_env(&k, &v);
             if let Some(n) = engine.threads.or_else(physical_cores) { global_pool(n); }
             kitt_inference::backend::set_margin_floor(engine.margin_given());
-            let margin = vram_margins(&engine.margin_spec(), &engine.device)?[0] << 20;
+            let margin = if cpu { engine.ram_margin.saturating_mul(1 << 20) } else { vram_margins(&engine.margin_spec(), &engine.device)?[0] << 20 };
             let types = kitt_inference::gpu_model::gpu_weight_types(&m.w.g);
             let (kind, dev) = (engine.backend.clone(), engine.device[0]);
             let open = || -> anyhow::Result<Box<dyn backend::Backend>> {
@@ -3384,14 +3390,21 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 b.preflight(&types, false)?;
                 Ok(b)
             };
-            let l = std::net::TcpListener::bind(&addr).with_context(|| format!("cannot listen on {addr}"))?;
-            say!("listening on {}", l.local_addr()?);
-            if !l.local_addr()?.ip().is_loopback() && kitt_inference::gpu_model::rpc::key().is_empty() {
-                say!("warning: no STRATA_RPC_KEY, so anyone who can reach this port can use the GPU. Set the same key on both machines.");
-            }
+            let allowed_layers = layer_range.as_deref().map(|range| {
+                let (a, b) = range.split_once(':').context("--layer-range expects START:END")?;
+                let (a, b): (usize, usize) = (a.parse()?, b.parse()?);
+                anyhow::ensure!(a < b && b < m.cfg.n_layer, "--layer-range must exclude the final model layer");
+                Ok::<_, anyhow::Error>(a..b)
+            }).transpose()?;
             let opts = kitt_inference::gpu_model::rpc::WorkerOpts { kv: format!("{k}/{v}"), llama_numerics: engine.llama_numerics,
-                fixed_experts: engine.fixed_experts, vram_margin: margin };
-            kitt_inference::gpu_model::rpc::serve_worker(&m, &open, &opts, l)?;
+                fixed_experts: engine.fixed_experts, vram_margin: margin, allowed_layers };
+            // Confirm the full checkpoint identity before advertising a ready worker.
+            let _ = kitt_inference::gpu_model::rpc::model_identity(&g);
+            let l = std::net::TcpListener::bind(&addr).with_context(|| format!("cannot listen on {addr}"))?;
+            kitt_inference::gpu_model::rpc::check_address(l.local_addr()?)?;
+            say!("listening on {}", l.local_addr()?);
+            if cpu { kitt_inference::gpu_model::rpc::serve_cpu_worker(&m, &opts, (engine.max_ram as u64).saturating_mul(1 << 20), l)?; }
+            else { kitt_inference::gpu_model::rpc::serve_worker(&m, &open, &opts, l)?; }
         }
         Cmd::Info { model } => {
             let g = Gguf::open(&model)?;

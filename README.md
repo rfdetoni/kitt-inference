@@ -80,6 +80,15 @@ State, cache, and data use separate KITT Inference directories. Existing Rusting
 
 See [adaptive speculation, cache, OECP discovery and performance validation](docs/NEURALSPLICE.md). Hardware-specific results require a measured reference run.
 
+### Version 0.2.13
+
+- Native layer RPC v3: full checkpoint byte identity, strict protocol and build
+  identification, loopback-first secure-tunnel deployment, and optional fixed
+  worker layer assignment. Full verified GGUF provisioning remains necessary.
+  See [RPC deployment and compatibility](docs/RPC.md). Cross-device GPU parity
+  and throughput still require physical qualification.
+- Experimental CPU RPC stage for dense Qwen2/Qwen3 text, F16 KV, measured RAM and bounded workspace; supports ARM64 Android builds. The Host still needs a GPU for distributed inference. Same-checkpoint CPU stage/reference hidden-logit parity is tested; no physical Android acceleration claim.
+
 ### Version 0.2.12
 
 - Native Inkling 2 Mini: optional CPU Q8 cache and RAM-aware auto context, smaller hybrid GPU KV-growth reservations and adaptive small prefill chunks, independently checked speculative draft geometry and bounded n-gram verification.

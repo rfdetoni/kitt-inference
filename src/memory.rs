@@ -6,7 +6,7 @@
 /// Total physical RAM in bytes, or `None` if undetectable. On Linux the memory limit of the process's cgroup when it
 /// is lower: a container sees the host's MemTotal (issue #132), and its page cache counts toward the limit.
 pub fn total_ram() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let m = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         let kb = m.lines().find_map(|l| l.strip_prefix("MemTotal:")?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok());
@@ -39,7 +39,7 @@ pub fn total_ram() -> Option<u64> {
 /// RAM that programs can still take (Linux MemAvailable bounded by cgroup headroom, or
 /// Windows ullAvailPhys), or `None`. Cgroup headroom conservatively excludes reclaimable file cache.
 pub fn available_ram() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let m = std::fs::read_to_string("/proc/meminfo").ok()?;
         let host = m.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()).and_then(|k| k.checked_mul(1024));
@@ -69,7 +69,7 @@ pub fn available_ram() -> Option<u64> {
 }
 
 /// Keep the tighter of two measured bounds, without interpreting a missing observation as zero.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn minimum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -79,7 +79,7 @@ fn minimum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 
 /// Bounds of this process's cgroup and all its v2 ancestors, or the v1 memory controller.
 /// A headroom bound requires a finite limit and a measured current allocation at the same level.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn cgroup_memory(headroom: bool) -> Option<u64> {
     let own = std::fs::read_to_string("/proc/self/cgroup").ok()
         .and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::").map(str::to_owned)));
@@ -104,7 +104,7 @@ fn cgroup_memory(headroom: bool) -> Option<u64> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn cgroup_limit() -> Option<u64> { cgroup_memory(false) }
 
 /// Usable cap in bytes: `max_ram` if nonzero, else `total - margin`. `None` means unlimited (RAM undetectable).
@@ -124,13 +124,13 @@ mod tests {
         assert_eq!(ram_cap(512 << 20, 8 << 30), Some(8 << 30));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn cgroup_limit_caps_total() {
         if let (Some(t), Some(c)) = (total_ram(), cgroup_limit()) { assert!(t <= c); }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn tighter_bound_preserves_exhausted_or_unknown() {
         assert_eq!(minimum(Some(100), Some(0)), Some(0));

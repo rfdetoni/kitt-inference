@@ -24,7 +24,7 @@ fn worker(path: std::path::PathBuf, bk: &'static str) -> String {
     std::thread::spawn(move || {
         let g = Gguf::open(&path).unwrap();
         let m = Model::load(&g).unwrap();
-        let opts = rpc::WorkerOpts { kv: KV.into(), llama_numerics: false, fixed_experts: false, vram_margin: MARGIN };
+        let opts = rpc::WorkerOpts { kv: KV.into(), llama_numerics: false, fixed_experts: false, vram_margin: MARGIN, allowed_layers: None };
         rpc::serve_worker(&m, &|| open(bk).ok_or_else(|| anyhow::anyhow!("no {bk}")), &opts, l).unwrap();
     });
     addr
@@ -34,7 +34,7 @@ fn worker(path: std::path::PathBuf, bk: &'static str) -> String {
 fn load_rpc<'a>(m: &'a Model<'a>, g: &Gguf, addr: &str, gpu: Box<dyn Backend>, b: usize) -> GpuModel<'a> {
     let mut r = rpc::Remote::connect(addr).unwrap();
     let h = r.hello().unwrap();
-    rpc::check_model(addr, &h, g.header_hash()).unwrap();
+    rpc::check_model(addr, &h, rpc::model_identity(g)).unwrap();
     assert_eq!(h.n_layer as usize, m.cfg.n_layer);
     let (nsnap, k) = r.load(0..b, 256, 4, 0, KV, false, true).unwrap();
     let mut gm = GpuModel::load_split_from(m, vec![gpu], 256, 4, &[MARGIN], None, 0, 1, None, b).unwrap();
@@ -132,8 +132,8 @@ fn rpc_matches_local_split() {
         // Another file: the worker's header hash tells them apart.
         let mut r = rpc::Remote::connect(&addr).unwrap();
         let h = r.hello().unwrap();
-        let other = (g.header_hash().0, g.header_hash().1 ^ 1);
-        let e = rpc::check_model(&addr, &h, other).unwrap_err().to_string();
+        let other = "0".repeat(64);
+        let e = rpc::check_model(&addr, &h, &other).unwrap_err().to_string();
         assert!(e.contains("different model file"), "{e}");
     }
 }

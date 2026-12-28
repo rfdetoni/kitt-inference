@@ -5,40 +5,45 @@ layers, the output head and sampling. Use it when one card does not hold the mod
 
 ## Setup
 
-Both machines need the same GGUF file and should run the same RustingStrata version. They check when they connect: a
-worker with another file or another protocol version is refused. Two versions with the same protocol are not caught.
+Both machines need the same complete GGUF checkpoint, including all shards.
+RPC v3 verifies the digest of every checkpoint byte and compares protocol, package version, and the
+embedded source revision when installed from a pin. Unpinned builds report only their package version;
+cluster provisioning should require the exact pinned revision. Older RPC versions are rejected.
+The worker loads only assigned layers into the backend, but still needs the full checkpoint on disk;
+a layer-only transfer requires a separate verified partial loader. Do not create sparse stand-ins.
 
 On the worker machine:
 
 ```bash
-rustingstrata rpc-worker --model model.gguf --addr 0.0.0.0:50052
+kitt-inference rpc-worker --model model.gguf --addr 127.0.0.1:50052
 ```
 
 On the main machine:
 
 ```bash
-rustingstrata serve --model model.gguf --gpu --rpc 192.168.1.5:50052
+kitt-inference serve --model model.gguf --gpu --rpc 127.0.0.1:50052
 ```
 
 The load prints the split, such as `layers 0-11 on 192.168.1.5:50052, 12-35 on this machine`.
 
-- Without `--split`, the layers follow the free VRAM of each card. `--split 40,60` sets them by hand: the workers'
+- Without `--split`, layers follow measured free VRAM on GPUs or available RAM less reserve for CPU stages. This is a capacity-based split, not a speed guarantee. `--split 40,60` sets them by hand: the workers'
   shares first, in `--rpc` order, then the local devices.
 - `--rpc a:50052,b:50052` uses several workers, in that order. `--device 0,1` on the main machine works too.
-- A worker uses one GPU (`--device N`). It serves one main machine at a time and waits for the next one after it
+- A GPU worker uses one GPU (`--device N`); the CPU mode is documented below. It serves one main machine at a time and waits for the next one after it
   leaves.
 - Give both machines the same `--kv` and `--llama-numerics`. A worker with other values refuses the load.
 - `--fixed-experts`, `--vram-margin`, `--backend` and `--threads` on the worker work as on a normal run.
 
 ## Network
 
-- The worker listens on 127.0.0.1:50052 unless `--addr` says otherwise. `--addr 0.0.0.0:50052` takes other machines;
-  open the port in the worker's firewall.
-- Set the same `STRATA_RPC_KEY=some-secret` on both machines, and the worker takes only a main machine with that key.
-  Without it, anyone who can reach the port can use the worker's GPU, and the worker warns when it listens on more
-  than 127.0.0.1.
-- The connection is not encrypted, and the key goes over it as plain text. Use it on a network you trust, or keep the
-  default address and use an SSH tunnel.
+- Both native endpoints require loopback by default. Forward the loopback ports over an authenticated encrypted
+  tunnel (e.g. SSH or NodexLM's TLS RPC tunnel); use a strong private shared `STRATA_RPC_KEY` on both endpoints.
+  An unset key accepts only unset keys, for trusted local tests; the key goes over native TCP as plaintext.
+- Direct raw LAN use is unsafe and refused unless the operator sets `KITT_INFERENCE_RPC_INSECURE_LAN=1` and a
+  key of at least 32 bytes on both machines. This does not encrypt native RPC or make it suitable for untrusted networks.
+- With a fixed split, the operator can pin each worker's exact stage with `--layer-range START:END` (end exclusive).
+  A request for any other range is rejected before loading; the Host must retain at least the final layer.
+  This is not a partial GGUF loader or an automatic transfer mechanism.
 - Each token sends one hidden state each way, about 20 KB for a 27B model. A 4k-token prompt sends about 80 MB, so
   prefill over WiFi is slow. Wired Ethernet is better.
 - `STRATA_RPC_TIMEOUT` sets how many seconds the main machine waits on a worker (default 120).
@@ -49,10 +54,24 @@ Generate, chat and serve with one conversation, greedy and sampled, n-gram draft
 MoE models and MTP drafts should work but have not been tested over the network yet.
 
 These are refused with `--rpc`: `--parallel` above 1, images, `--prompt-cache` and slot save/restore,
-`--chunk dynamic`, EAGLE3, DFlash and `--draft-model`, models with PLE layers, and the models that do not run on the
+`--chunk dynamic`, EAGLE3, DFlash and `--draft-model`, LoRA adapters, models with PLE layers, and the models that do not run on the
 main engine (DeepSeek, GLM, Hy4, Inkling 2, Gemma 4 and the others in MODELS.md). `--cache-ram` is set to 0.
 
 ## Why the worker does not hold experts for the main machine
 
 A worker could also hold experts that do not fit on the main card. Then every MoE layer waits for one network round
 trip per token, dozens of waits per token. Whole layers on the worker cost one round trip per token.
+
+## CPU worker (experimental)
+
+A desktop or Android ARM64 Guest with or without a supported GPU can run a contiguous
+stage with `rpc-worker --backend cpu --kv f16 --model MODEL.gguf`. The main
+machine still uses a GPU. Both ends require the exact same pinned revision and
+checkpoint. Only plain dense Qwen2/Qwen3 text models are currently admitted,
+with F16 K/V, `--mtp 0`, and no other speculative decoding or llama numerical
+override. Capacity advertised by a CPU worker is available system RAM less the
+configured RAM margin, not VRAM. The stage independently rejects assignments
+whose weights, context cache and scratch exceed the measured budget.
+The CPU stage uses the native reference decoder, so mixed CPU/GPU performance
+and raw token parity require physical qualification. Android still requires
+the signed APK/foreground service integration.

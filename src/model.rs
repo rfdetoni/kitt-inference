@@ -204,6 +204,73 @@ impl State {
     }
 }
 
+/// Contiguous CPU RPC stage for plain dense text decoder blocks.
+pub(crate) struct CpuStage {
+    pub range: std::ops::Range<usize>,
+    layers: Vec<LayerState>,
+    pub pos: usize,
+    pub ctx: usize,
+    pub chunk: usize,
+    pub saved: Option<usize>,
+}
+
+impl CpuStage {
+    pub fn supported(m: &Model<'_>) -> anyhow::Result<()> {
+        let c = &m.cfg;
+        anyhow::ensure!(matches!(c.arch.as_str(), "qwen2" | "qwen3")
+            && c.n_expert == 0 && c.n_nextn == 0 && c.hc_n == 0 && c.mhc_streams == 0
+            && c.n_embd_ple == 0 && c.idx_n_head == 0 && c.mrope_sections.is_none()
+            && c.layers.iter().all(|v| matches!(v, LayerKind::Attn))
+            && c.phys_layer.iter().copied().eq(0..c.n_layer)
+            && m.loras.is_empty() && m.draft_model.is_none() && m.ple.is_none(),
+            "CPU RPC currently supports only plain dense Qwen2/Qwen3 text layers without drafts");
+        Ok(())
+    }
+    pub fn new(m: &Model<'_>, range: std::ops::Range<usize>, ctx: usize, chunk: usize, budget: u64) -> anyhow::Result<Self> {
+        Self::supported(m)?;
+        let c = &m.cfg;
+        anyhow::ensure!(range.start < range.end && range.end <= c.n_layer && (1..=131072).contains(&ctx), "invalid CPU RPC stage range/context");
+        let chunk = chunk.clamp(1, 32);
+        let kv = (ctx as u64).checked_mul(range.len() as u64)
+            .and_then(|v| v.checked_mul(c.n_head_kv as u64))
+            .and_then(|v| v.checked_mul(c.head_dim as u64))
+            .and_then(|v| v.checked_mul(8)).context("CPU RPC cache size overflow")?; // F16 K/V, doubled for Vec capacity growth
+        let mut weights = 0u64;
+        for t in m.w.g.tensors.values() {
+            if t.name.strip_prefix("blk.").and_then(|n| n.split('.').next()).and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| range.contains(&n)) {
+                let tensor = m.w.get(&t.name)?;
+                weights = weights.checked_add(tensor.data.len() as u64).context("CPU RPC weight size overflow")?;
+            }
+        }
+        let scratch = (chunk as u64).saturating_mul((c.n_embd.max(c.n_ff)) as u64).saturating_mul(128);
+        anyhow::ensure!(weights.saturating_add(kv).saturating_add(scratch) <= budget, "assigned CPU RPC layers, KV and workspace exceed available RAM budget");
+        let layers = range.clone().map(|_| LayerState::Attn { k: CpuKv::new(CpuKvType::F16,c.head_dim), v: CpuKv::new(CpuKvType::F16,c.head_dim), ik: Vec::new() }).collect();
+        Ok(Self { range, layers, pos: 0, ctx, chunk, saved: None })
+    }
+    pub fn forward(&mut self, m: &Model<'_>, pos: usize, nt: usize, rows: &mut [f32]) -> anyhow::Result<()> {
+        let width = m.cfg.n_embd;
+        anyhow::ensure!(pos <= self.pos && nt > 0 && nt <= self.chunk
+            && pos.checked_add(nt).is_some_and(|end| end <= self.ctx)
+            && nt.checked_mul(width) == Some(rows.len()), "invalid CPU RPC rows or position");
+        anyhow::ensure!(rows.iter().all(|v| v.is_finite()), "nonfinite CPU RPC input");
+        if pos < self.pos { self.saved = self.saved.filter(|saved| *saved <= pos); }
+        for (offset, x) in rows.chunks_exact_mut(width).enumerate() {
+            let p = pos + offset;
+            for (il, ls) in self.range.clone().zip(&mut self.layers) { m.block(il, x, ls, p, [p as i32;4]); }
+        }
+        self.pos = pos + nt;
+        anyhow::ensure!(rows.iter().all(|v| v.is_finite()), "nonfinite CPU RPC output");
+        Ok(())
+    }
+    pub fn reset(&mut self) { self.pos = 0; self.saved = None; }
+    pub fn rewind(&mut self, pos: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(pos <= self.pos, "cannot fast-forward CPU RPC state");
+        self.pos = pos;
+        self.saved = self.saved.filter(|saved| *saved <= pos);
+        Ok(())
+    }
+}
+
 /// MTP draft state: the KV cache of the nextn block.
 pub struct Mtp { pub kv: LayerState, pub pos: usize }
 
@@ -2931,5 +2998,36 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+
+#[cfg(test)]
+mod cpu_rpc_real_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires real dense Qwen2/Qwen3 GGUF via KITT_CPU_RPC_TEST_MODEL"]
+    fn cpu_rpc_partition_matches_f16_reference() {
+        let file = std::env::var("KITT_CPU_RPC_TEST_MODEL").expect("set KITT_CPU_RPC_TEST_MODEL");
+        let g = Gguf::open(Path::new(&file)).unwrap();
+        let m = Model::load(&g).unwrap();
+        let split = m.cfg.n_layer / 2;
+        let mut a = CpuStage::new(&m,0..split,16,4,u64::MAX).unwrap();
+        let mut b = CpuStage::new(&m,split..m.cfg.n_layer,16,4,u64::MAX).unwrap();
+        let mut reference = State::with_kv(&m.cfg,CpuKvType::F16,CpuKvType::F16);
+        for (pos, token) in [100u32,200,300].into_iter().enumerate() {
+            let mut rows = m.embed(token);
+            a.forward(&m,pos,1,&mut rows).unwrap();
+            b.forward(&m,pos,1,&mut rows).unwrap();
+            let (logits, hidden) = m.step_h(&mut reference,token);
+            assert_eq!(rows,hidden);
+            assert_eq!(m.head(&rows,&m.w.get("output_norm.weight").unwrap().to_f32()),logits);
+        }
+        a.rewind(1).unwrap(); b.rewind(1).unwrap();
+        let mut reference = State::with_kv(&m.cfg,CpuKvType::F16,CpuKvType::F16);
+        m.step(&mut reference,100);
+        let mut rows=m.embed(400);
+        a.forward(&m,1,1,&mut rows).unwrap(); b.forward(&m,1,1,&mut rows).unwrap();
+        assert_eq!(rows,m.step_h(&mut reference,400).1);
     }
 }
