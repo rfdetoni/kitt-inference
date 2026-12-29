@@ -101,6 +101,8 @@ pub enum CpuKv {
     Float(Vec<f32>),
     Half(Vec<half::f16>),
     Quant { bytes: Vec<u8>, scales: Vec<f32>, hd: usize, bits: u8 },
+    /// Bounded independent 64-token pages; only allocated on demand.
+    Paged { pages: Vec<CpuKv>, page_values: usize, ty: CpuKvType, hd: usize },
 }
 impl CpuKv {
     fn new(ty: CpuKvType, hd: usize) -> Self {
@@ -108,18 +110,37 @@ impl CpuKv {
             CpuKvType::Q8 | CpuKvType::Q4 => Self::Quant { bytes: vec![], scales: vec![], hd,
                 bits: if ty == CpuKvType::Q8 { 8 } else { 4 } } }
     }
+    fn paged(ty: CpuKvType, hd: usize, width: usize) -> Self {
+        Self::Paged { pages: vec![], page_values: width * 64, ty, hd }
+    }
     pub fn len(&self) -> usize {
         match self { Self::Float(v) => v.len(), Self::Half(v) => v.len(),
-            Self::Quant { scales, hd, .. } => scales.len() * hd }
+            Self::Quant { scales, hd, .. } => scales.len() * hd,
+            Self::Paged { pages, page_values, .. } => pages.last().map_or(0, |p| (pages.len()-1)*page_values + p.len()) }
     }
     pub fn is_empty(&self) -> bool { self.len() == 0 }
     pub fn storage_bytes(&self) -> usize {
         match self { Self::Float(v) => 4 * v.len(), Self::Half(v) => 2 * v.len(),
-            Self::Quant { bytes, scales, .. } => bytes.len() + 4 * scales.len() }
+            Self::Quant { bytes, scales, .. } => bytes.len() + 4 * scales.len(),
+            Self::Paged { pages, .. } => pages.iter().map(Self::storage_bytes).sum() }
     }
+    /// Release complete pages beyond the retained prefix. The last retained
+    /// partial page is overwritten in-place as the new suffix is generated.
+    fn drop_tail_pages(&mut self, at: usize) {
+        if let Self::Paged { pages, page_values, .. } = self {
+            pages.truncate(at.div_ceil(*page_values));
+        }
+    }
+
     fn write(&mut self, at: usize, row: &[f32]) {
         debug_assert!(at <= self.len());
         match self {
+            Self::Paged { pages, page_values, ty, hd } => {
+                let (page, offset) = (at / *page_values, at % *page_values);
+                debug_assert!(offset + row.len() <= *page_values);
+                if page == pages.len() { pages.push(Self::new(*ty, *hd)); }
+                pages[page].write(offset, row);
+            }
             Self::Float(v) => { if at == v.len() { v.extend_from_slice(row); } else { v[at..at+row.len()].copy_from_slice(row); } }
             Self::Half(v) => {
                 if at == v.len() { v.resize(at + row.len(), half::f16::ZERO); }
@@ -146,8 +167,28 @@ impl CpuKv {
             }
         }
     }
+    /// Each value dimension is independent. Dense F32 pages expose slices to
+    /// allow the compiler to vectorize the multiply/add without changing the
+    /// per-dimension summation order (unlike a reassociated SIMD dot product).
+    fn add_head(&self, at: usize, scale: f32, out: &mut [f32]) {
+        let hd = out.len();
+        match self {
+            Self::Paged { pages, page_values, .. } =>
+                pages[at / *page_values].add_head(at % *page_values, scale, out),
+            Self::Float(v) => {
+                for (y, &x) in out.iter_mut().zip(&v[at..at+hd]) { *y += scale * x; }
+            }
+            Self::Half(v) => {
+                for (y, x) in out.iter_mut().zip(&v[at..at+hd]) { *y += scale * x.to_f32(); }
+            }
+            _ => self.for_head(at, hd, |i, x| out[i] += scale * x),
+        }
+    }
+
     fn for_head(&self, at: usize, hd: usize, mut f: impl FnMut(usize, f32)) {
         match self {
+            Self::Paged { pages, page_values, .. } =>
+                pages[at / *page_values].for_head(at % *page_values, hd, f),
             Self::Float(v) => for (i,&x) in v[at..at+hd].iter().enumerate() { f(i,x); },
             Self::Half(v) => for (i,x) in v[at..at+hd].iter().enumerate() { f(i,x.to_f32()); },
             Self::Quant { bytes, scales, hd: d, bits } => {
@@ -165,6 +206,17 @@ impl CpuKv {
     }
 }
 
+/// Dense attention uses a contiguous logical range, without allocating one
+/// index per context token on every layer/step. QSA keeps its selected indices.
+enum AttentionCells {
+    Range(std::ops::Range<usize>),
+    Selected(Vec<usize>),
+}
+impl AttentionCells {
+    fn len(&self) -> usize { match self { Self::Range(r) => r.len(), Self::Selected(v) => v.len() } }
+    fn at(&self, i: usize) -> usize { match self { Self::Range(r) => r.start + i, Self::Selected(v) => v[i] } }
+}
+
 pub enum LayerState {
     /// conv: last (ssm_conv - 1) inputs per channel, oldest first; s: dt_rank x head_v x head_k.
     Recurrent { conv: Vec<f32>, s: Vec<f32> },
@@ -178,6 +230,10 @@ pub struct State {
     pub kv_types: (CpuKvType, CpuKvType),
     /// Optional runner-enforced context bound before KV writes.
     pub context_limit: Option<usize>,
+    /// The single retained text prefix is private to the active authenticated owner.
+    cache_owner: u64,
+    cached_prompt: Vec<u32>,
+    paged: bool,
     /// M-RoPE positions for the next token: `[t, y, x, z]`. Text tokens use `pos` in all four slots.
     pub rope_pos: [i32; 4],
     /// qwen4exp PLE: the last PLE_HIST normalized rows (hc * n_embd each, oldest first), and the two previous
@@ -187,6 +243,55 @@ pub struct State {
 }
 
 impl State {
+    /// Changing identity invalidates all prefix metadata before another request can reuse it.
+    pub fn set_cache_owner(&mut self, owner: u64) {
+        if self.cache_owner != owner {
+            self.cached_prompt.clear();
+            self.cache_owner = owner;
+        }
+    }
+
+    pub fn cached_prefix(&self, tokens: &[u32]) -> usize {
+        self.cached_prompt.iter().zip(tokens).take_while(|(a,b)| a == b).count()
+            .min(tokens.len().saturating_sub(1)).min(self.pos)
+    }
+
+    /// Keep the exact generated token when it was actually committed to the
+    /// cached sequence. An uncommitted stop token is never recorded.
+    pub fn record_cache_token(&mut self, token: u32) {
+        if !self.cached_prompt.is_empty() && self.cached_prompt.len().checked_add(1) == Some(self.pos) {
+            self.cached_prompt.push(token);
+        }
+    }
+
+    pub fn reset(&mut self, c: &ModelConfig) {
+        let (owner, limit, paged) = (self.cache_owner, self.context_limit, self.paged);
+        *self = Self::with_kv(c, self.kv_types.0, self.kv_types.1);
+        self.cache_owner = owner;
+        self.context_limit = limit;
+        if paged { self.enable_paged(c); }
+    }
+
+    /// Select lazy fixed-size pages before any rows are written. Reserved for
+    /// validated dense text models (native state interchange keeps contiguous F16).
+    pub fn enable_paged(&mut self, c: &ModelConfig) {
+        assert_eq!(self.pos, 0);
+        let width = c.head_dim * c.n_head_kv;
+        for layer in &mut self.layers {
+            if let LayerState::Attn { k, v, .. } = layer {
+                *k = CpuKv::paged(self.kv_types.0, c.head_dim, width);
+                *v = CpuKv::paged(self.kv_types.1, c.head_dim, width);
+            }
+        }
+        self.paged = true;
+    }
+
+    pub(crate) fn from_imported_f16(layers: Vec<LayerState>, tokens: usize) -> Self {
+        Self { layers, pos: tokens, kv_types: (CpuKvType::F16, CpuKvType::F16), context_limit: None,
+            cache_owner: 0, cached_prompt: vec![], paged: false, rope_pos: [tokens as i32; 4],
+            ple_hist: vec![], ple_prev: [-1; 2] }
+    }
+
     pub fn new(c: &ModelConfig) -> State { Self::with_kv(c, CpuKvType::F32, CpuKvType::F32) }
     pub fn with_kv(c: &ModelConfig, kt: CpuKvType, vt: CpuKvType) -> State {
         let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
@@ -200,7 +305,7 @@ impl State {
             })
             .collect();
         let ple = if c.n_embd_ple > 0 { PLE_HIST * c.hc_n * c.n_embd } else { 0 };
-        State { layers, pos: 0, kv_types: (kt, vt), context_limit: None, rope_pos: [0; 4], ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
+        State { layers, pos: 0, kv_types: (kt, vt), context_limit: None, cache_owner: 0, cached_prompt: vec![], paged: false, rope_pos: [0; 4], ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
     }
 }
 
@@ -254,9 +359,15 @@ impl CpuStage {
             && nt.checked_mul(width) == Some(rows.len()), "invalid CPU RPC rows or position");
         anyhow::ensure!(rows.iter().all(|v| v.is_finite()), "nonfinite CPU RPC input");
         if pos < self.pos { self.saved = self.saved.filter(|saved| *saved <= pos); }
-        for (offset, x) in rows.chunks_exact_mut(width).enumerate() {
-            let p = pos + offset;
-            for (il, ls) in self.range.clone().zip(&mut self.layers) { m.block(il, x, ls, p, [p as i32;4]); }
+        if nt == 1 {
+            for (il, ls) in self.range.clone().zip(&mut self.layers) { m.block(il, rows, ls, pos, [pos as i32;4]); }
+        } else {
+            // Layers are independent of later layers' KV. Keep causal positions
+            // ordered inside each layer while reusing the same weight pages for the chunk.
+            let mut xs: Vec<_> = rows.chunks_exact(width).map(<[f32]>::to_vec).collect();
+            let rope: Vec<_> = (pos..pos + nt).map(|p| [p as i32;4]).collect();
+            for (il, ls) in self.range.clone().zip(&mut self.layers) { m.block_batch(il, &mut xs, ls, pos, &rope); }
+            for (dst, src) in rows.chunks_exact_mut(width).zip(xs) { dst.copy_from_slice(&src); }
         }
         self.pos = pos + nt;
         anyhow::ensure!(rows.iter().all(|v| v.is_finite()), "nonfinite CPU RPC output");
@@ -359,10 +470,54 @@ impl<'a> Model<'a> {
             (0..self.cfg.n_layer).filter(|&il| self.w.layer(il, "ple_key.weight").is_ok()).nth(1).is_none())
     }
 
-    /// Feed `tokens` as `step` would one at a time and return the logits after the last one, with the same bits and
-    /// the same state. Where `batched_prefill` holds, each layer runs a chunk of tokens at once: every matrix reads
-    /// its rows once for the chunk, and only the recurrence and the attention over the cache go token by token.
-    /// `done(n)` after every n tokens fed.
+    /// Only append-only dense Qwen text state can be rewound by changing its logical row cursor.
+    /// Other architectures may have evicting windows, recurrent or position-dependent auxiliary state.
+    pub fn supports_cpu_prefix(&self) -> bool {
+        let c = &self.cfg;
+        matches!(c.arch.as_str(), "qwen2" | "qwen3")
+            && c.n_expert == 0 && c.n_nextn == 0 && c.hc_n == 0 && c.mhc_streams == 0
+            && c.n_embd_ple == 0 && c.idx_n_head == 0 && c.mrope_sections.is_none()
+            && c.layers.iter().all(|v| matches!(v, LayerKind::Attn))
+            && c.phys_layer.iter().copied().eq(0..c.n_layer)
+            && self.draft_model.is_none() && self.ple.is_none()
+    }
+
+    /// Retain at most one prompt (no copy of the attention cache). Decode can append beyond
+    /// it; the next request rewinds to the common prompt prefix and overwrites the tail.
+    /// Always recompute the last input token to obtain logits, even on an exact repeat.
+    pub fn prefill_reusing(&self, st: &mut State, tokens: &[u32], done: &mut dyn FnMut(usize),
+        cancelled: impl Fn() -> bool) -> anyhow::Result<(Vec<f32>, usize)> {
+        anyhow::ensure!(!tokens.is_empty(), "empty CPU prompt");
+        anyhow::ensure!(tokens.len() <= i32::MAX as usize && st.context_limit.is_none_or(|n| tokens.len() <= n),
+            "CPU prefill exceeds context limit");
+        anyhow::ensure!(!cancelled(), "cancelled");
+        let supported = self.supports_cpu_prefix();
+        let reuse = if supported { st.cached_prefix(tokens) } else { 0 };
+        if reuse == 0 {
+            st.reset(&self.cfg);
+        } else {
+            st.pos = reuse;
+            st.rope_pos = [reuse as i32; 4];
+            let width = self.cfg.n_head_kv * self.cfg.head_dim;
+            for layer in &mut st.layers {
+                if let LayerState::Attn { k, v, .. } = layer {
+                    k.drop_tail_pages(reuse * width);
+                    v.drop_tail_pages(reuse * width);
+                }
+            }
+            st.cached_prompt.clear();
+        }
+        let logits = self.prefill(st, &tokens[reuse..], done);
+        if cancelled() {
+            st.reset(&self.cfg);
+            anyhow::bail!("cancelled");
+        }
+        if supported { st.cached_prompt.extend_from_slice(tokens); }
+        Ok((logits, reuse))
+    }
+
+    /// Feed tokens in layer batches and return the logits after the final token.
+    /// `done(n)` runs after every n tokens fed.
     pub fn prefill(&self, st: &mut State, tokens: &[u32], done: &mut dyn FnMut(usize)) -> Vec<f32> {
         if tokens.len() < 2 || !self.batched_prefill() {
             return tokens.iter().map(|&t| { let l = self.step(st, t); done(1); l }).last().unwrap_or_default();
@@ -434,7 +589,7 @@ impl<'a> Model<'a> {
                     }
                 }
                 let mut out: Vec<_> = sel.into_iter().enumerate().map(|(t, cells)| {
-                    let cells = cells.unwrap_or_else(|| self.cells(il, pos + t));
+                    let cells = cells.map(AttentionCells::Selected).unwrap_or_else(|| self.cells(il, pos + t));
                     self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, &cells, pos + t, rope[t])
                 }).collect();
                 if self.cfg.separate_attention_gate() {
@@ -549,6 +704,18 @@ impl<'a> Model<'a> {
         }
         let (h, _) = self.hc_read(&last, "output_hc_");
         self.mv(&self.w.get("output.weight").unwrap(), &h)
+    }
+
+    /// Worker-only decoder: the artifact contains no embedding/head and cannot be used for local generation.
+    pub fn load_stage(g: &'a Gguf, range: std::ops::Range<usize>) -> anyhow::Result<Self> {
+        anyhow::ensure!(crate::gguf::verified_stage(g, &range), "stage must be authenticated before loading");
+        let cfg = ModelConfig::from_stage(g, range.clone())?;
+        crate::gguf::validate_stage(&cfg, g, range)?;
+        let w = Weights::for_stage(g, &cfg);
+        let m = Self { cfg, w, loras: Vec::new(), draft_model: None, ple: None,
+            fast_matvec: false, matrix_offload: Default::default(), lora_rt: HashMap::new() };
+        CpuStage::supported(&m)?;
+        Ok(m)
     }
 
     pub fn load(g: &'a Gguf) -> anyhow::Result<Model<'a>> { Self::load_with_lora(g, &[]) }
@@ -1628,7 +1795,7 @@ impl<'a> Model<'a> {
 
     fn attention(&self, il: usize, h: &[f32], kc: &mut CpuKv, vc: &mut CpuKv, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
         -> Vec<f32> {
-        let cells = self.qsa(il, h, ik, pos, rope_pos).unwrap_or_else(|| self.cells(il, pos));
+        let cells = self.qsa(il, h, ik, pos, rope_pos).map(AttentionCells::Selected).unwrap_or_else(|| self.cells(il, pos));
         let h = &*self.dense_rot(il, h);
         let q = OnceCell::new();
         let mut qg = self.mv_cached(&self.t(il, "attn_q.weight"), h, &q);
@@ -1647,14 +1814,15 @@ impl<'a> Model<'a> {
     }
 
     /// The cache cells row `pos` attends to without QSA: all up to it, or the window of a sliding-window layer.
-    fn cells(&self, il: usize, pos: usize) -> Vec<usize> {
+    fn cells(&self, il: usize, pos: usize) -> AttentionCells {
         let c = &self.cfg;
-        if c.swa.get(il).copied().unwrap_or(false) { ((pos + 1).saturating_sub(c.n_swa)..=pos).collect() } else { (0..pos + 1).collect() }
+        let start = if c.swa.get(il).copied().unwrap_or(false) { (pos + 1).saturating_sub(c.n_swa) } else { 0 };
+        AttentionCells::Range(start..pos + 1)
     }
 
     /// The token's part of `attention` between its projections and `attn_output`: q/k norms and RoPE, the cache
     /// append, attention over `cells` and the output gate. Returns the input of `attn_output` before `dense_rot`.
-    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut CpuKv, vc: &mut CpuKv, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
+    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut CpuKv, vc: &mut CpuKv, cells: &AttentionCells, pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
         let c = &self.cfg;
         let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
         let sinks = if c.attn_sinks { self.f(il, "attn_sinks.weight") } else { Default::default() };
@@ -1688,16 +1856,16 @@ impl<'a> Model<'a> {
         let mix_head = |i: usize, oh: &mut [f32], sc: &mut [f32]| {
             let g = i / (nh / nkv);
             let qh = &q[i * hd..(i + 1) * hd];
-            for (&t, s) in cells.iter().zip(sc.iter_mut()) {
-                let t = slot(t);
+            for (i, s) in sc.iter_mut().enumerate() {
+                let t = slot(cells.at(i));
                 let mut dot = 0.0;
                 kc.for_head((t * nkv + g) * hd, hd, |i, x| dot += qh[i] * x);
                 *s = dot * scale;
             }
             ops::softmax_sink(sc, sinks.get(i).copied());
-            for (&t, p) in cells.iter().zip(sc.iter()) {
-                let t = slot(t);
-                vc.for_head((t * nkv + g) * hd, hd, |i, x| oh[i] += p * x);
+            for (i, p) in sc.iter().enumerate() {
+                let t = slot(cells.at(i));
+                vc.add_head((t * nkv + g) * hd, *p, oh);
             }
             if c.q_gate {
                 let gate = &qg[i * qs + hd..(i + 1) * qs];
@@ -1710,8 +1878,25 @@ impl<'a> Model<'a> {
                 |sc, (i, oh)| mix_head(i, oh, sc),
             );
         } else {
-            let mut sc = vec![0.0; cells.len()];
-            for (i, oh) in out.chunks_exact_mut(hd).enumerate() { mix_head(i, oh, &mut sc); }
+            let mut mix = |sc: &mut [f32]| {
+                for (i, oh) in out.chunks_exact_mut(hd).enumerate() { mix_head(i, oh, sc); }
+            };
+            // Reuse one small score buffer on the model thread rather than one
+            // allocation per layer. Large contexts use temporary buffers so an
+            // unloaded model cannot retain an unbounded thread-local allocation.
+            const SCORE_CACHE_LIMIT: usize = 8192;
+            thread_local! {
+                static SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            if cells.len() <= SCORE_CACHE_LIMIT {
+                SCORES.with(|s| {
+                    let mut s = s.borrow_mut();
+                    s.resize(cells.len(), 0.0);
+                    mix(&mut s);
+                });
+            } else {
+                mix(&mut vec![0.0; cells.len()]);
+            }
         }
         out
     }
@@ -2497,6 +2682,37 @@ mod tests {
         {
             let m = Model::load(&g).unwrap();
             assert!(m.cfg.qkv_bias() && !m.cfg.qk_norm());
+            for ty in [CpuKvType::F32, CpuKvType::F16, CpuKvType::Q8] {
+                let mut cached = State::with_kv(&m.cfg, ty, ty);
+                cached.context_limit = Some(256);
+                cached.enable_paged(&m.cfg);
+                let ids = (0..70).map(|i| i % 4).collect::<Vec<u32>>();
+                let cold = |ids: &[u32]| m.prefill(&mut State::with_kv(&m.cfg, ty, ty), ids, &mut |_| {});
+                assert_eq!(m.prefill_reusing(&mut cached, &ids, &mut |_| {}, || false).unwrap(), (cold(&ids), 0));
+                let _ = m.step(&mut cached, 2);
+                cached.record_cache_token(2);
+                let _ = m.step(&mut cached, 3);
+                cached.record_cache_token(3);
+                let mut continued = ids.clone();
+                continued.extend([2,3,0]);
+                assert_eq!(m.prefill_reusing(&mut cached, &continued, &mut |_| {}, || false).unwrap(), (cold(&continued), 72));
+                assert_eq!(m.prefill_reusing(&mut cached, &ids, &mut |_| {}, || false).unwrap(), (cold(&ids), 69));
+                let mut rewritten = ids[..65].to_vec();
+                rewritten.extend([3, 2, 1]);
+                assert_eq!(m.prefill_reusing(&mut cached, &rewritten, &mut |_| {}, || false).unwrap(), (cold(&rewritten), 65));
+                let mut shorter = ids[..4].to_vec();
+                shorter.push(0);
+                assert_eq!(m.prefill_reusing(&mut cached, &shorter, &mut |_| {}, || false).unwrap(), (cold(&shorter), 4));
+                let LayerState::Attn { k: CpuKv::Paged { pages, .. }, .. } = &cached.layers[0] else { panic!("expected paged cache") };
+                assert_eq!(pages.len(), 1);
+                cached.set_cache_owner(2);
+                assert_eq!(m.prefill_reusing(&mut cached, &rewritten, &mut |_| {}, || false).unwrap(), (cold(&rewritten), 0));
+                assert!(m.prefill_reusing(&mut cached, &[0;257], &mut |_| {}, || false).is_err());
+                let cancel = std::cell::Cell::new(false);
+                assert!(m.prefill_reusing(&mut cached, &ids, &mut |_| cancel.set(true), || cancel.get()).is_err());
+                assert_eq!(cached.pos, 0);
+                assert_eq!(m.prefill_reusing(&mut cached, &ids, &mut |_| {}, || false).unwrap().1, 0);
+            }
             let mut state = State::new(&m.cfg);
             let h = (0.5f32 + eps).sqrt().recip();
             let logits = |x: [f32;2]| {
@@ -3005,6 +3221,32 @@ mod tests {
 #[cfg(test)]
 mod cpu_rpc_real_tests {
     use super::*;
+    #[test]
+    #[ignore = "requires real dense Qwen2/Qwen3 GGUF via KITT_CPU_RPC_TEST_MODEL"]
+    fn cpu_text_prefix_paged_matches_cold_reference() {
+        let file = std::env::var("KITT_CPU_RPC_TEST_MODEL").expect("set KITT_CPU_RPC_TEST_MODEL");
+        let g = Gguf::open(Path::new(&file)).unwrap();
+        let m = Model::load(&g).unwrap();
+        for ty in [CpuKvType::F32, CpuKvType::F16, CpuKvType::Q8] {
+            let ids = [100, 200, 300, 400];
+            let mut state = State::with_kv(&m.cfg, ty, ty);
+            state.enable_paged(&m.cfg);
+            state.context_limit = Some(16);
+            let start = std::time::Instant::now();
+            let (cold, n) = m.prefill_reusing(&mut state, &ids, &mut |_| {}, || false).unwrap();
+            let cold_elapsed = start.elapsed();
+            assert_eq!(n, 0);
+            let start = std::time::Instant::now();
+            let (warm, n) = m.prefill_reusing(&mut state, &ids, &mut |_| {}, || false).unwrap();
+            eprintln!("{ty:?}: cold {:?}, warm {:?}, reused {n}/{}", cold_elapsed, start.elapsed(), ids.len());
+            assert_eq!((warm, n), (cold, 3));
+            let rewritten = [100, 200, 500, 600];
+            let (l, n) = m.prefill_reusing(&mut state, &rewritten, &mut |_| {}, || false).unwrap();
+            assert_eq!(n, 2);
+            assert_eq!(l, m.prefill(&mut State::with_kv(&m.cfg, ty, ty), &rewritten, &mut |_| {}));
+        }
+    }
+
     #[test]
     #[ignore = "requires real dense Qwen2/Qwen3 GGUF via KITT_CPU_RPC_TEST_MODEL"]
     fn cpu_rpc_partition_matches_f16_reference() {

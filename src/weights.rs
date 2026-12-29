@@ -163,6 +163,11 @@ impl<'a> Weights<'a> {
         Self::new_with_aux(g, None)
     }
 
+    pub(crate) fn for_stage(g: &'a Gguf, c: &ModelConfig) -> Self {
+        Self { g, aux_g: None, aliases: c.aliases, phys_layer: c.phys_layer.clone(),
+            built: HashMap::new(), baked: HashMap::new(), lora_baked: Default::default(), repacked: Vec::new() }
+    }
+
     pub fn new_with_aux(g: &'a Gguf, aux_g: Option<&'a Gguf>) -> anyhow::Result<Weights<'a>> {
         let c = ModelConfig::from_gguf(g)?;
         let mut w = Weights {

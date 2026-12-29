@@ -110,6 +110,7 @@ fn chunk(a: &HostAttn, q: &[f32], lim: &[usize], p0: usize, p1: usize, q8_fast: 
     chunk_generic(a, q, lim, p0, p1)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn softmax_rows(sc: &mut [f32], nh: usize, n: usize) -> (Vec<f32>, Vec<f32>) {
     let mut m = vec![f32::NEG_INFINITY; nh];
     let mut l = vec![0f32; nh];

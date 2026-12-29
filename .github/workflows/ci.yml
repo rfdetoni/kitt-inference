@@ -8,15 +8,20 @@ permissions:
   contents: read
 jobs:
   build:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       matrix:
         os: [ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
       RUSTFLAGS: -C target-cpu=x86-64-v3
+      KITT_INFERENCE_BUILD_REVISION: ${{ github.sha }}
       CARGO_PROFILE_RELEASE_DEBUG: '0'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
       - run: rustup update stable
@@ -33,3 +38,38 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./tests/test_install.ps1
+
+      - name: Package pinned x86-64-v3 runtime
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python tools/package-prebuilt.py
+      - name: Attest build provenance
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-path: dist/*.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: runtime-${{ runner.os }}
+          path: dist/*.zip
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: runtime-*
+          path: dist
+          merge-multiple: true
+      - name: Publish immutable commit-scoped bundles
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test -f dist/kitt-inference-linux-amd64-v3.zip
+          test -f dist/kitt-inference-windows-amd64-v3.zip
+          gh release create "runtime-${GITHUB_SHA}" --target "$GITHUB_SHA" --title "KITT runtime ${GITHUB_SHA}" --notes "Commit-scoped x86-64-v3 runtime; verify GitHub build provenance before extracting." --prerelease --latest=false dist/*.zip

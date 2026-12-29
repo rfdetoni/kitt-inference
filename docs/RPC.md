@@ -75,3 +75,26 @@ whose weights, context cache and scratch exceed the measured budget.
 The CPU stage uses the native reference decoder, so mixed CPU/GPU performance
 and raw token parity require physical qualification. Android still requires
 the signed APK/foreground service integration.
+
+### Scoped dense CPU stage artifacts
+
+For a plain dense Qwen2/Qwen3 single-file GGUF, the coordinator may export an exact contiguous interval before loading the worker. The resulting artifact contains only that interval's tensor bytes, exact architecture metadata, original checkpoint identity, and the vocabulary size (not vocabulary weights). It is not a standalone model.
+
+```sh
+kitt-inference rpc-export --model model.gguf --layer-range 0:4 --output stage.gguf
+kitt-inference rpc-worker --model stage.gguf --backend cpu --kv f16 --layer-range 0:4 --stage-sha256 "$AUTHENTICATED_STAGE_SHA256" --stage-origin "$AUTHENTICATED_CHECKPOINT_IDENTITY"
+```
+
+The authenticated coordinator must bind the raw stage SHA-256, range and original KITT checkpoint identity into its signed placement. Never trust the stage's self-declared origin. A worker confirms the artifact digest and exact scope before listening; generic generation cannot load the stage. The host must use the matching explicit layer split. GPU stages, split-source GGUFs, MoE, LoRA, recurrent/looped and speculative models retain the full-model route. This command does not distribute weights itself.
+Remote prefill uses a bounded FIFO between stages: each worker runs a
+different prompt chunk concurrently, and the Host consumes complete chunks in
+order. It retains exact F32 wire rows and one in-flight request per worker.
+Microbatches are bounded by the smallest negotiated nonzero worker chunk and
+the Host buffer, allowing overlap even if an entire prompt fits in that buffer.
+This applies to single-slot non-recurrent text prefill with no draft heads,
+image positions, shared PLE history or periodic expert adaptation; `STRATA_PF_PIPE=0` selects the sequential reference.
+A failed pipeline resets all layers instead of continuing a partial prompt;
+a broken transport is closed and must be re-established. Decode remains
+causally sequential. The memory bound is one queued activation chunk per hop
+plus the chunk each stage is computing (and reusable per-connection wire
+buffers). A physical mixed GPU/CPU cluster is required to measure speedup.

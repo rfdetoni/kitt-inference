@@ -88,12 +88,23 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--backend NAME` | `cuda` if it loads, else `vulkan` | `cuda`, `vulkan` or `hip` (AMD through ROCm, see [HIP.md](HIP.md)). |
 | `--device LIST` | `0` | GPU index, or several. See [Several GPUs](#several-gpus). |
 | `--fast-cpu` | off | Without `--gpu`: a faster CPU path, for a machine without a usable GPU. |
+| `--cpu-kv f32/f16/q8` | f32 for dense Qwen2/Qwen3 | Explicit host KV precision; f16 and q8 save memory but can change logits. CPU only. |
 | `--threads N` | calibrated, else the cores | CPU threads for expert work. `--gpu` and `--fast-cpu` runs count physical cores (Linux, Windows and macOS), other runs logical ones. |
 | `--mmproj PATH` | an `mmproj*.gguf` next to the model | Projector for image input. See [VISION.md](VISION.md). |
 | `--lora PATH:SCALE` | none | LoRA adapter at run time. See [LORA.md](LORA.md). |
 | `--ple FILE` | below | Qwen3.8 Flash-Next: the GGUF with the n-gram table. Or `STRATA_PLE`. |
 | `--preset FILE` | none | Reads flags from a file. See [Presets](#presets). |
 | `--verbose` | off | Prints the developer lines: what the driver offers, memory details, worker counters. Add them to a bug report. |
+
+Plain dense Qwen2/Qwen3 CPU servers retain one same-owner token prefix (including
+committed output tokens). Repeat requests or edited histories skip the common
+prefix and recompute the final prompt token for fresh logits. A different API
+key/session, image prompt, model reload, or reset cannot reuse that prefix.
+KV grows in 64-token pages rather than copying a full growing allocation; the
+CPU context planner conservatively budgets the selected precision. Q8 uses
+one signed byte per value plus a float scale per head; F16/Q8 are opt-in,
+not bit-equivalent to default F32. The native GPU/Guest RPC and state interchange
+formats are unchanged.
 
 - `--fast-cpu`: on an i5-8365U with UHD 620, Qwen3.5 2B IQ4_XS decodes 7.6 tok/s against 2.5 tok/s on Vulkan. Greedy
   text can differ from the CPU reference at a near tie.
@@ -587,6 +598,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_CHUNK_MIN=N`, `STRATA_CHUNK_MAX=N` | `--chunk dynamic`: tokens the buffer holds at rest (default 256, at most `--ctx`) and the most it grows to for a prompt (default 16384, at most `--ctx`); values under 64 are ignored. A longer prompt is prefilled in several passes, and more of them when the host buffer caps the growth. |
 | `STRATA_CPU_PREFILL_CHUNK` | Tokens per `--fast-cpu` prefill chunk (default 32). |
 | `STRATA_CPU_SHARED_INT=1` | `--fast-cpu`: the shared integer path also for the Q and IQ types with their own kernels. |
+| `STRATA_ARM_I8MM=1` | ARM64 `--fast-cpu`: opt in to SMMLA when the OS reports I8MM; otherwise keep SDOT/NEON. Benchmark on the target device before enabling. |
 | `STRATA_PTQ1_REPACK=0` | Keeps the file's PTQ1_0 layout: no RAM copy, slower. |
 | `STRATA_AVX512=1` | AVX-512 kernels for CPU experts, in a build for a CPU with AVX-512 VNNI and VBMI. Not in the release binaries. Greedy output can change at a near tie. |
 | `STRATA_TQ_F32=1` | f32 kernel for the CPU experts of trellis files (Gyro TQ2_T, TQK6, TQK7). Slower, and greedy output differs. |
@@ -612,6 +624,20 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_PREFILL_PROTECT=0` | Lets a prompt place experts freely. By default a prompt in `serve` moves at most 10% of the expert slots. |
 | `STRATA_RESET_COUNTS=1` | Turns that `serve` behaviour on for other commands. |
 | `STRATA_INKLING2_MODEL` | Path to the GGUF for `tests/inkling2_forward.rs` only. |
+
+On ARM64, the shared integer path for Q4_K, Q6_K, Q4_0, Q4_1 and
+Q8_0 dispatches to NEON or DotProd (SDOT) based on runtime feature detection,
+including Android. Single-vector and four-vector grouped affine dots retain
+their scalar integer sums and floating-point accumulation order.
+`STRATA_SCALAR` disables this SIMD dispatch. For diagnostics, I8MM is
+explicitly opt-in; it computes two unused cross-products in a single-vector
+dot and may be slower than DotProd. The reference CPU mode independently uses NEON to decode these five formats
+into exactly the same F32 weights as the scalar decoder, without changing
+activation precision or matvec accumulation order, including scoped CPU RPC.
+`--fast-cpu` uses quantized activations, so this is not a claim of identical
+logits to reference F32, GPU or other engines. Device throughput, battery and
+thermal behavior must be measured on physical hardware.
+
 
 Inkling 2:
 

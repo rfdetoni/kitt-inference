@@ -3,6 +3,8 @@
 
 pub mod tables;
 pub mod tq_lut;
+#[cfg(target_arch = "aarch64")]
+mod arm;
 
 use half::{bf16, f16};
 use tables::*;
@@ -88,6 +90,13 @@ pub(crate) fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
 
 /// Dequantize `dst.len()` elements; `src` must hold exactly `ty.row_bytes(dst.len())` bytes.
 pub fn dequant_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), ty.row_bytes(dst.len() as u64));
+    #[cfg(target_arch = "aarch64")]
+    if arm::row(ty, src, dst) { return; }
+    dequant_row_scalar(ty, src, dst);
+}
+
+fn dequant_row_scalar(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
     let (be, bb) = (ty.block_elems(), ty.block_bytes());
     debug_assert_eq!(src.len(), ty.row_bytes(dst.len() as u64));
     // F32 rows (the small Qwen3.5 projections and norms, read on every token) without a match per value.

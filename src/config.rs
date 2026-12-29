@@ -412,7 +412,15 @@ pub const OWN_ARCHS: [&str; 11] = ["gemma4", "glm5-next", "deepseek41", crate::h
 
 impl ModelConfig {
     pub fn from_gguf(g: &Gguf) -> anyhow::Result<ModelConfig> {
+        ensure!(!g.meta.contains_key("kitt.stage.origin"), "scoped artifact requires rpc-worker with explicit digest and range");
+        Self::from_gguf_impl(g, None)
+    }
+    pub(crate) fn from_stage(g: &Gguf, range: std::ops::Range<usize>) -> anyhow::Result<ModelConfig> {
+        Self::from_gguf_impl(g, Some(range))
+    }
+    fn from_gguf_impl(g: &Gguf, stage: Option<std::ops::Range<usize>>) -> anyhow::Result<ModelConfig> {
         let arch = g.get("general.architecture")?.as_str().context("general.architecture")?.to_string();
+        ensure!(stage.is_none() || matches!(arch.as_str(), "qwen2" | "qwen3"), "unsupported scoped architecture");
         let Some(a) = self::arch(&arch) else {
             ensure!(!OWN_ARCHS.contains(&arch.as_str()), "'{arch}' models run with chat, generate, bench and serve only");
             bail!("unsupported architecture '{arch}' (supported: qwen2, qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe, muse-glimmer, nanbeige, ouro (fixed CPU), llama [Llama-3 BPE + explicit RoPE factors], granitemoe, smollm3)")
@@ -541,7 +549,7 @@ impl ModelConfig {
         };
         let first_missing = (0..n_layer).find(|&il| !has_blk(il));
         let phys_layer: Vec<usize> = (0..n_layer).map(|il| {
-            if full_stack_loop { il % n_phys } else if has_blk(il) {
+            if full_stack_loop { il % n_phys } else if stage.is_some() || has_blk(il) {
                 il
             } else if let Some((st, en)) = loop_span {
                 st + (il.saturating_sub(st)) % (en - st)
@@ -569,7 +577,11 @@ impl ModelConfig {
         };
         let n_swa = opt("attention.sliding_window");
         anyhow::ensure!(!swa.contains(&true) || n_swa > 0, "sliding-window layers without attention.sliding_window");
-        let emb = g.tensors.get("token_embd.weight").context("missing tensor token_embd.weight")?;
+        let stage_dims;
+        let emb_dims = if stage.is_some() {
+            stage_dims = vec![n_embd as u64, g.get("kitt.stage.vocab")?.as_u64().context("missing scoped vocabulary size")?];
+            &stage_dims
+        } else { &g.tensors.get("token_embd.weight").context("missing tensor token_embd.weight")?.dims };
         if full_stack_loop {
             let nkv = req("attention.head_count_kv")?;
             let ff = req("feed_forward_length")?;
@@ -588,7 +600,7 @@ impl ModelConfig {
             ensure!(g.meta.get("prism.hadamard.version").is_none()
                 && g.meta.get(&format!("{arch}.rope.dimension_sections")).is_none()
                 && !g.tensors.contains_key("blk.0.attn_sinks.weight"), "unsupported {arch} extension");
-            ensure!(emb.dims.len() == 2 && emb.dims[0] == n_embd as u64 && emb.dims[1] > 0, "invalid {arch} embeddings");
+            ensure!(emb_dims.len() == 2 && emb_dims[0] == n_embd as u64 && emb_dims[1] > 0, "invalid {arch} embeddings");
             let check = |name: &str, dims: &[usize]| -> anyhow::Result<()> {
                 let t = g.tensors.get(name).with_context(|| format!("missing {arch} tensor {name}"))?;
                 ensure!(t.dims.iter().copied().eq(dims.iter().map(|&d| d as u64)), "{name}: expected {dims:?}, got {:?}", t.dims);
@@ -597,7 +609,7 @@ impl ModelConfig {
                 Ok(())
             };
             check("output_norm.weight", &[n_embd])?;
-            if ouro || g.tensors.contains_key("output.weight") { check("output.weight", &[n_embd, emb.dims[1] as usize])?; }
+            if ouro || g.tensors.contains_key("output.weight") { check("output.weight", &[n_embd, emb_dims[1] as usize])?; }
             for il in 0..n_phys {
                 for (suffix, dims) in [
                     ("attn_norm.weight", &[n_embd][..]), ("ffn_norm.weight", &[n_embd]),
@@ -644,8 +656,8 @@ impl ModelConfig {
             let q = n_head as u64 * hd;
             let kv = nkv as u64 * hd;
             let ff = opt("feed_forward_length") as u64;
-            ensure!(emb.dims.len() == 2 && emb.dims[0] == ne && emb.dims[1] > 0, "invalid Muse Glimmer embeddings");
-            check("output.weight", &[ne, emb.dims[1]])?;
+            ensure!(emb_dims.len() == 2 && emb_dims[0] == ne && emb_dims[1] > 0, "invalid Muse Glimmer embeddings");
+            check("output.weight", &[ne, emb_dims[1]])?;
             check("output_norm.weight", &[ne])?;
             for il in 0..n_layer {
                 for (suffix, dims) in [
@@ -686,7 +698,7 @@ impl ModelConfig {
                 && g.meta.iter().filter(|(k, _)| k.starts_with("qwen2.rope.scaling."))
                     .all(|(k, v)| k == "qwen2.rope.scaling.type" && v.as_str() == Some("none")),
                 "unsupported dense Qwen2 geometry or rotary scaling");
-            ensure!(emb.dims.len() == 2 && emb.dims[0] == n_embd as u64 && emb.dims[1] > 0,
+            ensure!(emb_dims.len() == 2 && emb_dims[0] == n_embd as u64 && emb_dims[1] > 0,
                 "invalid Qwen2 embedding dimensions");
             let ne = n_embd as u64;
             let kv = nkv.checked_mul(head_dim).context("Qwen2 KV width overflow")? as u64;
@@ -698,10 +710,12 @@ impl ModelConfig {
                 ensure!(!bias || ty == crate::quant::GgmlType::F32, "{name}: expected F32 bias");
                 Ok(())
             };
-            check("token_embd.weight", &[ne, emb.dims[1]], false)?;
-            check("output_norm.weight", &[ne], false)?;
-            if g.tensors.contains_key("output.weight") { check("output.weight", &[ne, emb.dims[1]], false)?; }
-            for il in 0..n_layer {
+            if stage.is_none() {
+                check("token_embd.weight", &[ne, emb_dims[1]], false)?;
+                check("output_norm.weight", &[ne], false)?;
+                if g.tensors.contains_key("output.weight") { check("output.weight", &[ne, emb_dims[1]], false)?; }
+            }
+            for il in stage.clone().unwrap_or(0..n_layer) {
                 for (suffix, dims, bias) in [
                     ("attn_norm.weight", &[ne][..], false), ("ffn_norm.weight", &[ne], false),
                     ("attn_q.weight", &[ne, ne], false), ("attn_k.weight", &[ne, kv], false),
@@ -754,10 +768,10 @@ impl ModelConfig {
                 crate::quant::GgmlType::from_u32(t.ty)?;
                 Ok(())
             };
-            ensure!(emb.dims.len() == 2 && emb.dims[0] == n_embd as u64 && emb.dims[1] > 0,
+            ensure!(emb_dims.len() == 2 && emb_dims[0] == n_embd as u64 && emb_dims[1] > 0,
                 "invalid Llama-3 embeddings");
             check("output_norm.weight", &[n_embd])?;
-            if g.tensors.contains_key("output.weight") { check("output.weight", &[n_embd, emb.dims[1] as usize])?; }
+            if g.tensors.contains_key("output.weight") { check("output.weight", &[n_embd, emb_dims[1] as usize])?; }
             for il in 0..n_layer {
                 for (suffix, dims) in [
                     ("attn_norm.weight", &[n_embd][..]), ("ffn_norm.weight", &[n_embd]),
@@ -842,9 +856,9 @@ impl ModelConfig {
             let kv = nkv as u64 * head_dim as u64;
             let ex = n_expert as u64;
             let ff = ff as u64;
-            ensure!(emb.dims.len() == 2 && emb.dims[0] == ne && emb.dims[1] > 0, "invalid Granite embeddings");
+            ensure!(emb_dims.len() == 2 && emb_dims[0] == ne && emb_dims[1] > 0, "invalid Granite embeddings");
             check("output_norm.weight", &[ne])?;
-            if g.tensors.contains_key("output.weight") { check("output.weight", &[ne, emb.dims[1]])?; }
+            if g.tensors.contains_key("output.weight") { check("output.weight", &[ne, emb_dims[1]])?; }
             for il in 0..n_layer {
                 for (suffix, dims) in [
                     ("attn_norm.weight", &[ne][..]), ("ffn_norm.weight", &[ne]),
@@ -876,7 +890,7 @@ impl ModelConfig {
             }),
             rope_base: if muse { f("rope.freq_base_swa").or_else(|| f("rope.freq_base")).unwrap_or(500000.0) } else { f("rope.freq_base").unwrap_or(10000.0) },
             eps: f("attention.layer_norm_rms_epsilon").context("missing rms epsilon")?,
-            n_vocab: emb.dims[1] as usize,
+            n_vocab: emb_dims[1] as usize,
             n_ff: opt("feed_forward_length"),
             n_expert,
             n_expert_used: opt("expert_used_count"),

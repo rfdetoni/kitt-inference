@@ -1587,9 +1587,13 @@ impl Stats {
 /// This machine's memory and CPU use and this process's resident memory, as JSON for the chat page. CPU use is
 /// over the time since the previous call. Linux and Windows; elsewhere only the thread count.
 pub fn system() -> Value {
+    #[cfg(any(target_os = "linux", windows))]
     static PREV: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
-    let mut v = serde_json::json!({"threads": std::thread::available_parallelism().map_or(0, |n| n.get())});
+    let v = serde_json::json!({"threads": std::thread::available_parallelism().map_or(0, |n| n.get())});
+    #[cfg(any(target_os = "linux", windows))]
+    let mut v = v;
     // (busy, total) CPU time since boot, in any unit.
+    #[cfg(any(target_os = "linux", windows))]
     let cpu_pct = |busy: u64, total: u64| -> Value {
         let mut p = PREV.lock().unwrap();
         let (db, dt) = (busy.saturating_sub(p.0), total.saturating_sub(p.1));
@@ -1631,8 +1635,6 @@ pub fn system() -> Value {
         if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut p, size_of::<ProcMem>() as u32) } != 0 { v["rss"] = (p.ws as u64).into(); }
         if let Ok(n) = std::env::var("PROCESSOR_IDENTIFIER") { v["cpu"] = n.into(); }
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
-    let _ = cpu_pct;
     v
 }
 

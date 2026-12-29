@@ -10,7 +10,7 @@ use super::{gq_min, prefill::HandOut, GpuModel};
 use crate::backend::Backend;
 use crate::model::{CpuStage, Model};
 use anyhow::{bail, ensure, Context};
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::ops::Range;
 use std::time::Duration;
@@ -91,24 +91,40 @@ pub const ERR: u8 = 12;
 
 pub fn write_frame(w: &mut impl Write, op: u8, body: &[u8]) -> io::Result<()> {
     if body.len() > MAX_FRAME { return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("message of {} bytes", body.len()))); }
-    let mut b = Vec::with_capacity(5 + body.len());
-    b.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    b.push(op);
-    b.extend_from_slice(body);
-    w.write_all(&b)
+    let mut header = [0u8; 5];
+    header[..4].copy_from_slice(&(body.len() as u32).to_le_bytes());
+    header[4] = op;
+    // Send header and body without making a second full-size frame copy. A
+    // short vectored write may end inside either slice.
+    let mut iov = [IoSlice::new(&header), IoSlice::new(body)];
+    let mut pending = &mut iov[..];
+    while !pending.is_empty() {
+        match w.write_vectored(pending) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => IoSlice::advance_slices(&mut pending, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 pub fn read_frame(r: &mut impl Read) -> io::Result<(u8, Vec<u8>)> { read_frame_max(r, MAX_FRAME) }
 
-/// `read_frame` of a body up to `max` bytes.
 fn read_frame_max(r: &mut impl Read, max: usize) -> io::Result<(u8, Vec<u8>)> {
+    let mut b = Vec::new();
+    let op = read_frame_into(r, max, &mut b)?;
+    Ok((op, b))
+}
+
+fn read_frame_into(r: &mut impl Read, max: usize, b: &mut Vec<u8>) -> io::Result<u8> {
     let mut h = [0u8; 5];
     r.read_exact(&mut h)?;
     let n = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
     if n > max { return Err(io::Error::new(io::ErrorKind::InvalidData, format!("message of {n} bytes"))); }
-    let mut b = vec![0u8; n];
-    r.read_exact(&mut b)?;
-    Ok((h[4], b))
+    b.resize(n, 0);
+    r.read_exact(b)?;
+    Ok(h[4])
 }
 
 /// A frame body being written.
@@ -168,6 +184,8 @@ pub struct Remote {
     pub range: Range<usize>,
     /// The worker's prefill chunk (0: it has none, the prompt goes through its decode step).
     chunk: usize,
+    tx: Vec<u8>,
+    rx: Vec<u8>,
 }
 
 impl Remote {
@@ -180,10 +198,12 @@ impl Remote {
         let secs = std::env::var("STRATA_RPC_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
         s.set_read_timeout(Some(Duration::from_secs(secs)))?;
         s.set_write_timeout(Some(Duration::from_secs(secs)))?;
-        Ok(Remote { s, addr: addr.to_string(), range: 0..0, chunk: 0 })
+        Ok(Remote { s, addr: addr.to_string(), range: 0..0, chunk: 0, tx: Vec::new(), rx: Vec::new() })
     }
 
     fn lost(&self, e: io::Error) -> anyhow::Error {
+        // A partial frame cannot be retried on the same stream.
+        let _ = self.s.shutdown(std::net::Shutdown::Both);
         if e.kind() == io::ErrorKind::UnexpectedEof { anyhow::anyhow!("lost connection to worker {}: it closed the connection", self.addr) }
         else { anyhow::anyhow!("lost connection to worker {}: {e}", self.addr) }
     }
@@ -226,29 +246,107 @@ impl Remote {
         Ok((nsnap, k))
     }
 
-    /// Run `nt` rows at position `pos` through the worker's layers: `rows` becomes their output.
-    pub fn step(&mut self, pos: usize, nt: usize, rows: &mut Vec<f32>) -> anyhow::Result<()> {
-        self.send(STEP, &Body::new().u64(pos as u64).u32(nt as u32).f32s(rows).0)?;
-        let out = Rd(&self.recv(ROWS)?).f32s()?;
-        ensure!(out.len() == rows.len(), "worker {}: {} values for {}", self.addr, out.len(), rows.len());
-        *rows = out;
+    /// Exchange rows using reusable buffers and decode directly into the
+    /// caller's allocation. Error responses retain the same wire contract.
+    fn exchange_rows(&mut self, op: u8, pos: usize, nt: usize, toks: &[u32], rows: &mut [f32]) -> anyhow::Result<()> {
+        let mut body = Body(std::mem::take(&mut self.tx));
+        body.0.clear();
+        body = body.u64(pos as u64);
+        body = if op == STEP { body.u32(nt as u32) } else { body.u32s(toks) };
+        body = body.f32s(rows);
+        let sent = write_frame(&mut self.s, op, &body.0);
+        self.tx = body.0;
+        sent.map_err(|e| self.lost(e))?;
+        let limit = rows.len().checked_mul(4).and_then(|n| n.checked_add(4)).context("RPC rows overflow")?.max(65536);
+        let op = read_frame_into(&mut self.s, limit.min(MAX_FRAME), &mut self.rx).map_err(|e| self.lost(e))?;
+        if op == ERR { bail!("worker {}: {}", self.addr, Rd(&self.rx).str().unwrap_or_else(|_| "error".into())); }
+        ensure!(op == ROWS, "worker {}: unexpected answer {op}", self.addr);
+        let mut rd = Rd(&self.rx);
+        let words = rd.words()?;
+        ensure!(rd.0.is_empty(), "worker {}: unexpected ROWS fields", self.addr);
+        // Validate the count before touching the caller's rows.
+        ensure!(self.rx.len() == 4 + 4 * rows.len(), "worker {}: incorrect row count", self.addr);
+        for (row, word) in rows.iter_mut().zip(words) { *row = f32::from_le_bytes(word); }
         Ok(())
+    }
+
+    /// Run `nt` rows at position `pos` through the worker's layers: `rows` becomes their output.
+    pub fn step(&mut self, pos: usize, nt: usize, rows: &mut [f32]) -> anyhow::Result<()> {
+        self.exchange_rows(STEP, pos, nt, &[], rows)
     }
 
     /// `step` for a prompt's `toks` at `pos`, in the worker's prefill chunks.
     pub fn prefill(&mut self, pos: usize, toks: &[u32], rows: &mut [f32]) -> anyhow::Result<()> {
-        let d = rows.len() / toks.len().max(1);
-        let n = if self.chunk == 0 { 1 } else { self.chunk };
+        if toks.is_empty() { ensure!(rows.is_empty(), "RPC rows without tokens"); return Ok(()); }
+        ensure!(!rows.is_empty() && rows.len() % toks.len() == 0, "RPC row width mismatch");
+        let d = rows.len() / toks.len();
+        let n = self.chunk.max(1).min(toks.len());
         for (i, (ch, r)) in toks.chunks(n).zip(rows.chunks_mut(n * d)).enumerate() {
             let op = if self.chunk == 0 { STEP } else { PREFILL };
-            let body = if op == STEP { Body::new().u64((pos + i * n) as u64).u32(1).f32s(r) } else { Body::new().u64((pos + i * n) as u64).u32s(ch).f32s(r) };
-            self.send(op, &body.0)?;
-            let out = Rd(&self.recv(ROWS)?).f32s()?;
-            ensure!(out.len() == r.len(), "worker {}: {} values for {}", self.addr, out.len(), r.len());
-            r.copy_from_slice(&out);
+            self.exchange_rows(op, pos + i * n, ch.len(), ch, r)?;
         }
         Ok(())
     }
+
+}
+
+/// A CPU worker may negotiate a much smaller microbatch than the Host's
+/// GPU buffer. Use that size to expose overlap even for shorter prompts.
+pub(super) fn pipeline_chunk(remotes: &[Remote], host_chunk: usize) -> usize {
+    remotes.iter().filter_map(|r| (r.chunk > 0).then_some(r.chunk)).fold(host_chunk, usize::min)
+}
+
+/// A bounded FIFO per stage allows worker k to compute chunk i+1 while
+/// worker k+1 or the host computes chunk i. Each connection has exactly one
+/// owner and no more than one outstanding RPC, preserving its KV order.
+pub(super) fn pipeline(
+    remotes: &mut [Remote], pos: usize, tokens: &[u32], chunk: usize,
+    mut embed: impl FnMut(&[u32]) -> Vec<f32> + Send,
+    mut consume: impl FnMut(&[u32], &[f32]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    use std::sync::mpsc::sync_channel;
+    ensure!(chunk > 0, "zero RPC pipeline chunk");
+    std::thread::scope(|scope| {
+        let (tx, mut rx) = sync_channel::<(usize, Vec<f32>)>(1);
+        let source = scope.spawn(move || {
+            for (i, toks) in tokens.chunks(chunk).enumerate() {
+                if tx.send((i, embed(toks))).is_err() { break; }
+            }
+        });
+        let mut workers = Vec::with_capacity(remotes.len());
+        for remote in remotes {
+            let input = rx;
+            let (tx, output) = sync_channel(1);
+            rx = output;
+            workers.push(scope.spawn(move || -> anyhow::Result<()> {
+                for (i, mut rows) in input {
+                    let start = i * chunk;
+                    remote.prefill(pos + start, &tokens[start..(start + chunk).min(tokens.len())], &mut rows)?;
+                    if tx.send((i, rows)).is_err() { break; }
+                }
+                Ok(())
+            }));
+        }
+        let mut count = 0;
+        let mut result = Ok(());
+        for (i, rows) in &rx {
+            let start = i * chunk;
+            result = consume(&tokens[start..(start + chunk).min(tokens.len())], &rows);
+            if result.is_err() { break; }
+            count += 1;
+        }
+        // Dropping the last receiver propagates cancellation back through
+        // all bounded queues, so joining never waits for a blocked sender.
+        drop(rx);
+        for worker in workers.into_iter().rev() {
+            let r = worker.join().unwrap_or_else(|_| Err(anyhow::anyhow!("RPC pipeline stage panicked")));
+            if result.is_ok() { result = r; }
+        }
+        if source.join().is_err() && result.is_ok() { bail!("RPC pipeline embedding stage panicked"); }
+        result?;
+        ensure!(count == tokens.len().div_ceil(chunk), "RPC pipeline stopped before last chunk");
+        Ok(())
+    })
 }
 
 /// Check exact model weight bytes, rather than only file size and metadata.
@@ -318,25 +416,26 @@ fn serve_client<'a>(m: &'a Model<'a>, open: Option<&dyn Fn() -> anyhow::Result<B
     let (mut gpu, mut g): (Option<Box<dyn Backend>>, Option<GpuModel<'a>>) = (None, None);
     let mut cpu = None;
     let (mut first, mut pending, want) = (true, None::<String>, key());
+    let mut b = Vec::new();
     let r = loop {
         let is_first = std::mem::take(&mut first);
-        let f = if is_first { read_frame_max(&mut s, 256 + want.len().max(256)) } else if cpu_max.is_some() {
-            read_frame_max(&mut s, m.cfg.n_embd.saturating_mul(32 * 4).saturating_add(4096).min(MAX_FRAME))
-        } else { read_frame(&mut s) };
+        let f = if is_first { read_frame_into(&mut s, 256 + want.len().max(256), &mut b) } else if cpu_max.is_some() {
+            read_frame_into(&mut s, m.cfg.n_embd.saturating_mul(32 * 4).saturating_add(4096).min(MAX_FRAME), &mut b)
+        } else { read_frame_into(&mut s, MAX_FRAME, &mut b) };
         if is_first {
             // Anyone on the network can connect: only a HELLO gets further.
-            let (op, b) = f.as_ref().map_err(|e| match e.kind() {
+            let op = f.as_ref().map_err(|e| match e.kind() {
                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => anyhow::anyhow!("sent nothing for 10 s"),
                 _ => anyhow::anyhow!("{e}"),
             })?;
-            if !(*op == HELLO && hello_ok(b, &want)) {
+            if !(*op == HELLO && hello_ok(&b, &want)) {
                 let msg = "RPC HELLO rejected: protocol, build or key mismatch";
                 let _ = write_frame(&mut s, ERR, &Body::new().str(msg).0);
                 bail!("{msg}");
             }
             s.set_read_timeout(None)?;
         }
-        let (op, b) = match f {
+        let op = match f {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break Ok(()),
             Err(e) => break Err(e.into()),
@@ -498,7 +597,7 @@ impl GpuModel<'_> {
     }
 
     /// The worker's forward of `nt` rows at `pos`, as `pass` runs a part before the last.
-    fn rpc_step(&mut self, pos: usize, nt: usize, rows: &[f32]) -> anyhow::Result<Vec<f32>> {
+    pub fn rpc_step(&mut self, pos: usize, nt: usize, rows: &[f32]) -> anyhow::Result<Vec<f32>> {
         self.rpc_check(pos, nt, rows.len())?;
         ensure!(nt <= self.tmax(), "a step of {nt} rows, the worker takes {}", self.tmax());
         self.kv_room(nt)?;
@@ -573,6 +672,51 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires real dense Qwen2/Qwen3 GGUF via KITT_CPU_RPC_TEST_MODEL"]
+    fn cpu_pipeline_wire_real_model() {
+        let path = std::env::var("KITT_CPU_RPC_TEST_MODEL").unwrap();
+        let g = crate::gguf::Gguf::open(std::path::Path::new(&path)).unwrap();
+        let m = Model::load(&g).unwrap();
+        let tokens = [123, 42, 11, 17, 19];
+        let mut first = CpuStage::new(&m, 0..1, 16, 2, u64::MAX).unwrap();
+        let mut second = CpuStage::new(&m, 1..2, 16, 2, u64::MAX).unwrap();
+        let mut expected = Vec::new();
+        for (i, ch) in tokens.chunks(2).enumerate() {
+            let mut rows: Vec<f32> = ch.iter().flat_map(|&t| m.embed(t)).collect();
+            first.forward(&m, i * 2, ch.len(), &mut rows).unwrap();
+            second.forward(&m, i * 2, ch.len(), &mut rows).unwrap();
+            expected.extend(rows);
+        }
+        std::thread::scope(|scope| {
+            let mut remote = Vec::new();
+            let mut handles = Vec::new();
+            for layer in 0..2 {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap().to_string();
+                let path = &path;
+                handles.push(scope.spawn(move || {
+                    let (socket, _) = listener.accept().unwrap();
+                    let gguf = crate::gguf::Gguf::open(std::path::Path::new(path)).unwrap();
+                    let model = Model::load(&gguf).unwrap();
+                    let opts = WorkerOpts { kv: "f16/f16".into(), llama_numerics: false, fixed_experts: false,
+                        vram_margin: 0, allowed_layers: Some(layer..layer+1) };
+                    serve_client(&model, None, &opts, Some(512 << 20), socket).unwrap();
+                }));
+                let mut r = Remote::connect(&addr).unwrap();
+                r.hello().unwrap();
+                r.load(layer..layer+1, 16, 2, 0, "f16/f16", false, false).unwrap();
+                remote.push(r);
+            }
+            let mut actual = Vec::new();
+            pipeline(&mut remote, 0, &tokens, 2, |ch| ch.iter().flat_map(|&t| m.embed(t)).collect(),
+                |_, rows| { actual.extend_from_slice(rows); Ok(()) }).unwrap();
+            assert_eq!(actual, expected);
+            drop(remote);
+            for handle in handles { handle.join().unwrap(); }
+        });
+    }
+
+    #[test]
     fn parent_guard_rejects_invalid_pid() {
         for v in ["", "0", "1", "-2", "invalid"] { assert!(guard_expected_parent(v).is_err()); }
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -593,6 +737,97 @@ mod tests {
         let f = r.f32s().unwrap();
         assert_eq!(f.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), [1.5f32, -0.0, f32::MIN_POSITIVE].map(f32::to_bits));
         assert!(r.0.is_empty());
+    }
+
+    #[test]
+    fn vectored_short_writes_keep_exact_frame() {
+        struct Short(Vec<u8>);
+        impl Write for Short {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                let n = data.len().min(2);
+                self.0.extend_from_slice(&data[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        for data in [&b""[..], &b"abcdef"[..]] {
+            let mut w = Short(Vec::new());
+            write_frame(&mut w, RESET, data).unwrap();
+            assert_eq!(w.0, frame(RESET, data));
+        }
+    }
+
+    #[test]
+    fn bounded_rpc_pipeline_overlaps_stages_and_preserves_order() {
+        use std::sync::mpsc::channel;
+        let a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut r = [Remote::connect(&a.local_addr().unwrap().to_string()).unwrap(),
+                     Remote::connect(&b.local_addr().unwrap().to_string()).unwrap()];
+        for remote in &mut r { remote.chunk = 2; }
+        assert_eq!(pipeline_chunk(&r, 4096), 2);
+        assert_eq!(pipeline_chunk(&r, 1), 1);
+        let (progress_tx, progress_rx) = channel();
+        let tokens = [10, 11, 12, 13, 14];
+        std::thread::scope(|scope| {
+            let left = scope.spawn(move || {
+                let (mut socket, _) = a.accept().unwrap();
+                for (i, ch) in tokens.chunks(2).enumerate() {
+                    let (op, body) = read_frame(&mut socket).unwrap();
+                    assert_eq!(op, PREFILL);
+                    let mut rd = Rd(&body);
+                    assert_eq!(rd.u64().unwrap(), 4 + (i * 2) as u64);
+                    assert_eq!(rd.u32s().unwrap(), ch);
+                    let mut rows = rd.f32s().unwrap();
+                    if i == 1 { progress_tx.send(()).unwrap(); }
+                    for x in &mut rows { *x += 1.0; }
+                    write_frame(&mut socket, ROWS, &Body::new().f32s(&rows).0).unwrap();
+                }
+            });
+            let right = scope.spawn(move || {
+                let (mut socket, _) = b.accept().unwrap();
+                for (i, ch) in tokens.chunks(2).enumerate() {
+                    let (op, body) = read_frame(&mut socket).unwrap();
+                    assert_eq!(op, PREFILL);
+                    let mut rd = Rd(&body);
+                    assert_eq!(rd.u64().unwrap(), 4 + (i * 2) as u64);
+                    assert_eq!(rd.u32s().unwrap(), ch);
+                    let mut rows = rd.f32s().unwrap();
+                    // Stage 2 deliberately cannot finish its first chunk until
+                    // stage 1 starts the second one: sequential execution fails.
+                    if i == 0 { progress_rx.recv_timeout(Duration::from_secs(5)).unwrap(); }
+                    for x in &mut rows { *x *= 2.0; }
+                    write_frame(&mut socket, ROWS, &Body::new().f32s(&rows).0).unwrap();
+                }
+            });
+            let mut seen = Vec::new();
+            pipeline(&mut r, 4, &tokens, 2, |ch| ch.iter().map(|&t| t as f32).collect(), |ch, rows| {
+                assert_eq!(rows, ch.iter().map(|&t| 2.0 * (t as f32 + 1.0)).collect::<Vec<_>>());
+                seen.extend_from_slice(ch);
+                Ok(())
+            }).unwrap();
+            assert_eq!(seen, tokens);
+            left.join().unwrap();
+            right.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn rpc_pipeline_worker_failure_drains_without_hanging() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut remote = Remote::connect(&listener.local_addr().unwrap().to_string()).unwrap();
+        remote.chunk = 1;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                read_frame(&mut socket).unwrap();
+                write_frame(&mut socket, ERR, &Body::new().str("injected failure").0).unwrap();
+            });
+            let result = pipeline(&mut [remote], 0, &[1; 100], 1, |ch| vec![0.0; ch.len()], |_, _| {
+                panic!("must not consume an errored row")
+            });
+            assert!(result.unwrap_err().to_string().contains("injected failure"));
+        });
     }
 
     #[test]

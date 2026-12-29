@@ -583,15 +583,7 @@ fn cpu_layer(layout: Layout, layer: Layer) -> anyhow::Result<LayerState> {
 }
 
 fn cpu_state(layers: Vec<LayerState>, tokens: usize) -> State {
-    State {
-        layers,
-        pos: tokens,
-        kv_types: (CpuKvType::F16, CpuKvType::F16),
-        context_limit: None,
-        rope_pos: [tokens as i32; 4],
-        ple_hist: Vec::new(),
-        ple_prev: [-1; 2],
-    }
+    State::from_imported_f16(layers, tokens)
 }
 
 /// Build a new CPU state without modifying a live sequence. The next call to

@@ -9,6 +9,9 @@ use crate::weights::Tensor;
 use half::f16;
 use rayon::prelude::*;
 
+#[cfg(target_arch = "aarch64")]
+mod arm;
+
 /// `bs` holds the sums of the 16 groups of 16 `qs`, for the min terms of Q2_K and Q4_K.
 #[derive(Clone)]
 #[cfg_attr(target_feature = "avx2", repr(C, align(32)))]
@@ -423,7 +426,9 @@ fn grouped_affine_dot<const N: usize, const BYTES: usize, const ELEMS: usize, co
                 let q = &x.qs[first..first + GROUP];
                 #[cfg(target_feature = "avx2")]
                 let dot = if SIMD { avx2::signed_codes_dot(w, q) } else { signed_codes_dot(w, q) };
-                #[cfg(not(target_feature = "avx2"))]
+                #[cfg(target_arch = "aarch64")]
+                let dot = if SIMD { arm::signed_codes_dot(w, q) } else { signed_codes_dot(w, q) };
+                #[cfg(not(any(target_feature = "avx2", target_arch = "aarch64")))]
                 let dot = signed_codes_dot(w, q);
                 let bias = if offset == 0.0 {
                     0.0
@@ -4164,10 +4169,17 @@ fn prefer_shared_int() -> bool {
         || (!cfg!(target_feature = "avx2") && std::env::var_os("STRATA_SCALAR").is_none()))
 }
 
+#[cfg(target_arch = "aarch64")]
+fn arm_affine_type(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q8_0)
+}
+
 pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
     #[cfg(target_feature = "avx2")]
     let simd = std::env::var_os("STRATA_SCALAR").is_none();
     if prefer_shared_int() {
+        #[cfg(target_arch = "aarch64")]
+        if arm_affine_type(ty) && arm::available() { return affine_dot1::<true>(ty); }
         #[cfg(target_feature = "avx2")]
         if simd {
             if let Some(dot) = affine_dot1::<true>(ty) { return Some(dot); }
@@ -4270,6 +4282,8 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
     #[cfg(target_feature = "avx2")]
     let simd = std::env::var_os("STRATA_SCALAR").is_none();
     if prefer_shared_int() {
+        #[cfg(target_arch = "aarch64")]
+        if arm_affine_type(ty) && arm::available() { return affine_kernel::<4, true>(ty); }
         #[cfg(target_feature = "avx2")]
         if simd {
             if let Some(dot) = affine_kernel::<4, true>(ty) { return Some(dot); }

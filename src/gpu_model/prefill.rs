@@ -295,7 +295,13 @@ impl GpuModel<'_> {
         // so the later chunks run with the placement the first ones showed (0 = off, the default; untested on real hardware).
         let every = std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let nchunks = tokens.len().div_ceil(chunk);
-        if self.pipe_ok(every, nchunks) {
+        let rpc_chunk = super::rpc::pipeline_chunk(&self.rpc, chunk);
+        if !self.rpc.is_empty() && tokens.len().div_ceil(rpc_chunk) > 1 && every == 0 && self.slots() == 1
+            && self.pf_mrope.is_none() && self.ple_ring.is_none() && self.rope_offset == 0
+            && !self.has_delta() && !self.has_dflash() && !self.has_ext_draft() && self.tail().mtp.is_none()
+            && std::env::var("STRATA_PF_PIPE").map_or(true, |v| v != "0") {
+            self.prefill_rpc_pipeline(tokens, rpc_chunk, between)?;
+        } else if self.pipe_ok(every, nchunks) {
             self.prefill_pipelined(tokens, chunk)?;
         } else {
             for (i, ch) in tokens.chunks(chunk).enumerate() {
@@ -321,6 +327,57 @@ impl GpuModel<'_> {
         g.gemv(s.output.as_ref().unwrap(), h, s.logits.addr())?;
         s.muse_softcap(s.logits.addr(), 1)?;
         g.get::<f32>(&s.logits, 0, s.m.cfg.n_vocab)
+    }
+
+    /// Pipeline remote stages independently, then run the local layers in
+    /// order on the host's original thread. Only remote connections are lent
+    /// to stage threads; no GPU context crosses a thread boundary.
+    fn prefill_rpc_pipeline(&mut self, tokens: &[u32], chunk: usize,
+        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        use rayon::prelude::*;
+        let (m, ne, hcn, pos) = (self.m, self.m.cfg.n_embd, self.m.cfg.hc_n.max(1), self.pos);
+        let mut remotes = std::mem::take(&mut self.rpc);
+        let mut first = true;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::rpc::pipeline(&mut remotes, pos, tokens, chunk, |toks| {
+                let mut rows = vec![0.0; toks.len() * ne * hcn];
+                rows.par_chunks_mut(ne * hcn).zip(toks.par_iter()).for_each(|(row, &token)| {
+                    let (first, rest) = row.split_at_mut(ne);
+                    m.embed_into(token, first);
+                    for h in rest.chunks_mut(ne) { h.copy_from_slice(first); }
+                });
+                rows
+            }, |toks, rows| {
+                if !first {
+                    // Only one slot is allowed for RPC, so between cannot
+                    // run another decode; still honor cancellation/error.
+                    let (cur, pos) = (self.cur, self.pos);
+                    between(self)?;
+                    self.use_slot(cur);
+                    anyhow::ensure!(self.pos == pos, "RPC pipeline callback changed sequence position");
+                }
+                first = false;
+                self.kv_room(toks.len())?;
+                self.prefill_chunk(toks, Some((rows, &[])), None)?;
+                crate::term::prefilled(toks.len());
+                Ok(())
+            })
+        }));
+        self.rpc = remotes;
+        // A failed pipeline can leave different workers at different
+        // positions. Never resume or replay a partially committed prompt.
+        // Reset the entire session before another request can use its KV.
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                self.reset().with_context(|| format!("RPC pipeline failed ({e:#}); session reset also failed"))?;
+                Err(e)
+            }
+            Err(panic) => {
+                let _ = self.reset();
+                std::panic::resume_unwind(panic)
+            }
+        }
     }
 
     /// Whether `prefill_with` may pipeline this prompt over the parts of a `--device` split: one request

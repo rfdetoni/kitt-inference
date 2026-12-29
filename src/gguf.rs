@@ -800,6 +800,195 @@ fn write_gguf_file(out_gguf: &Path, kvs: &[u8], nkv: u64, prepared: &[(String, V
     Ok(())
 }
 
+/// A compact decoder-stage artifact. Only block tensors and architecture metadata are included.
+pub fn export_stage(source: &Path, output: &Path, range: std::ops::Range<usize>) -> anyhow::Result<()> {
+    use std::borrow::Cow;
+    let g = Gguf::open(source)?;
+    let c = crate::config::ModelConfig::from_gguf(&g)?;
+    validate_stage(&c, &g, range.clone())?;
+    anyhow::ensure!(source != output && !output.exists(), "stage output must be a new file");
+    anyhow::ensure!(g.files.len() == 1, "scoped export currently requires a single GGUF");
+    let mut kvs = Vec::new();
+    let mut nkv = 0;
+    // Reuse exact GGUF metadata encoding; omit tokenizer, model labels and auxiliary metadata.
+    let mut cur = Cur { b: &g.files[0].0.0, p: 16 };
+    let count = cur.u64()?;
+    let prefix = format!("{}.", c.arch);
+    for _ in 0..count {
+        let start = cur.p;
+        let key = cur.str()?;
+        let ty = cur.u32()?;
+        let _ = cur.val(ty)?;
+        if key == "general.architecture" || key.starts_with(&prefix) {
+            kvs.extend_from_slice(&cur.b[start..cur.p]);
+            nkv += 1;
+        }
+    }
+    let mut origin = Vec::new();
+    push_gguf_str(&mut origin, g.standalone_checkpoint_identity());
+    push_gguf_kv(&mut kvs, &mut nkv, "kitt.stage.origin", 8, &origin);
+    for (key, val) in [("kitt.stage.start", range.start), ("kitt.stage.end", range.end), ("kitt.stage.vocab", c.n_vocab)] {
+        push_gguf_kv(&mut kvs, &mut nkv, key, 10, &(val as u64).to_le_bytes());
+    }
+    let prepared: Vec<_> = g.tensors.values().filter(|t| stage_layer(&t.name).is_some_and(|i| range.contains(&i)))
+        .map(|t| (t.name.clone(), t.dims.clone(), t.ty, Cow::Borrowed(g.bytes(t)))).collect();
+    write_gguf_file(output, &kvs, nkv, &prepared)?;
+    Ok(())
+}
+
+fn stage_layer(name: &str) -> Option<usize> {
+    name.strip_prefix("blk.")?.split_once('.')?.0.parse().ok()
+}
+
+/// Verify all expected tensor geometries before any worker can execute a forward pass.
+pub(crate) fn validate_stage(c: &crate::config::ModelConfig, g: &Gguf, range: std::ops::Range<usize>) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    ensure!(matches!(c.arch.as_str(), "qwen2" | "qwen3") && c.n_expert == 0 && c.n_nextn == 0
+        && c.hc_n == 0 && c.mhc_streams == 0 && c.n_embd_ple == 0 && c.idx_n_head == 0
+        && c.mrope_sections.is_none() && c.hadamard.is_none() && !c.attn_sinks
+        && c.phys_layer.iter().copied().eq(0..c.n_layer) && c.layers.iter().all(|v| matches!(v, crate::config::LayerKind::Attn))
+        && c.n_layer <= 512 && c.n_embd > 0 && c.n_head_kv > 0 && c.n_head % c.n_head_kv == 0
+        && c.head_dim > 0 && c.n_rot <= c.head_dim && c.n_rot % 2 == 0 && c.n_ff > 0
+        && c.eps.is_finite() && c.eps > 0.0 && c.rope_base.is_finite() && c.rope_base > 0.0,
+        "unsupported scoped dense decoder geometry");
+    ensure!(range.start < range.end && range.end < c.n_layer, "scoped range must exclude final layer");
+    let ne = c.n_embd as u64;
+    let q = c.n_head.checked_mul(c.head_dim).context("Q width overflow")? as u64;
+    let kv = c.n_head_kv.checked_mul(c.head_dim).context("KV width overflow")? as u64;
+    let ff = c.n_ff as u64;
+    for i in range.clone() {
+        let check = |suffix: &str, dims: &[u64]| -> anyhow::Result<()> {
+            let name = format!("blk.{i}.{suffix}");
+            let t = g.tensors.get(&name).with_context(|| format!("missing scoped tensor {name}"))?;
+            ensure!(t.dims == dims, "{name}: invalid shape {:?}", t.dims);
+            let ty = GgmlType::from_u32(t.ty)?;
+            ensure!(dims[0] % ty.block_elems() as u64 == 0, "{name}: invalid quant block width");
+            Ok(())
+        };
+        for (suffix, dims) in [
+            ("attn_norm.weight", &[ne][..]), ("ffn_norm.weight", &[ne]),
+            ("attn_q.weight", &[ne,q]), ("attn_k.weight", &[ne,kv]), ("attn_v.weight", &[ne,kv]),
+            ("attn_output.weight", &[q,ne]), ("ffn_gate.weight", &[ne,ff]), ("ffn_up.weight", &[ne,ff]), ("ffn_down.weight", &[ff,ne])
+        ] { check(suffix, dims)?; }
+        if c.qkv_bias() { for (suffix, dims) in [("attn_q.bias", q), ("attn_k.bias", kv), ("attn_v.bias", kv)] { check(suffix, &[dims])?; } }
+        if c.qk_norm() { for suffix in ["attn_q_norm.weight","attn_k_norm.weight"] { check(suffix, &[c.head_dim as u64])?; } }
+    }
+    for t in g.tensors.values() {
+        if let Some(i) = stage_layer(&t.name).filter(|i| range.contains(i)) {
+            let suffix = t.name.splitn(3, '.').nth(2).unwrap_or("");
+            ensure!(matches!(suffix, "attn_norm.weight"|"ffn_norm.weight"|"attn_q.weight"|"attn_k.weight"|"attn_v.weight"|"attn_output.weight"|"ffn_gate.weight"|"ffn_up.weight"|"ffn_down.weight"|"attn_q.bias"|"attn_k.bias"|"attn_v.bias"|"attn_q_norm.weight"|"attn_k_norm.weight"), "unsupported scoped tensor blk.{i}.{suffix}");
+            GgmlType::from_u32(t.ty)?;
+        } else { ensure!(!g.meta.contains_key("kitt.stage.origin"), "scoped artifact contains unassigned tensors"); }
+    }
+    Ok(())
+}
+
+pub(crate) fn verified_stage(g: &Gguf, range: &std::ops::Range<usize>) -> bool {
+    g.standalone_checkpoint_identity.get().is_some_and(|id| g.meta.get("kitt.stage.origin").and_then(Value::as_str) == Some(id.as_str()))
+        && g.meta.get("kitt.stage.start").and_then(Value::as_u64) == Some(range.start as u64)
+        && g.meta.get("kitt.stage.end").and_then(Value::as_u64) == Some(range.end as u64)
+}
+
+/// Open a stage only with an independently supplied authenticated artifact digest and original checkpoint identity.
+pub fn open_stage(path: &Path, range: std::ops::Range<usize>, digest: &str, origin: &str) -> anyhow::Result<Gguf> {
+    use anyhow::ensure;
+    let is_hash = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    ensure!(is_hash(digest) && is_hash(origin), "invalid stage identity");
+    let g = Gguf::head(path)?;
+    let mut h = crate::identity::Sha256::new();
+    h.update(&g.files[0].0.0);
+    ensure!(h.finish_hex() == digest, "stage SHA-256 mismatch");
+    ensure!(g.get("kitt.stage.origin")?.as_str() == Some(origin)
+        && g.get("kitt.stage.start")?.as_u64() == Some(range.start as u64)
+        && g.get("kitt.stage.end")?.as_u64() == Some(range.end as u64), "stage scope or origin mismatch");
+    let c = crate::config::ModelConfig::from_stage(&g, range.clone())?;
+    validate_stage(&c, &g, range)?;
+    g.standalone_checkpoint_identity.set(origin.to_string()).map_err(|_| anyhow::anyhow!("stage identity already initialized"))?;
+    Ok(g)
+}
+
+#[cfg(test)]
+mod stage_tests {
+    use super::*;
+    fn batch_parity(a: &crate::model::Model<'_>, b: &crate::model::Model<'_>, range: std::ops::Range<usize>) {
+        use crate::model::CpuStage;
+        let mut tokenwise = CpuStage::new(a,range.clone(),8,1,u64::MAX).unwrap();
+        let mut batched = CpuStage::new(b,range,8,3,u64::MAX).unwrap();
+        let width = a.cfg.n_embd;
+        let mut parity = |pos: usize, count: usize, token: u32| {
+            let mut x = Vec::new();
+            for i in 0..count { x.extend(a.embed(token + i as u32)); }
+            let mut y = x.clone();
+            for (i, row) in x.chunks_exact_mut(width).enumerate() {
+                tokenwise.forward(a,pos + i,1,row).unwrap();
+            }
+            batched.forward(b,pos,count,&mut y).unwrap();
+            assert_eq!(x,y);
+        };
+        parity(0,3,1);
+        parity(3,2,10);
+        // Replacement of already computed rows must match single-token rollback.
+        // Avoid using the closure while explicitly rewinding both independent caches.
+        drop(parity);
+        tokenwise.rewind(2).unwrap();
+        batched.rewind(2).unwrap();
+        let mut x = a.embed(3); x.extend(a.embed(4));
+        let mut y = x.clone();
+        for (i, row) in x.chunks_exact_mut(width).enumerate() { tokenwise.forward(a,2+i,1,row).unwrap(); }
+        batched.forward(b,2,2,&mut y).unwrap();
+        assert_eq!(x,y);
+    }
+    #[test]
+    #[ignore = "requires real dense model via KITT_INFERENCE_MODEL"]
+    fn real_scoped_stage_matches_original() {
+        use crate::model::Model;
+        let full = PathBuf::from(std::env::var_os("KITT_INFERENCE_MODEL").expect("KITT_INFERENCE_MODEL"));
+        let stage = std::env::temp_dir().join(format!("kitt-real-stage-{}.gguf",std::process::id()));
+        export_stage(&full, &stage, 1..2).unwrap();
+        let original = Gguf::head(&full).unwrap();
+        let origin = original.standalone_checkpoint_identity();
+        let mut h = crate::identity::Sha256::new();
+        h.update(&std::fs::read(&stage).unwrap());
+        let scoped = open_stage(&stage, 1..2, &h.finish_hex(), origin).unwrap();
+        let a = Model::load(&original).unwrap();
+        let b = Model::load_stage(&scoped, 1..2).unwrap();
+        batch_parity(&a,&b,1..2);
+        eprintln!("scoped bytes {}, full bytes {}",std::fs::metadata(&stage).unwrap().len(),std::fs::metadata(&full).unwrap().len());
+        drop((a,b));
+        drop((scoped,original));
+        std::fs::remove_file(stage).unwrap();
+    }
+    #[test]
+    fn compact_stage_matches_full_decoder_and_rejects_wrong_identity() {
+        use crate::model::Model;
+        let dir = std::env::temp_dir().join(format!("kitt-scoped-stage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let full = dir.join("full.gguf");
+        let stage = dir.join("stage.gguf");
+        crate::testutil::make_qwen3_layers(&full, 0, 5);
+        export_stage(&full, &stage, 1..3).unwrap();
+        let original = Gguf::head(&full).unwrap();
+        let origin = original.standalone_checkpoint_identity();
+        let mut h = crate::identity::Sha256::new();
+        h.update(&std::fs::read(&stage).unwrap());
+        let hash = h.finish_hex();
+        assert!(open_stage(&stage, 0..1, &hash, origin).is_err());
+        assert!(open_stage(&stage, 1..3, &"0".repeat(64), origin).is_err());
+        assert!(open_stage(&stage, 1..3, &hash, &"0".repeat(64)).is_err());
+        let scoped = open_stage(&stage, 1..3, &hash, origin).unwrap();
+        assert_eq!(scoped.standalone_checkpoint_identity(), origin);
+        assert!(scoped.tensors.keys().all(|n| n.starts_with("blk.1.") || n.starts_with("blk.2.")));
+        assert!(std::fs::metadata(&stage).unwrap().len() < std::fs::metadata(&full).unwrap().len() / 2);
+        assert!(Model::load(&scoped).is_err());
+        let a = Model::load(&original).unwrap();
+        let b = Model::load_stage(&scoped, 1..3).unwrap();
+        batch_parity(&a,&b,1..3);
+        drop((a,b));
+        drop((scoped,original));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// Returns true if `cfg_path` describes a `DFlashDraftModel` checkpoint.
 pub fn is_dflash_config(cfg_path: &Path) -> bool {
     let Ok(s) = std::fs::read_to_string(cfg_path) else { return false };

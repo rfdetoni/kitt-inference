@@ -278,7 +278,7 @@ struct Engine {
     /// cache types independently.
     #[arg(long, default_value = "f16", value_parser = parse_kv_arg)]
     kv: String,
-    /// Host KV precision: Ouro f32/f16; Youtu MLA f32/f16/q8; CPU Inkling f16/q8. Defaults are architecture-specific.
+    /// Host KV precision: dense Qwen2/Qwen3 f32/f16/q8; Ouro f32/f16; Youtu MLA f32/f16/q8; CPU Inkling f16/q8. Defaults are architecture-specific.
     #[arg(long, value_parser = ["f32", "f16", "q8"])]
     cpu_kv: Option<String>,
     /// K cache type; overrides the K half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
@@ -501,7 +501,9 @@ impl Runner<'_> {
     fn step(&mut self, t: u32) -> anyhow::Result<Vec<f32>> {
         match self { Runner::Cpu(m, st) => {
             anyhow::ensure!(st.context_limit.is_none_or(|limit| st.pos < limit), "CPU context is full");
-            Ok(m.step(st, t))
+            let logits = m.step(st, t);
+            st.record_cache_token(t);
+            Ok(logits)
         }, Runner::Gpu(g) => g.step(t), Runner::Slot(c) => Ok(c.step(t, true)?.1), Runner::Own(_) => anyhow::bail!("step on a model outside the main engine") }
     }
     /// Feed a prompt; returns the logits after its last token.
@@ -532,8 +534,12 @@ impl Runner<'_> {
             if keep > 0 { crate::detail!("chat: no system prefix ({} system ids, {keep} history ids)", s.len()); }
             0
         };
-        live.prefill_total(ids.len().saturating_sub(keep));
-        live.prefill_cached(keep);
+        let expected_reuse = match self {
+            Runner::Cpu(m, st) => if m.supports_cpu_prefix() { st.cached_prefix(&ids) } else { 0 },
+            _ => keep,
+        };
+        live.prefill_total(ids.len().saturating_sub(expected_reuse));
+        live.prefill_cached(expected_reuse);
         let (logits, reused) = match self {
             Runner::Gpu(g) => g.prefill_cached_with(&ids, sys, keep, &mut |_| {
                 if cancel.is_some_and(|c| c.load(Relaxed)) {
@@ -542,6 +548,8 @@ impl Runner<'_> {
                 Ok(())
             })?,
             Runner::Slot(c) => c.chat(&ids, sys, keep)?,
+            Runner::Cpu(m, st) => m.prefill_reusing(st, &ids, &mut term::prefilled,
+                || cancel.is_some_and(|c| c.load(Relaxed)))?,
             _ => {
                 if cancel.is_some_and(|c| c.load(Relaxed)) { anyhow::bail!("cancelled"); }
                 self.reset()?;
@@ -558,7 +566,7 @@ impl Runner<'_> {
     fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize, live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)> {
         live.prefill_total(p.ids.len());
         let (logits, reused) = match self {
-            Runner::Cpu(m, st) => { anyhow::ensure!(m.cfg.arch != "ouro", "Ouro supports text only"); *st = State::with_kv(&m.cfg, st.kv_types.0, st.kv_types.1); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
+            Runner::Cpu(m, st) => { anyhow::ensure!(m.cfg.arch != "ouro", "Ouro supports text only"); st.reset(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
             Runner::Gpu(g) => g.prefill_image_cached_with(p, embs, hashes, sys, keep, &mut |_| Ok(())),
             Runner::Slot(c) => c.chat_image(p, embs, hashes, sys, keep),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
@@ -582,7 +590,7 @@ impl Runner<'_> {
     }
     /// Forget the sequence so far.
     fn reset(&mut self) -> anyhow::Result<()> {
-        match self { Runner::Cpu(m, st) => { let limit = st.context_limit; *st = State::with_kv(&m.cfg, st.kv_types.0, st.kv_types.1); st.context_limit = limit; Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
+        match self { Runner::Cpu(m, st) => { st.reset(&m.cfg); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
     }
     /// Seconds spent waiting on CPU experts so far (GPU only).
     fn cpu_secs(&self) -> f64 { if let Runner::Gpu(g) = self { g.parts().map(|p| p.cpu_time.as_secs_f64()).sum() } else { 0.0 } }
@@ -730,8 +738,10 @@ impl Engine {
             anyhow::ensure!(!kitt_inference::config::OWN_ARCHS.contains(&arch),
                 "--ctx auto does not yet have a measured memory plan for {arch}; specify --ctx N");
         }
-        let ouro = g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("ouro");
-        anyhow::ensure!(self.cpu_kv.is_none() || (ouro && !self.gpu && self.cpu_kv.as_deref() != Some("q8")) || kitt_inference::mla_chat::is_arch(&g) || inkling, "--cpu-kv supports Ouro CPU (f32/f16), Youtu MLA (f32/f16/q8) and CPU Inkling (f16/q8)");
+        let arch = g.get("general.architecture").ok().and_then(|v| v.as_str());
+        let ouro = arch == Some("ouro");
+        let qwen_cpu = matches!(arch, Some("qwen2" | "qwen3")) && !self.gpu;
+        anyhow::ensure!(self.cpu_kv.is_none() || qwen_cpu || (ouro && !self.gpu && self.cpu_kv.as_deref() != Some("q8")) || kitt_inference::mla_chat::is_arch(&g) || inkling, "--cpu-kv supports dense Qwen2/Qwen3 CPU (f32/f16/q8), Ouro CPU (f32/f16), Youtu MLA (f32/f16/q8) and CPU Inkling (f16/q8)");
         if ouro {
             anyhow::ensure!(!self.gpu, "Ouro GPU execution is not qualified; use CPU");
             anyhow::ensure!(self.kv == "f16" && self.k.is_none() && self.v.is_none(),
@@ -1185,18 +1195,17 @@ impl Engine {
             GpuModel::auto_context(m, gpu, trained, self.chunk(), margin, room)?
         } else {
             let attention = c.layers.iter().filter(|&&k| k == kitt_inference::config::LayerKind::Attn).count();
-            let kv = if c.arch == "ouro" && self.cpu_kv.as_deref() == Some("f16") { kitt_inference::model::CpuKvType::F16 }
-                else { kitt_inference::model::CpuKvType::F32 };
+            let kv = kitt_inference::model::CpuKvType::parse(self.cpu_kv.as_deref().unwrap_or("f32"))?;
             let width = c.n_head_kv.checked_mul(kv.row_bytes(c.head_dim)).context("KV width overflow")?;
             anyhow::ensure!(attention > 0 && width > 0, "--ctx auto has no measured CPU attention geometry");
             kitt_inference::auto_context::largest_fitting(trained, |n|
                 kitt_inference::auto_context::cpu_attention_bytes(n, attention, width).is_some_and(|bytes| bytes <= room))
                 .context("no safe automatic context fits the measured CPU RAM headroom")?
         };
-        let cpu_mode = if c.arch == "ouro" && self.cpu_kv.as_deref() == Some("f16") { "CPU F16 KV" } else { "CPU F32 KV" };
+        let cpu_mode = format!("CPU {} KV", self.cpu_kv.as_deref().unwrap_or("f32"));
         anyhow::ensure!(self.ctx >= trained.min(128), "automatic context is too small for a usable server; free memory or specify --ctx N");
         say!("auto context: {} tokens (trained ceiling {}, {} MiB host room after reserves, {})",
-            self.ctx, trained, room >> 20, gpu.map_or(cpu_mode, |d| d.name()));
+            self.ctx, trained, room >> 20, gpu.map_or(cpu_mode.as_str(), |d| d.name()));
         Ok(())
     }
 
@@ -1209,14 +1218,26 @@ impl Engine {
             anyhow::ensure!(self.parallel <= 1 && self.rpc.is_empty() && self.mtp.unwrap_or(0) == 0,
                 "Looped models currently require a single sequence without RPC or external drafts");
         }
-        anyhow::ensure!(self.cpu_kv.is_none() || (m.cfg.arch == "ouro" && !self.gpu), "--cpu-kv currently supports Ouro CPU only");
-        let ouro_kv = if self.cpu_kv.as_deref() == Some("f16") { kitt_inference::model::CpuKvType::F16 }
-            else { kitt_inference::model::CpuKvType::F32 };
+        let qwen_cpu = !self.gpu && m.supports_cpu_prefix();
+        anyhow::ensure!(self.cpu_kv.is_none() || (m.cfg.arch == "ouro" && !self.gpu) || qwen_cpu,
+            "--cpu-kv requires Ouro or plain dense Qwen2/Qwen3 CPU");
+        let cpu_kv = kitt_inference::model::CpuKvType::parse(self.cpu_kv.as_deref().unwrap_or("f32"))?;
+        if qwen_cpu && self.cpu_kv.is_some() {
+            anyhow::ensure!(self.kv == "f16" && self.k.is_none() && self.v.is_none(),
+                "Qwen CPU uses --cpu-kv f32/f16/q8, not GPU KV flags");
+            let required = m.cfg.n_head_kv.checked_mul(cpu_kv.row_bytes(m.cfg.head_dim))
+                .and_then(|row| kitt_inference::auto_context::cpu_attention_bytes(self.ctx, m.cfg.n_layer, row))
+                .and_then(|n| n.checked_add(m.ram_estimate()))
+                .context("Qwen CPU KV size overflow")? as u64;
+            let available = memory::available_ram().map(|ram| ram.saturating_sub((self.ram_margin as u64).saturating_mul(1 << 20)));
+            anyhow::ensure!(self.ram_cap().is_none_or(|n| required <= n) && available.is_none_or(|n| required <= n),
+                "Qwen CPU KV exceeds host memory budget: reduce --ctx");
+        }
         if m.cfg.arch == "ouro" {
             anyhow::ensure!(!self.gpu, "Ouro GPU execution is not qualified; use CPU");
             let trained = m.w.g.get("ouro.context_length")?.as_u64().context("invalid Ouro context")?;
             anyhow::ensure!(self.ctx > 0 && self.ctx as u64 <= trained, "Ouro context exceeds trained limit or is zero");
-            let required = m.cfg.n_head_kv.checked_mul(ouro_kv.row_bytes(m.cfg.head_dim))
+            let required = m.cfg.n_head_kv.checked_mul(cpu_kv.row_bytes(m.cfg.head_dim))
                 .and_then(|row| kitt_inference::auto_context::cpu_kv_bytes(self.ctx, m.cfg.n_layer, row))
                 .and_then(|n| n.checked_add(m.ram_estimate()))
                 .context("Ouro CPU KV size overflow")? as u64;
@@ -1401,7 +1422,7 @@ impl Engine {
         // Every tuning value and where it came from, so a run says what it uses.
         let settings = |e: &Self, chunk: usize, mtp: usize, cache_ram_mb: usize| {
             // The `--kv` flag alone lies when `--k`/`--v` override a half: say the resolved combination.
-            let kv = if m.cfg.arch == "ouro" { e.cpu_kv.as_deref().unwrap_or("f32").to_owned() } else { match effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()) {
+            let kv = if !e.gpu && (m.cfg.arch == "ouro" || m.supports_cpu_prefix()) { e.cpu_kv.as_deref().unwrap_or("f32").to_owned() } else { match effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()) {
                 Ok((k, v)) if k == v => k,
                 Ok((k, v)) => format!("{k}/{v}"),
                 Err(_) => e.kv.clone(),
@@ -1419,9 +1440,9 @@ impl Engine {
             self.mtp = Some(mtp);
             let cache_mb = resolve_cache_ram_mb(self.cache_ram, cap_room_mb, memory::available_ram(), self.ram_margin, !self.rpc.is_empty());
             settings(self, 0, mtp, cache_mb);
-            let mut st = if m.cfg.arch == "ouro" { State::with_kv(&m.cfg, ouro_kv, ouro_kv) }
-                else { State::new(&m.cfg) };
-            if m.cfg.arch == "ouro" { st.context_limit = Some(self.ctx); }
+            let mut st = State::with_kv(&m.cfg, cpu_kv, cpu_kv);
+            st.context_limit = Some(self.ctx);
+            if qwen_cpu { st.enable_paged(&m.cfg); }
             return Ok(Runner::Cpu(m, st));
         };
         let (notes, parallel, mtp) = resolve_flags(true, self.parallel, self.mtp(), aux_heads)?;
@@ -1454,7 +1475,7 @@ impl Engine {
         let mut mtp = mtp;
         let (ns, k) = if self.parallel > 1 { (self.parallel, 0) } else { (1, mtp) };
         // `--rpc`: the workers load the first layers, this machine the rest. Once: a local retry below keeps them.
-        let (remotes, start, split) = if self.rpc.is_empty() {
+        let (mut remotes, start, split) = if self.rpc.is_empty() {
             // The layer split: `--split`, else the one `calibrate` measured as fastest for these devices, else by free VRAM.
             let split = match split_arg(self.split.as_deref(), self.device.len())? {
                 Some(s) => Some(s),
@@ -1551,6 +1572,9 @@ impl Engine {
             _ => {}
         }
         if !remotes.is_empty() {
+            if let Some(report) = std::env::var_os("KITT_RPC_CALIBRATION_REPORT") {
+                calibrate_rpc_stages(&mut g, &mut remotes, m, start, self.ctx, Path::new(&report))?;
+            }
             let line = remotes.iter().map(|(r, _, _)| format!("{}-{} on {}", r.range.start, r.range.end - 1, r.addr)).collect::<Vec<_>>().join(", ");
             say!("layers {line}, {start}-{} on this machine", m.cfg.n_layer - 1);
             let k = g.set_rpc(remotes);
@@ -2630,6 +2654,15 @@ fn json_out_path(s: &str) -> Result<PathBuf, String> {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Export only the assigned dense CPU decoder layers for authenticated RPC.
+    RpcExport {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        layer_range: String,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Serve layers of a model to another machine.
     RpcWorker {
         #[arg(long)]
@@ -2640,6 +2673,12 @@ enum Cmd {
         /// Restrict load requests to the exact assigned START:END layer range (end exclusive).
         #[arg(long)]
         layer_range: Option<String>,
+        /// Authenticated raw SHA-256 of a scoped artifact.
+        #[arg(long, requires_all = ["stage_origin", "layer_range"])]
+        stage_sha256: Option<String>,
+        /// Original full checkpoint identity, supplied by the trusted coordinator.
+        #[arg(long, requires = "stage_sha256")]
+        stage_origin: Option<String>,
         #[command(flatten)]
         engine: Engine,
     },
@@ -2977,6 +3016,61 @@ enum CalibrateSub {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+/// Measure actual loaded ranges using the same STEP path. This optional
+/// cold-start calibration never changes model state: each stage is reset
+/// before serving requests. The median includes real transfer latency.
+fn calibrate_rpc_stages(g: &mut GpuModel<'_>, remotes: &mut [(Remote, usize, usize)], m: &Model<'_>, start: usize, ctx: usize, report: &Path) -> anyhow::Result<()> {
+    use kitt_inference::gpu_model::rpc::{RESET, model_identity};
+    use std::time::Instant;
+    use std::io::Write;
+    if ctx < 5 || m.cfg.hc_n > 0 || !matches!(m.cfg.arch.as_str(), "qwen2" | "qwen3") { return Ok(()); }
+    let width = m.cfg.n_embd;
+    let input: Vec<f32> = (0..width).map(|i| ((i % 31) as f32 - 15.0) * 0.001).collect();
+    let mut samples = Vec::new();
+    for (remote, _, _) in remotes {
+        let mut times = Vec::with_capacity(4);
+        for pos in 0..5 {
+            let mut row = input.clone();
+            let t = Instant::now();
+            remote.step(pos, 1, &mut row)?;
+            let elapsed = t.elapsed().as_secs_f64() * 1000.0;
+            anyhow::ensure!(row.iter().all(|x| x.is_finite()), "nonfinite KITT RPC calibration output");
+            if pos != 0 { times.push(elapsed); }
+        }
+        remote.send(RESET, &[])?;
+        // A valid STEP at position zero is a barrier for the no-response
+        // RESET. A duplicate HELLO would violate the authenticated protocol.
+        let mut check = input.clone();
+        remote.step(0, 1, &mut check)?;
+        anyhow::ensure!(check.iter().all(|x| x.is_finite()), "nonfinite KITT RPC calibration reset output");
+        remote.send(RESET, &[])?;
+        times.sort_by(f64::total_cmp);
+        samples.push(serde_json::json!({"endpoint": remote.addr, "start": remote.range.start, "end": remote.range.end, "stage_ms": (times[1]+times[2])*0.5}));
+    }
+    let mut times = Vec::with_capacity(4);
+    for pos in 0..5 {
+        let t = Instant::now();
+        let row = g.rpc_step(pos, 1, &input)?;
+        let elapsed = t.elapsed().as_secs_f64() * 1000.0;
+        anyhow::ensure!(row.iter().all(|x| x.is_finite()), "nonfinite KITT host calibration output");
+        if pos != 0 { times.push(elapsed); }
+    }
+    g.reset()?;
+    times.sort_by(f64::total_cmp);
+    samples.push(serde_json::json!({"endpoint": "", "start": start, "end": m.cfg.n_layer, "stage_ms": (times[1]+times[2])*0.5}));
+    let result = serde_json::json!({"checkpoint":model_identity(m.w.g),"context":ctx,"samples":samples});
+    // The model has already been reset. A report write failure must not
+    // make the otherwise ready inference engine unavailable.
+    let write_report = || -> anyhow::Result<()> {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(report)?;
+        file.write_all(&serde_json::to_vec(&result)?)?;
+        file.sync_all()?;
+        Ok(())
+    };
+    if let Err(err) = write_report() { say!("KITT RPC calibration report not retained: {err}"); }
+    Ok(())
 }
 
 fn main() {
@@ -3349,6 +3443,13 @@ fn start() -> anyhow::Result<()> {
     run(cmd)
 }
 
+fn parse_stage_range(range: &str) -> anyhow::Result<std::ops::Range<usize>> {
+    let (a, b) = range.split_once(':').context("layer range expects START:END")?;
+    let (a, b): (usize, usize) = (a.parse()?, b.parse()?);
+    anyhow::ensure!(a < b, "invalid stage layer range");
+    Ok(a..b)
+}
+
 fn run(cmd: Cmd) -> anyhow::Result<()> {
     // The CPU kernels are chosen at compile time. A build without AVX2 (RUSTFLAGS in the environment replaces
     // .cargo/config.toml's target-cpu=native) runs MoE experts that miss the VRAM cache about 10x slower (#44).
@@ -3365,16 +3466,25 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             else { print!("{}", u.table()); println!("({})", f.display()); }
         }
         Cmd::Update { check } => kitt_inference::update::run(check)?,
-        Cmd::RpcWorker { model, addr, layer_range, mut engine } => {
+        Cmd::RpcExport { model, layer_range, output } => {
+            kitt_inference::gguf::export_stage(&model, &output, parse_stage_range(&layer_range)?)?;
+        }
+        Cmd::RpcWorker { model, addr, layer_range, stage_sha256, stage_origin, mut engine } => {
             kitt_inference::gpu_model::rpc::guard_parent()?;
             anyhow::ensure!(engine.device.len() == 1, "rpc-worker uses one GPU");
             anyhow::ensure!(engine.rpc.is_empty(), "rpc-worker does not take --rpc");
             let cpu = engine.backend.as_deref() == Some("cpu");
             engine.gpu = !cpu;
-            let g = engine.open_model(&model)?;
+            let scope = layer_range.as_deref().map(parse_stage_range).transpose()?;
+            let g = if let Some(digest) = stage_sha256.as_deref() {
+                anyhow::ensure!(cpu && engine.lora_specs().is_empty() && !engine.fast_cpu, "scoped artifact requires reference CPU backend without LoRA");
+                kitt_inference::gguf::open_stage(&model, scope.clone().context("missing scoped range")?, digest, stage_origin.as_deref().context("missing stage origin")?)?
+            } else { engine.open_model(&model)? };
             anyhow::ensure!(g.get("general.architecture").ok().and_then(|v| v.as_str()).is_none_or(|a| !kitt_inference::config::OWN_ARCHS.contains(&a)),
                 "--rpc needs a Qwen-family model");
-            let m = engine.load_inference_model(&g, None)?;
+            let m = if stage_sha256.is_some() {
+                Model::load_stage(&g, scope.clone().context("missing scoped range")?)?
+            } else { engine.load_inference_model(&g, None)? };
             kitt_inference::gpu_model::rpc::refuse(&m)?;
             if engine.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }
             if engine.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }
@@ -3491,7 +3601,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             println!("{}", json!({"schema":"kitt-reference/1", "engine_version":env!("CARGO_PKG_VERSION"), "backend":actual_backend,
                 "context":engine.ctx, "prompt_tokens":request.prompt.len(), "cached_tokens":0,
-                "cpu_kv": if matches!(&r, Runner::Cpu(..)) && m.cfg.arch == "ouro" { Some(engine.cpu_kv.as_deref().unwrap_or("f32")) } else { None },
+                "cpu_kv": if matches!(&r, Runner::Cpu(..)) && (m.cfg.arch == "ouro" || m.supports_cpu_prefix()) { Some(engine.cpu_kv.as_deref().unwrap_or("f32")) } else { None },
                 "handoff_layout_fingerprint":handoff_layout_fingerprint,
                 "temperature":0, "drafts":false, "token_ids":reference.token_ids,
                 "finish_reason":reference.finish_reason, "eos_token_ids":tok.eos_ids()}));
@@ -3940,7 +4050,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     model: &model,
                     ctx: engine.ctx,
                     chunk: engine.chunk(),
-                    kv: &engine.kv,
+                    kv: if matches!(&r, Runner::Cpu(..)) && (m.cfg.arch == "ouro" || m.supports_cpu_prefix()) { engine.cpu_kv.as_deref().unwrap_or("f32") } else { &engine.kv },
                     mtp: engine.mtp(),
                     tg,
                     reps,
@@ -7816,6 +7926,9 @@ fn semantic_model_fingerprint(
     if g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("ouro") {
         h.update(b"ouro-cpu-kv/");
         h.update(engine.cpu_kv.as_deref().unwrap_or("f32").as_bytes());
+    } else if !engine.gpu && matches!(g.meta.get("general.architecture").and_then(|v| v.as_str()), Some("qwen2" | "qwen3")) {
+        h.update(b"qwen-cpu-kv/");
+        h.update(engine.cpu_kv.as_deref().unwrap_or("f32").as_bytes());
     } else if kitt_inference::mla_chat::is_arch(g) {
         h.update(b"youtu-mla-kv/");
         h.update(engine.cpu_kv.as_deref().unwrap_or("f32").as_bytes());
@@ -8270,7 +8383,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let mut _live = term::Live::start();
             let (r, tok, tpl, jinja, name) = (&mut l.r, &l.tok, l.tpl, l.jinja, l.name.as_str());
             let cache_owner = session.as_ref().map_or(who.id, |ticket| ticket.cache_owner);
-            match r { Runner::Gpu(g) => g.owner = cache_owner, Runner::Slot(c) => { c.owner = cache_owner; c.conn = w.try_clone().ok(); c.cancel = session.as_ref().map(|t| t.cancel_flag()); }, _ => {} }
+            match r { Runner::Cpu(_, st) => st.set_cache_owner(cache_owner), Runner::Gpu(g) => g.owner = cache_owner, Runner::Slot(c) => { c.owner = cache_owner; c.conn = w.try_clone().ok(); c.cancel = session.as_ref().map(|t| t.cancel_flag()); }, _ => {} }
             let mut req = match if anth { serve::messages_body(&body).and_then(|b| serve::chat_request(&b)) }
                 else if resp { serve::responses_body(&body).and_then(|b| serve::chat_request(&b)) }
                 else { serve::chat_request(&body) } {
@@ -8609,7 +8722,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let mut last = serve::Last { at: created, model: name.into(), system_tokens: n_system, cached_tokens: cached,
                 prompt_tokens: ids.len(), completion_tokens: k, prefill_ms: ms(t1 - t0), decode_ms: ms(decoded), finish: String::new(),
                 parse_ms, queue_wait_ms, render_ms, encode_ms, ttft_ms, send_ms: send_ns as f64 / 1e6,
-                cache_source: if cached > 0 { serve::CacheSource::None } else { serve::CacheSource::Recompute },
+                cache_source: if cached > 0 && matches!(r, Runner::Cpu(..)) { serve::CacheSource::SlotExtend } else if cached > 0 { serve::CacheSource::None } else { serve::CacheSource::Recompute },
                 retokenized_tokens, request_bytes, draft_proposed, draft_accepted,
                 draft_discarded: draft_proposed.saturating_sub(draft_accepted),
                 ..Default::default() };
@@ -8811,7 +8924,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             if head_sent { return send(&mut w, "", json!({"error": {"message": "the model changed while this request waited; send it again", "type": "server_error"}})); }
             let mut _live = term::Live::start();
             let (r, tok, name) = (&mut l.r, &l.tok, l.name.as_str());
-            match r { Runner::Gpu(g) => g.owner = who.id, Runner::Slot(c) => (c.owner, c.conn) = (who.id, w.try_clone().ok()), _ => {} }
+            match r { Runner::Cpu(_, st) => st.set_cache_owner(who.id), Runner::Gpu(g) => g.owner = who.id, Runner::Slot(c) => (c.owner, c.conn) = (who.id, w.try_clone().ok()), _ => {} }
             let req = match serve::completion_request(&body) {
                 Ok(q) => q,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
@@ -8925,6 +9038,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let mut last = serve::Last { at: created, model: name.into(), system_tokens: 0, cached_tokens: cached,
                 prompt_tokens: ids.len(), completion_tokens: k, prefill_ms: ms(t1 - t0), decode_ms: ms(decoded), finish: String::new(),
                 parse_ms, queue_wait_ms, retokenized_tokens: ids.len(), request_bytes, draft_proposed, draft_accepted,
+                cache_source: if cached > 0 && matches!(r, Runner::Cpu(..)) { serve::CacheSource::SlotExtend } else if cached > 0 { serve::CacheSource::None } else { serve::CacheSource::Recompute },
                 draft_discarded: draft_proposed.saturating_sub(draft_accepted),
                 ..Default::default() };
             let (out, stop) = match res {
