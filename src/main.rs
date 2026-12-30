@@ -2654,7 +2654,7 @@ fn json_out_path(s: &str) -> Result<PathBuf, String> {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Export only the assigned dense CPU decoder layers for authenticated RPC.
+    /// Export only the assigned dense decoder layers for authenticated RPC.
     RpcExport {
         #[arg(long)]
         model: PathBuf,
@@ -2662,6 +2662,9 @@ enum Cmd {
         layer_range: String,
         #[arg(long)]
         output: PathBuf,
+        /// Check the assigned tensors for this destination before export; never opens the device.
+        #[arg(long, default_value = "cpu", value_parser = ["cpu", "cuda", "hip", "vulkan"])]
+        backend: String,
     },
     /// Serve layers of a model to another machine.
     RpcWorker {
@@ -3466,8 +3469,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             else { print!("{}", u.table()); println!("({})", f.display()); }
         }
         Cmd::Update { check } => kitt_inference::update::run(check)?,
-        Cmd::RpcExport { model, layer_range, output } => {
-            kitt_inference::gguf::export_stage(&model, &output, parse_stage_range(&layer_range)?)?;
+        Cmd::RpcExport { model, layer_range, output, backend } => {
+            kitt_inference::gguf::export_stage_for_backend(&model, &output, parse_stage_range(&layer_range)?, &backend)?;
         }
         Cmd::RpcWorker { model, addr, layer_range, stage_sha256, stage_origin, mut engine } => {
             kitt_inference::gpu_model::rpc::guard_parent()?;
@@ -3476,19 +3479,26 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let cpu = engine.backend.as_deref() == Some("cpu");
             engine.gpu = !cpu;
             let scope = layer_range.as_deref().map(parse_stage_range).transpose()?;
+            let (k, v) = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             let g = if let Some(digest) = stage_sha256.as_deref() {
-                anyhow::ensure!(cpu && engine.lora_specs().is_empty() && !engine.fast_cpu, "scoped artifact requires reference CPU backend without LoRA");
+                anyhow::ensure!(matches!(engine.backend.as_deref(), Some("cpu" | "cuda" | "hip" | "vulkan")),
+                    "scoped artifact requires an explicit --backend cpu, cuda, hip or vulkan");
+                anyhow::ensure!(engine.lora_specs().is_empty() && !engine.fast_cpu && engine.aux_model_path().is_none()
+                    && engine.mtp.unwrap_or(0) == 0 && engine.spec_type == "none" && !engine.llama_numerics
+                    && k == "f16" && v == "f16", "scoped RPC requires F16 KV without drafts, LoRA or numerical overrides");
                 kitt_inference::gguf::open_stage(&model, scope.clone().context("missing scoped range")?, digest, stage_origin.as_deref().context("missing stage origin")?)?
             } else { engine.open_model(&model)? };
             anyhow::ensure!(g.get("general.architecture").ok().and_then(|v| v.as_str()).is_none_or(|a| !kitt_inference::config::OWN_ARCHS.contains(&a)),
                 "--rpc needs a Qwen-family model");
             let m = if stage_sha256.is_some() {
-                Model::load_stage(&g, scope.clone().context("missing scoped range")?)?
+                let range = scope.clone().context("missing scoped range")?;
+                let m = Model::load_stage(&g, range.clone())?;
+                if !cpu { kitt_inference::gpu_model::check_scoped_gpu(&m, &range, engine.backend.as_deref().context("missing GPU backend")?)?; }
+                m
             } else { engine.load_inference_model(&g, None)? };
             kitt_inference::gpu_model::rpc::refuse(&m)?;
             if engine.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }
             if engine.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }
-            let (k, v) = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             set_kv_env(&k, &v);
             if let Some(n) = engine.threads.or_else(physical_cores) { global_pool(n); }
             kitt_inference::backend::set_margin_floor(engine.margin_given());
@@ -3500,12 +3510,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 b.preflight(&types, false)?;
                 Ok(b)
             };
-            let allowed_layers = layer_range.as_deref().map(|range| {
-                let (a, b) = range.split_once(':').context("--layer-range expects START:END")?;
-                let (a, b): (usize, usize) = (a.parse()?, b.parse()?);
-                anyhow::ensure!(a < b && b < m.cfg.n_layer, "--layer-range must exclude the final model layer");
-                Ok::<_, anyhow::Error>(a..b)
-            }).transpose()?;
+            let allowed_layers = scope;
+            anyhow::ensure!(allowed_layers.as_ref().is_none_or(|r| r.end < m.cfg.n_layer),
+                "--layer-range must exclude the final model layer");
             let opts = kitt_inference::gpu_model::rpc::WorkerOpts { kv: format!("{k}/{v}"), llama_numerics: engine.llama_numerics,
                 fixed_experts: engine.fixed_experts, vram_margin: margin, allowed_layers };
             // Confirm the full checkpoint identity before advertising a ready worker.

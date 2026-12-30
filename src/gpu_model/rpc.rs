@@ -157,7 +157,7 @@ impl<'a> Rd<'a> {
     fn u64(&mut self) -> anyhow::Result<u64> { Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap())) }
     fn bytes(&mut self) -> anyhow::Result<&'a [u8]> { let n = self.u32()? as usize; self.take(n) }
     fn str(&mut self) -> anyhow::Result<String> { Ok(String::from_utf8_lossy(self.bytes()?).into_owned()) }
-    fn words(&mut self) -> anyhow::Result<impl Iterator<Item = [u8; 4]> + 'a> {
+    fn words(&mut self) -> anyhow::Result<impl ExactSizeIterator<Item = [u8; 4]> + use<'a>> {
         let n = self.u32()? as usize;
         let b = self.take(n.checked_mul(4).context("truncated message")?)?;
         Ok(b.chunks_exact(4).map(|c| c.try_into().unwrap()))
@@ -417,6 +417,7 @@ fn serve_client<'a>(m: &'a Model<'a>, open: Option<&dyn Fn() -> anyhow::Result<B
     let mut cpu = None;
     let (mut first, mut pending, want) = (true, None::<String>, key());
     let mut b = Vec::new();
+    let mut cpu_rows = Vec::new();
     let r = loop {
         let is_first = std::mem::take(&mut first);
         let f = if is_first { read_frame_into(&mut s, 256 + want.len().max(256), &mut b) } else if cpu_max.is_some() {
@@ -446,10 +447,15 @@ fn serve_client<'a>(m: &'a Model<'a>, open: Option<&dyn Fn() -> anyhow::Result<B
         let answered = matches!(op, HELLO | LOAD | STEP | PREFILL);
         let (r, old) = match pending.take() {
             Some(e) if answered => (Err(anyhow::anyhow!(e)), true),
-            p => { pending = p; (if let Some(max_ram) = cpu_max { handle_cpu(m, opts, max_ram, &mut cpu, op, &b) } else { handle(m, open.expect("GPU worker has backend"), opts, &mut gpu, &mut g, op, &b) }, false) }
+            p => { pending = p; (if let Some(max_ram) = cpu_max { handle_cpu(m, opts, max_ram, &mut cpu, op, &mut b, &mut cpu_rows) } else { handle(m, open.expect("GPU worker has backend"), opts, &mut gpu, &mut g, op, &b) }, false) }
         };
         let w = match r {
-            Ok(Some((op, body))) => write_frame(&mut s, op, &body),
+            Ok(Some((op, body))) => {
+                let sent = write_frame(&mut s, op, &body);
+                // CPU ROWS is encoded in the request allocation. Recycle it for the next read.
+                if cpu_max.is_some() && op == ROWS { b = body; }
+                sent
+            }
             Ok(None) => Ok(()),
             Err(e) => {
                 if !old { crate::say!("error: {e:#}"); }
@@ -463,7 +469,31 @@ fn serve_client<'a>(m: &'a Model<'a>, open: Option<&dyn Fn() -> anyhow::Result<B
     r
 }
 
-fn handle_cpu(m: &Model<'_>, opts: &WorkerOpts, max_ram: u64, stage: &mut Option<CpuStage>, op: u8, b: &[u8]) -> anyhow::Result<Option<(u8, Vec<u8>)>> {
+/// CPU stages already receive embeddings, so PREFILL needs the token count,
+/// not another copy of the token IDs. Reuse both the decoded rows and wire buffer.
+fn cpu_forward_rows(
+    op: u8, packet: &mut Vec<u8>, rows: &mut Vec<f32>,
+    forward: impl FnOnce(usize, usize, &mut [f32]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut r = Rd(packet);
+    let pos = usize::try_from(r.u64()?)?;
+    let nt = if op == STEP { r.u32()? as usize } else { r.words()?.len() };
+    let words = r.words()?;
+    ensure!(r.0.is_empty(), "unexpected CPU RPC STEP fields");
+    rows.clear();
+    rows.extend(words.map(f32::from_le_bytes));
+    forward(pos, nt, rows)?;
+    // ROWS contains only the length and transformed f32 values; its body
+    // always fits the original STEP/PREFILL packet. Keep little-endian on every host.
+    packet.truncate(4 + rows.len() * 4);
+    packet[..4].copy_from_slice(&(rows.len() as u32).to_le_bytes());
+    for (dst, value) in packet[4..].chunks_exact_mut(4).zip(rows.iter()) {
+        dst.copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn handle_cpu(m: &Model<'_>, opts: &WorkerOpts, max_ram: u64, stage: &mut Option<CpuStage>, op: u8, b: &mut Vec<u8>, rows: &mut Vec<f32>) -> anyhow::Result<Option<(u8, Vec<u8>)>> {
     let mut r = Rd(b);
     let result = match op {
         HELLO => {
@@ -485,12 +515,9 @@ fn handle_cpu(m: &Model<'_>, opts: &WorkerOpts, max_ram: u64, stage: &mut Option
             Some((LOADED, Body::new().u32(0).u64(chunk as u64).u32(0).0))
         }
         STEP | PREFILL => {
-            let pos = usize::try_from(r.u64()?)?;
-            let nt = if op == STEP { r.u32()? as usize } else { r.u32s()?.len() };
-            let mut rows = r.f32s()?;
-            ensure!(r.0.is_empty(), "unexpected CPU RPC STEP fields");
-            stage.as_mut().context("no CPU RPC layers loaded")?.forward(m,pos,nt,&mut rows)?;
-            Some((ROWS, Body::new().f32s(&rows).0))
+            let stage = stage.as_mut().context("no CPU RPC layers loaded")?;
+            cpu_forward_rows(op, b, rows, |pos, nt, xs| stage.forward(m, pos, nt, xs))?;
+            Some((ROWS, std::mem::take(b)))
         }
         RESET | SAVE_STATE | RESTORE_STATE | ROLLBACK => {
             let g = stage.as_mut().context("no CPU RPC layers loaded")?;
@@ -630,6 +657,37 @@ mod tests {
     use super::*;
 
     fn frame(op: u8, body: &[u8]) -> Vec<u8> { let mut v = vec![]; write_frame(&mut v, op, body).unwrap(); v }
+
+    #[test]
+    fn cpu_rows_reuse_buffers_and_preserve_wire_bits() {
+        let vals = [1.25, -0.0, f32::from_bits(1), -7.5];
+        let mut packet = Vec::with_capacity(64);
+        let mut scratch = Vec::new();
+        let mut scratch_ptr = None;
+        for (op, count) in [(PREFILL, 2), (STEP, 1), (PREFILL, 2)] {
+            let n = count * 2;
+            let mut req = Body(std::mem::take(&mut packet));
+            req.0.clear();
+            req = req.u64(5);
+            req = if op == STEP { req.u32(count as u32) } else { req.u32s(&[17, 19]) };
+            packet = req.f32s(&vals[..n]).0;
+            let wire_ptr = packet.as_ptr();
+            cpu_forward_rows(op, &mut packet, &mut scratch, |pos, nt, xs| {
+                assert_eq!((pos, nt), (5, count));
+                assert_eq!(xs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), vals[..n].iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+                xs.reverse();
+                Ok(())
+            }).unwrap();
+            let expected = vals[..n].iter().copied().rev().collect::<Vec<_>>();
+            assert_eq!(packet, Body::new().f32s(&expected).0);
+            assert_eq!(packet.as_ptr(), wire_ptr);
+            assert_eq!(*scratch_ptr.get_or_insert(scratch.as_ptr()), scratch.as_ptr());
+        }
+        let mut invalid = Body::new().u64(0).u32s(&[42]).f32s(&[1.0]).u8(0).0;
+        let snapshot = invalid.clone();
+        assert!(cpu_forward_rows(PREFILL, &mut invalid, &mut scratch, |_,_,_| panic!("invalid frame reached stage")).is_err());
+        assert_eq!(invalid, snapshot);
+    }
 
     #[test]
     #[ignore = "requires real dense Qwen2/Qwen3 GGUF via KITT_CPU_RPC_TEST_MODEL"]

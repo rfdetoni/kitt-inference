@@ -76,7 +76,7 @@ The CPU stage uses the native reference decoder, so mixed CPU/GPU performance
 and raw token parity require physical qualification. Android still requires
 the signed APK/foreground service integration.
 
-### Scoped dense CPU stage artifacts
+### Scoped dense stage artifacts
 
 For a plain dense Qwen2/Qwen3 single-file GGUF, the coordinator may export an exact contiguous interval before loading the worker. The resulting artifact contains only that interval's tensor bytes, exact architecture metadata, original checkpoint identity, and the vocabulary size (not vocabulary weights). It is not a standalone model.
 
@@ -85,7 +85,9 @@ kitt-inference rpc-export --model model.gguf --layer-range 0:4 --output stage.gg
 kitt-inference rpc-worker --model stage.gguf --backend cpu --kv f16 --layer-range 0:4 --stage-sha256 "$AUTHENTICATED_STAGE_SHA256" --stage-origin "$AUTHENTICATED_CHECKPOINT_IDENTITY"
 ```
 
-The authenticated coordinator must bind the raw stage SHA-256, range and original KITT checkpoint identity into its signed placement. Never trust the stage's self-declared origin. A worker confirms the artifact digest and exact scope before listening; generic generation cannot load the stage. The host must use the matching explicit layer split. GPU stages, split-source GGUFs, MoE, LoRA, recurrent/looped and speculative models retain the full-model route. This command does not distribute weights itself.
+The authenticated coordinator must bind the raw stage SHA-256, range and original KITT checkpoint identity into its signed placement. Never trust the stage's self-declared origin. A worker confirms the artifact digest and exact scope before listening; generic generation cannot load the stage. The host must use the matching explicit layer split. For plain dense **Qwen3**, pass the same explicit `--backend cuda`, `hip`, or `vulkan` to **both** `rpc-export` and `rpc-worker`. This lets the Host reject unsupported source weights before transfer without opening a GPU and lets the worker upload just its own layers. Coordinators must pin a compatible engine revision (`gpu_scoped_stage_v1` placement capability); older exporters reject the backend argument. The worker requires F16 K/V, one slot and no speculation; accepted matrix types are F32/F16/Q4_0/Q4_K/Q6_K/Q8_0 and norms must be F32/F16. Unsupported placements are rejected, never silently loaded on CPU or replaced with a full GGUF. Qwen2 GPU kernels currently require unsplit CUDA; Qwen2 compact stages work on CPU only. Split-source GGUF, MoE, LoRA, recurrent/looped and speculative models are outside compact-stage support. This command does not distribute weights itself.
+To qualify the scoped GPU path on a specific card and quantization, set `KITT_INFERENCE_MODEL` to the full dense Qwen3 GGUF and `KITT_INFERENCE_TEST_BACKEND` to an explicit backend, then run `cargo test --locked --test rpc_scoped_gpu -- --ignored --nocapture`. This gate runs the production exporter and worker and compares hidden rows on the **same device**; it errors if the model/device is unavailable. A passing CPU or synthetic test is not a physical GPU qualification.
+
 Remote prefill uses a bounded FIFO between stages: each worker runs a
 different prompt chunk concurrently, and the Host consumes complete chunks in
 order. It retains exact F32 wire rows and one in-flight request per worker.

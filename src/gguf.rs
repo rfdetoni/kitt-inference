@@ -802,10 +802,18 @@ fn write_gguf_file(out_gguf: &Path, kvs: &[u8], nkv: u64, prepared: &[(String, V
 
 /// A compact decoder-stage artifact. Only block tensors and architecture metadata are included.
 pub fn export_stage(source: &Path, output: &Path, range: std::ops::Range<usize>) -> anyhow::Result<()> {
+    export_stage_for_backend(source, output, range, "cpu")
+}
+
+/// Validate the destination backend's tensor contract before writing or transferring an artifact.
+/// The bytes themselves are device independent.
+pub fn export_stage_for_backend(source: &Path, output: &Path, range: std::ops::Range<usize>, backend: &str) -> anyhow::Result<()> {
     use std::borrow::Cow;
     let g = Gguf::open(source)?;
     let c = crate::config::ModelConfig::from_gguf(&g)?;
     validate_stage(&c, &g, range.clone())?;
+    let assigned = || g.tensors.values().filter(|t| stage_layer(&t.name).is_some_and(|i| range.contains(&i)));
+    if backend != "cpu" { crate::gpu_model::check_scoped_gpu_weights(&c.arch, backend, assigned())?; }
     anyhow::ensure!(source != output && !output.exists(), "stage output must be a new file");
     anyhow::ensure!(g.files.len() == 1, "scoped export currently requires a single GGUF");
     let mut kvs = Vec::new();
@@ -830,7 +838,7 @@ pub fn export_stage(source: &Path, output: &Path, range: std::ops::Range<usize>)
     for (key, val) in [("kitt.stage.start", range.start), ("kitt.stage.end", range.end), ("kitt.stage.vocab", c.n_vocab)] {
         push_gguf_kv(&mut kvs, &mut nkv, key, 10, &(val as u64).to_le_bytes());
     }
-    let prepared: Vec<_> = g.tensors.values().filter(|t| stage_layer(&t.name).is_some_and(|i| range.contains(&i)))
+    let prepared: Vec<_> = assigned()
         .map(|t| (t.name.clone(), t.dims.clone(), t.ty, Cow::Borrowed(g.bytes(t)))).collect();
     write_gguf_file(output, &kvs, nkv, &prepared)?;
     Ok(())
@@ -967,6 +975,11 @@ mod stage_tests {
         let stage = dir.join("stage.gguf");
         crate::testutil::make_qwen3_layers(&full, 0, 5);
         export_stage(&full, &stage, 1..3).unwrap();
+        let gpu_stage = dir.join("gpu-stage.gguf");
+        assert!(export_stage_for_backend(&full, &gpu_stage, 1..3, "auto").is_err());
+        assert!(!gpu_stage.exists());
+        export_stage_for_backend(&full, &gpu_stage, 1..3, "cuda").unwrap();
+        assert_eq!(std::fs::read(&stage).unwrap(), std::fs::read(&gpu_stage).unwrap());
         let original = Gguf::head(&full).unwrap();
         let origin = original.standalone_checkpoint_identity();
         let mut h = crate::identity::Sha256::new();
@@ -981,9 +994,25 @@ mod stage_tests {
         assert!(std::fs::metadata(&stage).unwrap().len() < std::fs::metadata(&full).unwrap().len() / 2);
         assert!(Model::load(&scoped).is_err());
         let a = Model::load(&original).unwrap();
-        let b = Model::load_stage(&scoped, 1..3).unwrap();
+        let mut b = Model::load_stage(&scoped, 1..3).unwrap();
         batch_parity(&a,&b,1..3);
+        use crate::gpu_model::check_scoped_gpu;
+        for backend in ["cuda", "hip", "vulkan"] {
+            check_scoped_gpu(&b, &(1..3), backend).unwrap();
+        }
+        assert!(check_scoped_gpu(&b, &(0..2), "cuda").is_err());
+        assert!(check_scoped_gpu(&b, &(1..3), "auto").is_err());
+        assert!(check_scoped_gpu(&a, &(1..3), "cuda").is_err());
+        b.cfg.arch = "qwen2".into();
+        assert!(check_scoped_gpu(&b, &(1..3), "cuda").is_err());
         drop((a,b));
+        // A vector shape alone is insufficient: the GPU norm kernel consumes F32 values.
+        // F16 is promoted, but an integer quant vector would be misread as raw floats.
+        let mut scoped = scoped;
+        scoped.tensors.get_mut("blk.1.attn_norm.weight").unwrap().ty = 8; // Q8_0, block width 32
+        let b = Model::load_stage(&scoped, 1..3).unwrap();
+        assert!(check_scoped_gpu(&b, &(1..3), "cuda").unwrap_err().to_string().contains("attn_norm"));
+        drop(b);
         drop((scoped,original));
         std::fs::remove_dir_all(dir).unwrap();
     }

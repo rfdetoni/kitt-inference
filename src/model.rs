@@ -97,6 +97,7 @@ impl CpuKvType {
         match self { Self::F32 => 4 * hd, Self::F16 => 2 * hd, Self::Q8 => hd + 4, Self::Q4 => hd.div_ceil(2) + 4 }
     }
 }
+const CPU_KV_PAGE_TOKENS: usize = 64;
 pub enum CpuKv {
     Float(Vec<f32>),
     Half(Vec<half::f16>),
@@ -111,7 +112,7 @@ impl CpuKv {
                 bits: if ty == CpuKvType::Q8 { 8 } else { 4 } } }
     }
     fn paged(ty: CpuKvType, hd: usize, width: usize) -> Self {
-        Self::Paged { pages: vec![], page_values: width * 64, ty, hd }
+        Self::Paged { pages: vec![], page_values: width * CPU_KV_PAGE_TOKENS, ty, hd }
     }
     pub fn len(&self) -> usize {
         match self { Self::Float(v) => v.len(), Self::Half(v) => v.len(),
@@ -126,9 +127,9 @@ impl CpuKv {
     }
     /// Release complete pages beyond the retained prefix. The last retained
     /// partial page is overwritten in-place as the new suffix is generated.
-    fn drop_tail_pages(&mut self, at: usize) {
-        if let Self::Paged { pages, page_values, .. } = self {
-            pages.truncate(at.div_ceil(*page_values));
+    fn drop_tail_pages(&mut self, tokens: usize) {
+        if let Self::Paged { pages, .. } = self {
+            pages.truncate(tokens.div_ceil(CPU_KV_PAGE_TOKENS));
         }
     }
 
@@ -349,7 +350,10 @@ impl CpuStage {
         }
         let scratch = (chunk as u64).saturating_mul((c.n_embd.max(c.n_ff)) as u64).saturating_mul(128);
         anyhow::ensure!(weights.saturating_add(kv).saturating_add(scratch) <= budget, "assigned CPU RPC layers, KV and workspace exceed available RAM budget");
-        let layers = range.clone().map(|_| LayerState::Attn { k: CpuKv::new(CpuKvType::F16,c.head_dim), v: CpuKv::new(CpuKvType::F16,c.head_dim), ik: Vec::new() }).collect();
+        let width = c.head_dim.checked_mul(c.n_head_kv).context("CPU RPC row size overflow")?;
+        anyhow::ensure!(width > 0 && width.checked_mul(ctx.max(CPU_KV_PAGE_TOKENS)).is_some(), "invalid CPU RPC cache geometry");
+        let kv_page = || CpuKv::paged(CpuKvType::F16, c.head_dim, width);
+        let layers = range.clone().map(|_| LayerState::Attn { k: kv_page(), v: kv_page(), ik: Vec::new() }).collect();
         Ok(Self { range, layers, pos: 0, ctx, chunk, saved: None })
     }
     pub fn forward(&mut self, m: &Model<'_>, pos: usize, nt: usize, rows: &mut [f32]) -> anyhow::Result<()> {
@@ -358,7 +362,7 @@ impl CpuStage {
             && pos.checked_add(nt).is_some_and(|end| end <= self.ctx)
             && nt.checked_mul(width) == Some(rows.len()), "invalid CPU RPC rows or position");
         anyhow::ensure!(rows.iter().all(|v| v.is_finite()), "nonfinite CPU RPC input");
-        if pos < self.pos { self.saved = self.saved.filter(|saved| *saved <= pos); }
+        if pos < self.pos { self.discard_suffix(pos); }
         if nt == 1 {
             for (il, ls) in self.range.clone().zip(&mut self.layers) { m.block(il, rows, ls, pos, [pos as i32;4]); }
         } else {
@@ -369,15 +373,27 @@ impl CpuStage {
             for (il, ls) in self.range.clone().zip(&mut self.layers) { m.block_batch(il, &mut xs, ls, pos, &rope); }
             for (dst, src) in rows.chunks_exact_mut(width).zip(xs) { dst.copy_from_slice(&src); }
         }
+        if !rows.iter().all(|v| v.is_finite()) {
+            self.discard_suffix(pos);
+            anyhow::bail!("nonfinite CPU RPC output");
+        }
         self.pos = pos + nt;
-        anyhow::ensure!(rows.iter().all(|v| v.is_finite()), "nonfinite CPU RPC output");
         Ok(())
     }
-    pub fn reset(&mut self) { self.pos = 0; self.saved = None; }
-    pub fn rewind(&mut self, pos: usize) -> anyhow::Result<()> {
-        anyhow::ensure!(pos <= self.pos, "cannot fast-forward CPU RPC state");
+    fn discard_suffix(&mut self, pos: usize) {
         self.pos = pos;
         self.saved = self.saved.filter(|saved| *saved <= pos);
+        for layer in &mut self.layers {
+            if let LayerState::Attn { k, v, .. } = layer {
+                k.drop_tail_pages(pos);
+                v.drop_tail_pages(pos);
+            }
+        }
+    }
+    pub fn reset(&mut self) { self.discard_suffix(0); self.saved = None; }
+    pub fn rewind(&mut self, pos: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(pos <= self.pos, "cannot fast-forward CPU RPC state");
+        self.discard_suffix(pos);
         Ok(())
     }
 }
@@ -498,11 +514,10 @@ impl<'a> Model<'a> {
         } else {
             st.pos = reuse;
             st.rope_pos = [reuse as i32; 4];
-            let width = self.cfg.n_head_kv * self.cfg.head_dim;
             for layer in &mut st.layers {
                 if let LayerState::Attn { k, v, .. } = layer {
-                    k.drop_tail_pages(reuse * width);
-                    v.drop_tail_pages(reuse * width);
+                    k.drop_tail_pages(reuse);
+                    v.drop_tail_pages(reuse);
                 }
             }
             st.cached_prompt.clear();
@@ -2632,6 +2647,25 @@ mod tests {
         assert!(m_nofc.cfg.dflash.is_none());
     }
 
+    fn check_cpu_rpc_replay(m: &Model<'_>) {
+        let mut stage = CpuStage::new(m, 0..1, 160, 4, u64::MAX).unwrap();
+        let mut original = State::with_kv(&m.cfg, CpuKvType::F16, CpuKvType::F16);
+        let mut replay = State::with_kv(&m.cfg, CpuKvType::F16, CpuKvType::F16);
+        for pos in 0..130 {
+            let token = (pos % 4) as u32;
+            let mut row = m.embed(token);
+            stage.forward(m, pos, 1, &mut row).unwrap();
+            assert_eq!(row, m.step_h(&mut original, token).1);
+            if pos < 63 { let _ = m.step(&mut replay, token); }
+        }
+        stage.rewind(63).unwrap();
+        for (offset, token) in [3, 1, 2, 0].into_iter().enumerate() {
+            let mut row = m.embed(token);
+            stage.forward(m, 63 + offset, 1, &mut row).unwrap();
+            assert_eq!(row, m.step_h(&mut replay, token).1);
+        }
+    }
+
     /// Independent two-token hand calculation exercises Q/K/V bias placement
     /// before RoPE, the lack of Q/K norms, token-major causal KV and tied output.
     #[test]
@@ -2682,6 +2716,7 @@ mod tests {
         {
             let m = Model::load(&g).unwrap();
             assert!(m.cfg.qkv_bias() && !m.cfg.qk_norm());
+            check_cpu_rpc_replay(&m);
             for ty in [CpuKvType::F32, CpuKvType::F16, CpuKvType::Q8] {
                 let mut cached = State::with_kv(&m.cfg, ty, ty);
                 cached.context_limit = Some(256);
@@ -3221,6 +3256,27 @@ mod tests {
 #[cfg(test)]
 mod cpu_rpc_real_tests {
     use super::*;
+    #[test]
+    fn cpu_rpc_rewind_drops_only_suffix_pages_and_reset_releases_rows() {
+        let cache = || {
+            let mut kv = CpuKv::paged(CpuKvType::F16, 2, 4);
+            for t in 0..130 { kv.write(t * 4, &[t as f32; 4]); }
+            kv
+        };
+        let mut stage = CpuStage { range: 0..1, layers: vec![LayerState::Attn { k: cache(), v: cache(), ik: vec![] }],
+            pos: 130, ctx: 256, chunk: 1, saved: Some(129) };
+        assert!(stage.rewind(131).is_err());
+        stage.rewind(65).unwrap();
+        assert_eq!((stage.pos, stage.saved), (65, None));
+        let LayerState::Attn { k, v, .. } = &stage.layers[0] else { unreachable!() };
+        assert_eq!((k.len(), v.len()), (128 * 4, 128 * 4));
+        for kv in [k, v] { kv.for_head(64 * 4, 2, |_, x| assert_eq!(x, 64.0)); }
+        stage.saved = Some(0);
+        stage.reset();
+        let LayerState::Attn { k, v, .. } = &stage.layers[0] else { unreachable!() };
+        assert_eq!((stage.pos, stage.saved, k.storage_bytes(), v.storage_bytes()), (0, None, 0, 0));
+    }
+
     #[test]
     #[ignore = "requires real dense Qwen2/Qwen3 GGUF via KITT_CPU_RPC_TEST_MODEL"]
     fn cpu_text_prefix_paged_matches_cold_reference() {

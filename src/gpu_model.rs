@@ -172,6 +172,31 @@ pub fn gpu_weight_types(g: &crate::gguf::Gguf) -> Vec<GgmlType> {
     v
 }
 
+/// Preflight an authenticated RPC artifact without opening the device or substituting a backend.
+pub fn check_scoped_gpu(m: &Model<'_>, range: &std::ops::Range<usize>, backend: &str) -> anyhow::Result<()> {
+    ensure!(crate::gguf::verified_stage(m.w.g, range), "GPU stage range must match its authenticated interval");
+    check_scoped_gpu_weights(&m.cfg.arch, backend, m.w.g.tensors.values())
+}
+
+/// Shared by the export preflight (selected source tensors) and worker (authenticated artifact).
+pub(crate) fn check_scoped_gpu_weights<'a>(arch: &str, backend: &str,
+    tensors: impl Iterator<Item = &'a crate::gguf::TensorInfo>) -> anyhow::Result<()> {
+    ensure!(matches!(backend, "cuda" | "hip" | "vulkan"), "unsupported scoped GPU backend {backend}");
+    ensure!(arch == "qwen3", "scoped GPU RPC supports plain dense Qwen3 only; Qwen2 GPU requires unsplit CUDA");
+    // Norm kernels read raw F32 vectors (dense F16 is promoted on upload). Matrix kernels
+    // receive a typed GpuTensor. Only admit the common dense GGUF layouts on this path.
+    for t in tensors {
+        let ty = GgmlType::from_u32(t.ty)?;
+        let ok = match t.dims.len() {
+            1 => matches!(ty, GgmlType::F16 | GgmlType::F32),
+            2 => matches!(ty, GgmlType::F16 | GgmlType::F32 | GgmlType::Q4_0 | GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q8_0),
+            _ => false,
+        };
+        ensure!(ok, "{}: {} not supported for a scoped GPU tensor of rank {}", t.name, ty.name(), t.dims.len());
+    }
+    Ok(())
+}
+
 /// Scratch rows for `hc_read` and `ple`: the decode buffers (`GpuModel::hc_at`) or the prefill slab, where `gemm`
 /// runs their matrices as dense GEMMs over the chunk. `hq` 0: no int8 copy of h.
 #[derive(Clone, Copy)]
@@ -1478,6 +1503,11 @@ impl<'a> GpuModel<'a> {
         range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool, host_budget: usize,
         host_layers: Option<usize>) -> anyhow::Result<GpuModel<'a>>
     {
+        if m.w.g.meta.contains_key("kitt.stage.origin") {
+            check_scoped_gpu(m, &range, gpu.name())?;
+            ensure!(k == 0 && !snap && ns == 1 && host_layers.is_none() && host_budget == 0,
+                "scoped GPU RPC requires a single slot without drafts or host spill");
+        }
         ensure!(m.cfg.arch != "ouro", "Ouro GPU execution is not qualified; use CPU");
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         if m.cfg.adjacent_inv_freq.is_some() {
@@ -2118,7 +2148,10 @@ impl<'a> GpuModel<'a> {
             gpu.put(&perm, &b, 0)?;
             bufs.insert("hperm", b);
         }
-        let (x, logits, ids) = (gpu.zeros::<f32>(TMAX * hcn * c.n_embd)?, gpu.zeros::<f32>(TMAX * c.n_vocab)?, gpu.zeros::<i32>(TMAX * ke)?);
+        // Only the partition with the output head projects logits. Intermediate stages
+        // return hidden rows in x; do not reserve vocabulary-sized buffers on each peer.
+        let logit_words = if last { TMAX * c.n_vocab } else { 1 };
+        let (x, logits, ids) = (gpu.zeros::<f32>(TMAX * hcn * c.n_embd)?, gpu.zeros::<f32>(logit_words)?, gpu.zeros::<i32>(TMAX * ke)?);
         let amax = gpu.zeros::<i32>(TMAX)?;
         let (slots, step_buf) = (gpu.zeros::<i32>(TMAX * ke)?, gpu.zeros::<i32>(2 * TMAX)?);
         let rope_buf = gpu.zeros::<i32>(2 * TMAX)?;
