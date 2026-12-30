@@ -46,15 +46,13 @@ pub fn read(root: &Path, dir: &str, id: &str) -> R<Value> {
     serde_json::from_str(&t).map_err(|e| ("500 Internal Server Error", format!("{id}: {e}")))
 }
 
-/// Saves `v` (an object with a valid `id`) in `dir` through a temporary file renamed into place.
+/// Saves `v` (an object with a valid `id`) in `dir`: a private temporary file (`create_new`, `0o600` on
+/// Unix, synced) renamed into place, in a `0o700` folder when this creates it — the file holds the whole
+/// conversation, so it must not be born readable by other users of the machine.
 pub fn write(root: &Path, dir: &str, v: &Value) -> R<()> {
     if !v.is_object() { return Err(("400 Bad Request", "must be an object".into())); }
     let f = file(root, dir, v["id"].as_str().unwrap_or_default())?;
-    std::fs::create_dir_all(f.parent().unwrap()).map_err(io)?;
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = f.with_extension(format!("{}.{seq}.tmp", std::process::id()));
-    std::fs::write(&tmp, v.to_string()).and_then(|_| std::fs::rename(&tmp, &f)).map_err(|e| { let _ = std::fs::remove_file(&tmp); io(e) })
+    crate::private_file::write_private_atomic_bytes(&f, v.to_string().as_bytes()).map_err(io)
 }
 
 pub fn delete(root: &Path, dir: &str, id: &str) -> R<()> {
@@ -212,7 +210,7 @@ mod tests {
         let saved = read(&root, CHATS, "chat0001").unwrap();
         assert_eq!(saved["id"], "chat0001");
         let leftover_tmp: Vec<_> = std::fs::read_dir(root.join(CHATS)).unwrap().flatten()
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-")).collect();
         assert!(leftover_tmp.is_empty(), "leftover tmp files: {leftover_tmp:?}");
         let _ = std::fs::remove_dir_all(&*root);
     }

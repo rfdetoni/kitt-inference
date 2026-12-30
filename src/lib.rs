@@ -44,6 +44,7 @@ pub mod vision;
 pub mod hf;
 pub mod update;
 pub mod mcp;
+pub mod private_file;
 pub mod sandbox;
 pub mod chats;
 pub mod deepseek;

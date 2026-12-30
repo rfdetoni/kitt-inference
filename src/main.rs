@@ -4518,7 +4518,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let keys = std::sync::Arc::new(std::sync::RwLock::new(serve::Keys { admin: api_key, users }));
             let keys_file = host.api_keys.clone();
             let usage = match &host.usage_log {
-                Some(f) => Some(std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(f)
+                // Born private (`0o600` on Unix) when created; an existing log keeps its permissions.
+                Some(f) => Some(std::sync::Mutex::new(kitt_inference::private_file::open_private_append(f)
                     .with_context(|| format!("opening {}", f.display()))?)),
                 None => None,
             };
