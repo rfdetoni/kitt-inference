@@ -209,7 +209,9 @@ pub fn read(ws: &Path, rel: &str) -> R<Vec<u8>> {
     Ok(b)
 }
 
-/// Writes through a new file renamed into place, so a link at `rel` is replaced, never written through.
+/// Writes through a new private file (`create_new`, `0o600` on Unix, synced) renamed into place, so a link
+/// at `rel` is replaced, never written through, and the workspace file is not born readable by other users
+/// of the machine. The container runs as the workspace owner's uid, so it keeps access.
 pub fn write(ws: &Path, rel: &str, b: &[u8]) -> R<u64> {
     if b.len() as u64 > MAX_FILE { return Err(("413 Content Too Large", "the file is over 32 MB".into())); }
     let p = inside(ws, rel)?;
@@ -218,7 +220,11 @@ pub fn write(ws: &Path, rel: &str, b: &[u8]) -> R<u64> {
     std::fs::create_dir_all(dir).map_err(io)?;
     inside(ws, rel)?;
     let tmp = dir.join(format!(".strata-{}.tmp", SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos()));
-    let r = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut f| f.write_all(b)).and_then(|_| std::fs::rename(&tmp, &p));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+    let r = options.open(&tmp).and_then(|mut f| { f.write_all(b)?; f.sync_all() }).and_then(|_| std::fs::rename(&tmp, &p));
     if r.is_err() { let _ = std::fs::remove_file(&tmp); }
     r.map_err(io)?;
     Ok(b.len() as u64)

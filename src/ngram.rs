@@ -5,8 +5,7 @@
 //! `GpuModel::ngram_spec_step` verifies in a single batched forward pass on the GPU.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const LLAMA_TOKEN_NULL: i32 = -1;
@@ -822,27 +821,28 @@ pub fn ngram_cache_merge(target: &mut NgramCacheMap, add: &NgramCacheMap) {
     }
 }
 
-/// Save `cache` in `llama.cpp`'s `common_ngram_cache_save` binary format.
+/// Save `cache` in `llama.cpp`'s `common_ngram_cache_save` binary format. The cache holds token sequences
+/// from the conversation, so it is written like the prompt cache: a private temporary file (`create_new`,
+/// `0o600` on Unix, synced) renamed into place — an interrupted save keeps the previous cache, and a link
+/// at `path` is replaced, never written through.
 pub fn ngram_cache_save(cache: &NgramCacheMap, path: &Path) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut out = BufWriter::new(File::create(path)?);
-    for (ngram, part) in cache {
-        if part.is_empty() {
-            continue;
+    crate::private_file::write_private_atomic(path, |out| {
+        for (ngram, part) in cache {
+            if part.is_empty() {
+                continue;
+            }
+            for &t in &ngram.0 {
+                out.write_all(&t.to_le_bytes())?;
+            }
+            let ntokens = part.len() as i32;
+            out.write_all(&ntokens.to_le_bytes())?;
+            for (&tok, &cnt) in part {
+                out.write_all(&(tok as i32).to_le_bytes())?;
+                out.write_all(&cnt.to_le_bytes())?;
+            }
         }
-        for &t in &ngram.0 {
-            out.write_all(&t.to_le_bytes())?;
-        }
-        let ntokens = part.len() as i32;
-        out.write_all(&ntokens.to_le_bytes())?;
-        for (&tok, &cnt) in part {
-            out.write_all(&(tok as i32).to_le_bytes())?;
-            out.write_all(&cnt.to_le_bytes())?;
-        }
-    }
-    out.flush()?;
+        Ok(())
+    })?;
     Ok(())
 }
 
