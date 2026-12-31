@@ -155,3 +155,139 @@ fn qwen_wht_quality_against_f16() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// Incremental teacher-forced natural-text prefixes, with identical tokens and
+/// prefill boundaries in all arms. Unlike a needle-recall test this measures
+/// the cache-induced distribution change even when the baseline cannot answer.
+#[test]
+#[ignore = "requires real dense Qwen checkpoint; long CPU qualification"]
+fn qwen_progressive_long_logits() -> anyhow::Result<()> {
+    use kitt_inference::{model::LayerState, tokenizer::Tokenizer};
+    use std::time::Instant;
+    let path = std::env::var("KITT_CPU_RPC_TEST_MODEL")?;
+    let g = Gguf::open(Path::new(&path))?;
+    let m = Model::load_with_matvec(&g, None, &[], true)?;
+    anyhow::ensure!(m.supports_cpu_prefix() && m.cfg.head_dim % 128 == 0, "unsupported geometry");
+    let tokenizer = Tokenizer::from_gguf(&g)?;
+    let text = (0..1000).map(|i| format!("Section {i}: The observatory recorded weather conditions from a coastal station. The technician checked the equipment and filed a daily report.\n")).collect::<String>();
+    let tokens = tokenizer.encode(&text)?;
+    let lengths = std::env::var("KITT_LONG_LENGTHS").unwrap_or("256,512,1024,2048,4096".into())
+        .split(',').map(str::parse::<usize>).collect::<Result<Vec<_>,_>>()?;
+    anyhow::ensure!(!lengths.is_empty() && lengths[0] >= 193 && lengths.windows(2).all(|w| w[0]<w[1]) && *lengths.last().unwrap()<=tokens.len(), "invalid lengths");
+    let mut states = [CpuKvType::F16,CpuKvType::Wht4,CpuKvType::Wht3].map(|ty| {
+        let mut s = State::with_kv(&m.cfg,ty,ty);
+        if !ty.is_wht() { s.enable_paged(&m.cfg); }
+        s
+    });
+    let mut prev=0;
+    let mut failed=false;
+    for len in lengths {
+        let mut reference=Vec::new();
+        for state in &mut states {
+            let timer=Instant::now();
+            let logits=m.prefill(state, &tokens[prev..len], &mut |_| {});
+            let bytes: usize = state.layers.iter().map(|l| match l {
+                LayerState::Attn{k,v,..}=>k.storage_bytes()+v.storage_bytes(), _=>0
+            }).sum();
+            let (same,kl)=if reference.is_empty() { reference=logits.clone(); (true,0.0) } else { panel(&reference,&logits)? };
+            let max_delta=reference.iter().zip(&logits).map(|(a,b)|(a-b).abs()).fold(0f32,f32::max);
+            failed|=!same||kl>0.01;
+            eprintln!("LONG mode={:?} tokens={len} delta_tokens={} seconds={:.3} kv_bytes={bytes} top1={same} kl={kl:.8} max_logit_delta={max_delta:.6}",state.kv_types.0,len-prev,timer.elapsed().as_secs_f64());
+        }
+        prev=len;
+    }
+    anyhow::ensure!(!failed,"progressive long-context WHT strict gate failed");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real Youtu checkpoint and writable archive directory"]
+fn youtu_progressive_long_exact() -> anyhow::Result<()> {
+    use kitt_inference::tokenizer::Tokenizer;
+    use std::time::Instant;
+    let path=std::env::var("KITT_YOUTU_Q4_GGUF")?;
+    let directory=PathBuf::from(std::env::var("KITT_HKV_TEST_DIR")?);
+    let g=Gguf::open(Path::new(&path))?;
+    let mut a=MlaModel::load(&g)?;
+    let mut b=MlaModel::load(&g)?;
+    for m in [&mut a,&mut b] {
+        m.set_cache_precision(MlaPrecision::F16);
+        m.enable_fast_cpu();
+    }
+    b.set_hkv(Config{directory,hot_tokens:128,disk_bytes:1024<<20,prefetch:true,epsilon:None})?;
+    let tokenizer=Tokenizer::from_gguf(&g)?;
+    let text=(0..1000).map(|i|format!("Section {i}: The observatory recorded weather conditions from a coastal station. The technician checked the equipment and filed a daily report.\n")).collect::<String>();
+    let tokens=tokenizer.encode(&text)?;
+    let lengths=std::env::var("KITT_LONG_LENGTHS").unwrap_or("256,512,1024,2048".into())
+        .split(',').map(str::parse::<usize>).collect::<Result<Vec<_>,_>>()?;
+    anyhow::ensure!(!lengths.is_empty() && lengths[0]>=256 && lengths.windows(2).all(|w|w[0]<w[1]) && *lengths.last().unwrap()<=tokens.len(),"invalid lengths");
+    let ctx=lengths.last().unwrap()+32;
+    let mut sa=a.new_state(ctx)?;
+    let mut sb=b.new_state(ctx)?;
+    let mut prev=0;
+    for len in lengths {
+        let timer=Instant::now();
+        let ra=a.prefill(&tokens[prev..len],&mut sa)?;
+        let f16_s=timer.elapsed().as_secs_f64();
+        let timer=Instant::now();
+        let rb=b.prefill(&tokens[prev..len],&mut sb)?;
+        let archive_s=timer.elapsed().as_secs_f64();
+        let exact=ra==rb && ra.iter().all(|x|x.is_finite());
+        eprintln!("LONG mode=MLA tokens={len} delta_tokens={} f16_seconds={f16_s:.3} archive_seconds={archive_s:.3} exact={exact}",len-prev);
+        assert!(exact,"exact archive logits mismatch");
+        prev=len;
+    }
+    let rewind=128;
+    sa.truncate(rewind)?;
+    sb.truncate(rewind)?;
+    assert_eq!(a.prefill(&[123,456,789],&mut sa)?,b.prefill(&[123,456,789],&mut sb)?);
+    Ok(())
+}
+
+/// Real MLA cache geometry, synthetic finite inputs, one layer (not a
+/// real model inference at 128K). Compare all weighted output elements.
+#[test]
+fn synthetic_hkv_128k_attention_and_rewind() -> anyhow::Result<()> {
+    use kitt_inference::mla_cache::MlaCache;
+    use std::time::Instant;
+    const RANK:usize=512;
+    const ROPE:usize=64;
+    const CTX:usize=131072;
+    const HEADS:usize=16;
+    let config=Config{directory:std::env::temp_dir(),hot_tokens:512,disk_bytes:256<<20,prefetch:true,epsilon:None};
+    let (ram,disk)=config.estimate(CTX,RANK+ROPE,1).unwrap();
+    let mut base=MlaCache::new(CTX,RANK,ROPE,MlaPrecision::F16)?;
+    let mut tier=MlaCache::new_tiered(CTX,RANK,ROPE,&config)?;
+    let pattern=|row:usize,col:usize| -> f32 { (((row.wrapping_mul(997)^col.wrapping_mul(733).wrapping_add(row>>4)) & 1023) as f32-512.)/512. };
+    let q=(0..HEADS*(RANK+ROPE)).map(|i|pattern(99991,i)).collect::<Vec<_>>();
+    let mut row=vec![0.;RANK+ROPE];
+    let mut prev=0;
+    for n in [32768,65536,CTX] {
+        for i in prev..n {
+            for (j,x) in row.iter_mut().enumerate(){*x=pattern(i,j);}
+            base.append(&row[..RANK],&row[RANK..])?;
+            tier.append(&row[..RANK],&row[RANK..])?;
+        }
+        let start=Instant::now();
+        let a=base.attend(&q,HEADS,0.0625)?;
+        let a_s=start.elapsed().as_secs_f64();
+        let start=Instant::now();
+        let b=tier.attend(&q,HEADS,0.0625)?;
+        let b_s=start.elapsed().as_secs_f64();
+        let max_delta=a.iter().zip(&b).map(|(a,b)|(a-b).abs()).fold(0f32,f32::max);
+        eprintln!("SYNTHETIC tokens={n} heads={HEADS} width={} F16_s={a_s:.3} HKV_s={b_s:.3} max_delta={max_delta:.9}",RANK+ROPE);
+        assert_eq!(a,b);
+        prev=n;
+    }
+    let rewind=16001;
+    base.truncate(rewind)?;
+    tier.truncate(rewind)?;
+    for i in rewind..rewind+512 {
+        for (j,x) in row.iter_mut().enumerate(){*x=pattern(i+CTX,j);}
+        base.append(&row[..RANK],&row[RANK..])?;
+        tier.append(&row[..RANK],&row[RANK..])?;
+    }
+    assert_eq!(base.attend(&q,HEADS,0.0625)?,tier.attend(&q,HEADS,0.0625)?);
+    eprintln!("SYNTHETIC 128K one-layer exact attention; planned ram={ram} disk={disk}; rewrite exact");
+    Ok(())
+}
