@@ -96,34 +96,58 @@ fn qwen_wht_quality_against_f16() -> anyhow::Result<()> {
         (4..=320).contains(&length),
         "WHT probe length must be 4-320"
     );
+    let n_prompts = std::env::var("KITT_WHT_TEST_PROMPTS")
+        .ok()
+        .map(|v| v.parse::<usize>())
+        .transpose()?
+        .unwrap_or(2);
+    let steps = std::env::var("KITT_WHT_TEST_STEPS")
+        .ok()
+        .map(|v| v.parse::<usize>())
+        .transpose()?
+        .unwrap_or(4);
+    anyhow::ensure!(
+        (1..=2).contains(&n_prompts) && (1..=4).contains(&steps),
+        "invalid bounded WHT panel size"
+    );
     let prompts = [100u32, 500].map(|start| {
         (0..length)
             .map(|i| start + (i as u32 % 37) * 100)
             .collect::<Vec<_>>()
     });
+    // Teacher-forced F16 references are computed once and shared by both arms.
+    let mut references = Vec::new();
+    for prompt in prompts.iter().take(n_prompts) {
+        let mut a = State::with_kv(&m.cfg, CpuKvType::F16, CpuKvType::F16);
+        let mut ra = m.prefill(&mut a, prompt, &mut |_| {});
+        let mut rows = vec![ra.clone()];
+        for _ in 1..steps {
+            let id = ops::argmax(&ra) as u32;
+            ra = m.step(&mut a, id);
+            rows.push(ra.clone());
+        }
+        references.push(rows);
+    }
     let mut failed = false;
     for ty in [CpuKvType::Wht4, CpuKvType::Wht3] {
         let mut matched = 0;
         let mut max_kl = 0f64;
-        for prompt in &prompts {
-            let mut a = State::with_kv(&m.cfg, CpuKvType::F16, CpuKvType::F16);
+        for (prompt, reference) in prompts.iter().zip(&references) {
             let mut b = State::with_kv(&m.cfg, ty, ty);
-            let mut ra = m.prefill(&mut a, prompt, &mut |_| {});
             let mut rb = m.prefill(&mut b, prompt, &mut |_| {});
-            for i in 0..4 {
-                let (same, kl) = panel(&ra, &rb)?;
-                eprintln!("{ty:?} step {i}: same top-1={same}, KL={kl:.6}");
+            for (i, ra) in reference.iter().enumerate() {
+                let (same, kl) = panel(ra, &rb)?;
+                eprintln!("{ty:?} prompt_tokens={length} step {i}: same top-1={same}, KL={kl:.6}");
                 matched += usize::from(same);
                 max_kl = max_kl.max(kl);
-                if i < 3 {
-                    let id = ops::argmax(&ra) as u32;
-                    ra = m.step(&mut a, id);
-                    rb = m.step(&mut b, id);
+                if i + 1 < steps {
+                    rb = m.step(&mut b, ops::argmax(ra) as u32);
                 }
             }
         }
-        eprintln!("{ty:?}: raw greedy {matched}/8, max KL {max_kl:.6}");
-        failed |= matched != 8 || max_kl > 0.01;
+        let total = n_prompts * steps;
+        eprintln!("{ty:?}: raw greedy {matched}/{total}, max KL {max_kl:.6}");
+        failed |= matched != total || max_kl > 0.01;
     }
     anyhow::ensure!(
         !failed,

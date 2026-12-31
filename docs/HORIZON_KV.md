@@ -78,7 +78,7 @@ KITT_CPU_RPC_TEST_MODEL=/path/qwen3.gguf \
 Use identical checkpoints, `bench --help` parameters, and contexts for F16,
 Q8, WHT4, WHT3, HKV exact, HKV prefetch off and residual. Capture peak RSS,
 VRAM, actual disk bytes/IO, TTFT, decode p95 and generated token IDs. Use
-RULER and real multi-file coding tasks before promotion. The real archive probe defaults to 320 tokens; set `KITT_HKV_TEST_TOKENS=40` for a short cold-page test. Set `KITT_HKV_FAST_CPU=1` to compare both Qwen arms with the same fast activation path. The dense WHT panel defaults to four tokens (exact hot-path check); set `KITT_WHT_TEST_TOKENS=193` or greater to exercise compressed cold pages. The short quality
+RULER and real multi-file coding tasks before promotion. The real archive probe defaults to 320 tokens; set `KITT_HKV_TEST_TOKENS=40` for a short cold-page test. Set `KITT_HKV_FAST_CPU=1` to compare both Qwen arms with the same fast activation path. The dense WHT panel defaults to four tokens (exact hot-path check); set `KITT_WHT_TEST_TOKENS=193` or greater to exercise compressed cold pages. For a quick smoke, `KITT_WHT_TEST_PROMPTS=1 KITT_WHT_TEST_STEPS=1` tests one predeclared prompt and position per arm; this is not the full panel. The short quality
 gate alone does not establish long-context recall. No physical hardware gain
 or full HorizonKV compatibility is claimed here.
 
