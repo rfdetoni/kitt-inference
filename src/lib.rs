@@ -68,3 +68,5 @@ pub mod nemotron_chat;
 pub mod mla_model;
 pub mod mla_cache;
 pub mod mla_chat;
+
+pub mod horizon_kv;

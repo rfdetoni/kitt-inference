@@ -385,6 +385,7 @@ pub struct MlaModel<'a> {
     output_norm: Vec<f32>,
     layers: Vec<Layer<'a>>,
     precision: MlaPrecision,
+    hkv: Option<crate::horizon_kv::Config>,
     fast_cpu: bool,
     identity: Arc<()>,
     offload: Mutex<Option<crate::matrix_offload::Offload>>,
@@ -439,6 +440,7 @@ impl<'a> MlaModel<'a> {
             output_norm,
             layers,
             precision: MlaPrecision::F32,
+            hkv: None,
             fast_cpu: false,
             identity: Arc::new(()),
             offload: Mutex::new(None),
@@ -449,6 +451,12 @@ impl<'a> MlaModel<'a> {
     pub fn set_cache_precision(&mut self, p: MlaPrecision) {
         self.precision = p;
     }
+    pub fn set_hkv(&mut self, config: crate::horizon_kv::Config) -> anyhow::Result<()> {
+        ensure!(self.precision == MlaPrecision::F16, "HKV exact archive requires F16");
+        self.hkv = Some(config);
+        Ok(())
+    }
+    pub fn has_private_archive(&self) -> bool { self.hkv.is_some() }
     pub fn cache_precision(&self) -> MlaPrecision {
         self.precision
     }
@@ -460,19 +468,20 @@ impl<'a> MlaModel<'a> {
             .ram_estimate(ctx, self.precision)
             .context("invalid Youtu context")?;
         let mut layers = Vec::with_capacity(self.cfg.n_layer);
+        if let Some(config) = &self.hkv {
+            ensure!(self.precision == MlaPrecision::F16, "HKV exact archive requires F16");
+            config.estimate(ctx,self.cfg.kv_rank+self.cfg.rope,self.cfg.n_layer).context("HKV aggregate disk budget exceeded")?;
+        }
         for _ in 0..self.cfg.n_layer {
-            layers.push(MlaCache::new(
-                ctx,
-                self.cfg.kv_rank,
-                self.cfg.rope,
-                self.precision,
-            )?);
+            layers.push(if let Some(config) = &self.hkv {
+                MlaCache::new_tiered(ctx,self.cfg.kv_rank,self.cfg.rope,config)?
+            } else { MlaCache::new(ctx,self.cfg.kv_rank,self.cfg.rope,self.precision)? });
         }
         let guard = self
             .offload
             .lock()
             .map_err(|_| anyhow::anyhow!("Youtu offload lock poisoned"))?;
-        let try_gpu = matches!(self.precision, MlaPrecision::F16)
+        let try_gpu = self.hkv.is_none() && matches!(self.precision, MlaPrecision::F16)
             && std::env::var("KITT_INFERENCE_EXPERIMENTAL_MLA_CUDA").as_deref() == Ok("1");
         let mut gpu_layers = Vec::with_capacity(self.cfg.n_layer);
         let mut fit = try_gpu;

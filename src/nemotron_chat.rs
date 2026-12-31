@@ -22,6 +22,7 @@ pub trait SerialModel {
     fn vocab(&self) -> usize;
     fn state(&self, ctx: usize) -> anyhow::Result<Self::State>;
     fn reset(st: &mut Self::State);
+    fn private_archive(&self) -> bool { false }
     fn rewind(_st: &mut Self::State, _len: usize) -> anyhow::Result<bool> { Ok(false) }
     fn step(&self, token: u32, st: &mut Self::State) -> anyhow::Result<Vec<f32>>;
     fn prompt(&self, ids: &[u32], st: &mut Self::State) -> anyhow::Result<Vec<f32>>;
@@ -123,6 +124,7 @@ pub(crate) fn serve_with_state<'a, M: SerialModel + 'a>(m: M, mut state: M::Stat
     ensure!(m.vocab() == tok.vocab_size(), "tokenizer size differs from head");
     let mut seq = 0u64;
     let mut previous_prompt = Vec::<u32>::new();
+    let mut previous_owner = None;
     Ok(Box::new(move |c, q| {
         ensure!(!q.messages.iter().any(|m| !m.images.is_empty()), "native serial model is text-only");
         ensure!(q.thinking_budget.unwrap_or(0) == 0, "native serial model does not support forced thinking budget");
@@ -149,6 +151,11 @@ pub(crate) fn serve_with_state<'a, M: SerialModel + 'a>(m: M, mut state: M::Stat
         if let Some(v) = q.dry_allowed_length { smp.dry_allowed = v; }
         smp.limit = crate::grammar::Constraint::new(q, tok)?;
         let t = Instant::now();
+        if q.cache_owner.is_none() || previous_owner != q.cache_owner {
+            previous_prompt.clear();
+            if m.private_archive() && (previous_owner.is_some() || q.cache_owner.is_none()) { state=m.state(ctx)?; }
+        }
+        previous_owner=q.cache_owner;
         let common = previous_prompt.iter().zip(&ids).take_while(|(a,b)| a == b).count().min(ids.len()-1);
         previous_prompt.clear();
         let cached = if common > 0 && M::rewind(&mut state, common)? { common } else { M::reset(&mut state); 0 };

@@ -278,9 +278,24 @@ struct Engine {
     /// cache types independently.
     #[arg(long, default_value = "f16", value_parser = parse_kv_arg)]
     kv: String,
-    /// Host KV precision: dense Qwen2/Qwen3 f32/f16/q8; Ouro f32/f16; Youtu MLA f32/f16/q8; CPU Inkling f16/q8. Defaults are architecture-specific.
-    #[arg(long, value_parser = ["f32", "f16", "q8"])]
+    /// Host KV precision: dense Qwen2/Qwen3 and Youtu MLA f32/f16/q8/wht4/wht3; Ouro f32/f16; CPU Inkling f16/q8. Defaults are architecture-specific.
+    #[arg(long, value_parser = ["f32", "f16", "q8", "wht4", "wht3"])]
     cpu_kv: Option<String>,
+    /// Experimental encrypted cold KV archive on an existing directory (Youtu MLA F16 only).
+    #[arg(long)]
+    hkv_dir: Option<PathBuf>,
+    /// Hot tokens per MLA layer, multiple of 32 (default 512).
+    #[arg(long, requires = "hkv_dir")]
+    hkv_hot_tokens: Option<usize>,
+    /// Total cold archive budget in MiB (default 8192).
+    #[arg(long, requires = "hkv_dir")]
+    hkv_disk_mib: Option<usize>,
+    /// Disable one-page asynchronous cold reads for comparison.
+    #[arg(long, requires = "hkv_dir")]
+    hkv_no_prefetch: bool,
+    /// Experimental local residual L2 tolerance (unset = exact).
+    #[arg(long, requires = "hkv_dir")]
+    hkv_epsilon: Option<f64>,
     /// K cache type; overrides the K half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
     #[arg(long, value_parser = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
     k: Option<String>,
@@ -731,6 +746,8 @@ impl Engine {
         if kitt_inference::nemotron_chat::is_arch(&g) {
             self.nemotron_options(&g)?;
         } else if kitt_inference::mla_chat::is_arch(&g) { self.mla_options(&g)?; }
+        anyhow::ensure!(self.hkv_dir.is_none() || kitt_inference::mla_chat::is_arch(&g), "--hkv-dir requires Youtu MLA");
+        anyhow::ensure!(!matches!(self.cpu_kv.as_deref(), Some("wht4" | "wht3")) || kitt_inference::mla_chat::is_arch(&g) || (matches!(g.get("general.architecture")?.as_str(),Some("qwen2"|"qwen3")) && !self.gpu), "WHT CPU KV requires dense Qwen2/Qwen3 or Youtu MLA");
         let inkling = g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(kitt_inference::inkling2::is_arch);
         if inkling && (self.ctx == 0 || self.cpu_kv.is_some()) { self.inkling_cpu_options(&g, path)?; }
         if self.ctx == 0 {
@@ -741,7 +758,7 @@ impl Engine {
         let arch = g.get("general.architecture").ok().and_then(|v| v.as_str());
         let ouro = arch == Some("ouro");
         let qwen_cpu = matches!(arch, Some("qwen2" | "qwen3")) && !self.gpu;
-        anyhow::ensure!(self.cpu_kv.is_none() || qwen_cpu || (ouro && !self.gpu && self.cpu_kv.as_deref() != Some("q8")) || kitt_inference::mla_chat::is_arch(&g) || inkling, "--cpu-kv supports dense Qwen2/Qwen3 CPU (f32/f16/q8), Ouro CPU (f32/f16), Youtu MLA (f32/f16/q8) and CPU Inkling (f16/q8)");
+        anyhow::ensure!(self.cpu_kv.is_none() || qwen_cpu || (ouro && !self.gpu && self.cpu_kv.as_deref() != Some("q8")) || kitt_inference::mla_chat::is_arch(&g) || inkling, "--cpu-kv supports dense Qwen2/Qwen3 CPU (f32/f16/q8/wht4/wht3), Ouro CPU (f32/f16), Youtu MLA (f32/f16/q8/wht4/wht3) and CPU Inkling (f16/q8)");
         if ouro {
             anyhow::ensure!(!self.gpu, "Ouro GPU execution is not qualified; use CPU");
             anyhow::ensure!(self.kv == "f16" && self.k.is_none() && self.v.is_none(),
@@ -835,8 +852,21 @@ impl Engine {
         match self.cpu_kv.as_deref() {
             Some("f16") => MlaPrecision::F16,
             Some("q8") => MlaPrecision::Q8,
+            Some("wht4") => MlaPrecision::Wht4,
+            Some("wht3") => MlaPrecision::Wht3,
             _ => MlaPrecision::F32,
         }
+    }
+
+    fn hkv_config(&self) -> anyhow::Result<Option<kitt_inference::horizon_kv::Config>> {
+        let Some(directory) = &self.hkv_dir else { return Ok(None); };
+        let hot_tokens = self.hkv_hot_tokens.unwrap_or(512);
+        anyhow::ensure!(directory.is_dir() && hot_tokens >= 32 && hot_tokens % 32 == 0, "HKV requires existing directory and hot tokens multiple of 32");
+        let disk_bytes = self.hkv_disk_mib.unwrap_or(8192).checked_mul(1<<20).context("HKV disk budget overflow")?;
+        anyhow::ensure!(disk_bytes > 0, "HKV disk budget must be positive");
+        anyhow::ensure!(self.cpu_kv.as_deref() == Some("f16"), "HKV archive requires explicit --cpu-kv f16");
+        anyhow::ensure!(self.hkv_epsilon.is_none_or(|e|e.is_finite() && e>0. && e<=1.), "HKV epsilon must be in (0,1]");
+        Ok(Some(kitt_inference::horizon_kv::Config { directory: directory.clone(),hot_tokens,disk_bytes,prefetch:!self.hkv_no_prefetch,epsilon:self.hkv_epsilon }))
     }
 
     fn mla_options(&mut self, g: &Gguf) -> anyhow::Result<()> {
@@ -863,7 +893,13 @@ impl Engine {
         // reserve, even during experimental weight offload.
         let reserve = g.mapped_file_bytes().checked_add(512u64 << 20).context("MLA working set overflow")?;
         let precision = self.mla_precision();
-        let fits = |ctx| cfg.ram_estimate(ctx, precision).and_then(|n| (n as u64).checked_add(reserve))
+        let hkv = self.hkv_config()?;
+        if matches!(precision,kitt_inference::mla_cache::MlaPrecision::Wht4|kitt_inference::mla_cache::MlaPrecision::Wht3) { say!("experimental Youtu WHT latent quantization: quality qualification required"); }
+        let cache_ram = |ctx| if let Some(hkv) = &hkv {
+            if ctx == 0 || ctx > cfg.n_ctx { return None; }
+            hkv.estimate(ctx,cfg.kv_rank+cfg.rope,cfg.n_layer).and_then(|(ram,_)|ram.checked_add(64<<20))
+        } else { cfg.ram_estimate(ctx,precision) };
+        let fits = |ctx| cache_ram(ctx).and_then(|n| (n as u64).checked_add(reserve))
             .is_some_and(|required| budget.is_none_or(|room| required <= room));
         if self.ctx == 0 {
             anyhow::ensure!(budget.is_some(), "cannot measure RAM for Youtu MLA --ctx auto");
@@ -872,13 +908,17 @@ impl Engine {
         }
         anyhow::ensure!(self.ctx > 0 && self.ctx <= cfg.n_ctx && fits(self.ctx), "Youtu MLA --ctx {} exceeds trained or available RAM limit", self.ctx);
         if let Some(n) = self.threads { global_pool(n); }
-        say!("Youtu MLA context: {} tokens (host latent cache, mmap working set {} MiB)", self.ctx, reserve >> 20);
+        if let Some(hkv) = &hkv {
+            let (ram,disk)= hkv.estimate(self.ctx,cfg.kv_rank+cfg.rope,cfg.n_layer).context("HKV disk budget exceeded")?;
+            say!("Youtu HKV context: {} tokens, bounded host KV {} MiB, maximum encrypted disk {} MiB",self.ctx,ram>>20,disk>>20);
+        } else { say!("Youtu MLA context: {} tokens (host latent cache, mmap working set {} MiB)", self.ctx, reserve >> 20); }
         Ok(())
     }
 
     fn mla_model<'a>(&self, g: &'a Gguf) -> anyhow::Result<kitt_inference::mla_model::MlaModel<'a>> {
         let mut model = kitt_inference::mla_model::MlaModel::load(g)?;
         model.set_cache_precision(self.mla_precision());
+        if let Some(config)=self.hkv_config()? { model.set_hkv(config)?; }
         if self.fast_cpu { model.enable_fast_cpu(); }
         if self.gpu {
             let dev = backend::open(Some("cuda"), self.device[0])?;
@@ -1199,7 +1239,7 @@ impl Engine {
             let width = c.n_head_kv.checked_mul(kv.row_bytes(c.head_dim)).context("KV width overflow")?;
             anyhow::ensure!(attention > 0 && width > 0, "--ctx auto has no measured CPU attention geometry");
             kitt_inference::auto_context::largest_fitting(trained, |n|
-                kitt_inference::auto_context::cpu_attention_bytes(n, attention, width).is_some_and(|bytes| bytes <= room))
+                kv.attention_bytes(n,attention,c.n_head_kv,c.head_dim).is_some_and(|bytes| bytes <= room))
                 .context("no safe automatic context fits the measured CPU RAM headroom")?
         };
         let cpu_mode = format!("CPU {} KV", self.cpu_kv.as_deref().unwrap_or("f32"));
@@ -1222,11 +1262,12 @@ impl Engine {
         anyhow::ensure!(self.cpu_kv.is_none() || (m.cfg.arch == "ouro" && !self.gpu) || qwen_cpu,
             "--cpu-kv requires Ouro or plain dense Qwen2/Qwen3 CPU");
         let cpu_kv = kitt_inference::model::CpuKvType::parse(self.cpu_kv.as_deref().unwrap_or("f32"))?;
+        anyhow::ensure!(!matches!(cpu_kv,kitt_inference::model::CpuKvType::Wht4|kitt_inference::model::CpuKvType::Wht3) || (qwen_cpu && m.cfg.head_dim%128==0), "WHT CPU cache requires dense Qwen heads divisible by 128");
         if qwen_cpu && self.cpu_kv.is_some() {
+            if cpu_kv.is_wht() { say!("experimental WHT cold KV: sink and recent pages remain F16; quality qualification required"); }
             anyhow::ensure!(self.kv == "f16" && self.k.is_none() && self.v.is_none(),
-                "Qwen CPU uses --cpu-kv f32/f16/q8, not GPU KV flags");
-            let required = m.cfg.n_head_kv.checked_mul(cpu_kv.row_bytes(m.cfg.head_dim))
-                .and_then(|row| kitt_inference::auto_context::cpu_attention_bytes(self.ctx, m.cfg.n_layer, row))
+                "Qwen CPU uses --cpu-kv f32/f16/q8/wht4/wht3, not GPU KV flags");
+            let required = cpu_kv.attention_bytes(self.ctx,m.cfg.n_layer,m.cfg.n_head_kv,m.cfg.head_dim)
                 .and_then(|n| n.checked_add(m.ram_estimate()))
                 .context("Qwen CPU KV size overflow")? as u64;
             let available = memory::available_ram().map(|ram| ram.saturating_sub((self.ram_margin as u64).saturating_mul(1 << 20)));
@@ -3954,7 +3995,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let mut results = Vec::new();
                 let cache_bytes = kitt_inference::mla_cache::MlaCache::bytes_for(1,m.cfg.kv_rank,m.cfg.rope,engine.mla_precision())
                     .and_then(|n| n.checked_mul(m.cfg.n_layer)).context("MLA cache row size overflow")?;
-                say!("Youtu MLA host latent cache: {cache_bytes} bytes/token");
+                say!("Youtu MLA logical latent cache: {cache_bytes} bytes/token");
                 for &n in &pp {
                     let ids = prose(&tok, n)?;
                     let (mut p, mut d) = (Vec::new(), Vec::new());
@@ -3974,7 +4015,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     results.push(BenchResult { pp:n, prefill, decode, bytes_per_token:0, decode_median:0.0 });
                 }
                 let dev = m.matrix_device();
-                let meta = BenchMeta { backend:dev.as_ref().map_or("cpu", |d| d.0), backend_arg:engine.backend.as_deref(), device:if dev.is_some() { &engine.device } else { &[] }, model:&model, ctx:engine.ctx, chunk:m.prefill_chunk(), kv:engine.cpu_kv.as_deref().unwrap_or("f32"), mtp:0, tg, reps };
+                let kv_id=if let Some(hkv)=engine.hkv_config()? { format!("hkv-f16/hot={}/prefetch={}/epsilon={:?}",hkv.hot_tokens,hkv.prefetch,hkv.epsilon) } else { engine.cpu_kv.as_deref().unwrap_or("f32").to_owned() };
+                let meta = BenchMeta { backend:dev.as_ref().map_or("cpu", |d| d.0), backend_arg:engine.backend.as_deref(), device:if dev.is_some() { &engine.device } else { &[] }, model:&model, ctx:engine.ctx, chunk:m.prefill_chunk(), kv:&kv_id, mtp:0, tg, reps };
                 return write_bench_json(json_out,&meta,&results,None);
             }
             if let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) {
@@ -7933,6 +7975,9 @@ fn semantic_model_fingerprint(
     } else if kitt_inference::mla_chat::is_arch(g) {
         h.update(b"youtu-mla-kv/");
         h.update(engine.cpu_kv.as_deref().unwrap_or("f32").as_bytes());
+        if let Ok(Some(hkv))=engine.hkv_config() {
+            h.update(format!("|hkv/{}/{:?}",hkv.hot_tokens,hkv.epsilon).as_bytes());
+        }
     } else if g.meta.get("general.architecture").and_then(|v| v.as_str()).is_some_and(kitt_inference::inkling2::is_arch) {
         h.update(b"inkling-host-kv/");
         h.update(engine.cpu_kv.as_deref().unwrap_or("f16").as_bytes());
@@ -8418,6 +8463,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             };
             // A model outside the main engine answers the request itself (greedy; it fails before it writes).
             if let Runner::Own(chat) = r {
+                req.cache_owner = Some(cache_owner);
                 req.head_sent = head_sent;
                 if s.max_tokens < usize::MAX { req.max_tokens = Some(req.max_tokens.unwrap_or(s.max_tokens).min(s.max_tokens)); }
                 say!("request {i}: {method} {p} key={key_name} model={name} messages={} stream={} tools={}", req.messages.len(), req.stream, req.tools.len());

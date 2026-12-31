@@ -80,6 +80,8 @@ State, cache, and data use separate KITT Inference directories. Existing Rusting
 
 See [adaptive speculation, cache, OECP discovery and performance validation](docs/NEURALSPLICE.md). Hardware-specific results require a measured reference run.
 
+Experimental [HorizonKV-inspired cache](docs/HORIZON_KV.md): exact encrypted MLA spill, bounded prefetch, optional residual and WHT host cache. All opt-in; no hardware performance claim.
+
 ### Version 0.2.13
 
 - Native layer RPC v3: full checkpoint byte identity, strict protocol and build

@@ -19,6 +19,9 @@ path = "src/main.rs"
 
 [dependencies]
 getrandom = "0.2"
+# Already resolved by rustls; use the same pinned AEAD and key zeroization.
+ring = "=0.17.14"
+zeroize = "=1.9.1"
 anyhow = "1"
 memmap2 = "0.9"
 rayon = "1"

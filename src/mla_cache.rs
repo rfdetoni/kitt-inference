@@ -5,12 +5,14 @@ use half::f16;
 use rayon::prelude::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MlaPrecision { F32, F16, Q8 }
+pub enum MlaPrecision { F32, F16, Q8, Wht4, Wht3 }
 
 enum Rows {
     F32(Vec<f32>),
     F16(Vec<u16>),
     Q8 { values: Vec<i8>, scales: Vec<f32> },
+    Wht { codes: Vec<u8>, scales: Vec<f32>, rope: Vec<u16>, bits: usize },
+    Tiered(crate::horizon_kv::Pages),
 }
 
 const Q8_BLOCK: usize = 32;
@@ -40,6 +42,11 @@ impl MlaCache {
             MlaPrecision::F32 => w.checked_mul(4)?,
             MlaPrecision::F16 => w.checked_mul(2)?,
             MlaPrecision::Q8 => w.checked_add(w.div_ceil(Q8_BLOCK).checked_mul(4)?)?,
+            MlaPrecision::Wht4 | MlaPrecision::Wht3 => {
+                if rank % 128 != 0 { return None; }
+                let bytes = if precision == MlaPrecision::Wht4 { 64 } else { 48 };
+                (rank / 128).checked_mul(bytes + 4)?.checked_add(rope.checked_mul(2)?)?
+            },
         };
         row.checked_mul(ctx)
     }
@@ -54,8 +61,20 @@ impl MlaCache {
                 values: reserve(ctx * width)?,
                 scales: reserve(ctx * width.div_ceil(Q8_BLOCK))?,
             },
+            MlaPrecision::Wht4 | MlaPrecision::Wht3 => {
+                let bits = if precision == MlaPrecision::Wht4 { 4 } else { 3 };
+                Rows::Wht { codes: reserve(ctx * (rank / 128) * bits * 16)?,
+                    scales: reserve(ctx * (rank / 128))?, rope: reserve(ctx * rope)?, bits }
+            },
         };
         Ok(Self { ctx, rank, width, len: 0, rows, identity: std::sync::Arc::new(()), revision: 0 })
+    }
+
+    pub fn new_tiered(ctx: usize, rank: usize, rope: usize, config: &crate::horizon_kv::Config) -> anyhow::Result<Self> {
+        Self::bytes_for(ctx,rank,rope,MlaPrecision::F16).context("invalid HKV geometry")?;
+        let width = rank + rope;
+        Ok(Self { ctx, rank, width, len:0, rows:Rows::Tiered(crate::horizon_kv::Pages::new(width,ctx,config)?),
+            identity:std::sync::Arc::new(()), revision:0 })
     }
 
     pub fn len(&self) -> usize { self.len }
@@ -67,6 +86,12 @@ impl MlaCache {
         match &mut self.rows {
             Rows::F32(v) => v.truncate(len * self.width),
             Rows::F16(v) => v.truncate(len * self.width),
+            Rows::Tiered(pages) => pages.truncate(len)?,
+            Rows::Wht { codes, scales, rope, bits } => {
+                codes.truncate(len * (self.rank / 128) * *bits * 16);
+                scales.truncate(len * (self.rank / 128));
+                rope.truncate(len * (self.width-self.rank));
+            },
             Rows::Q8 { values, scales } => {
                 values.truncate(len * self.width);
                 scales.truncate(len * self.width.div_ceil(Q8_BLOCK));
@@ -87,6 +112,18 @@ impl MlaCache {
                 ensure!(latent.iter().chain(rope).all(|x| x.abs() <= 65504.), "MLA F16 cache overflow");
                 v.extend(latent.iter().chain(rope).map(|&x| f16::from_f32(x).to_bits()));
             }
+            Rows::Tiered(pages) => {
+                ensure!(latent.iter().chain(rope).all(|x| x.abs() <= 65504.), "MLA F16 cache overflow");
+                pages.push(latent.iter().chain(rope).map(|x| f16::from_f32(*x).to_bits()))?;
+            },
+            Rows::Wht { codes, scales, rope: stored_rope, bits } => {
+                use crate::kv_turbo as tq;
+                ensure!(latent.iter().chain(rope).all(|x| x.abs() <= 65504.), "MLA WHT cache overflow");
+                for block in latent.chunks_exact(128) {
+                    tq::pack_cpu_block(block,*bits,codes,scales);
+                }
+                stored_rope.extend(rope.iter().map(|x|f16::from_f32(*x).to_bits()));
+            },
             Rows::Q8 { values, scales } => {
                 let mut it = latent.iter().chain(rope).copied();
                 let mut block = [0f32; Q8_BLOCK];
@@ -117,6 +154,18 @@ impl MlaCache {
                 for (o,&x) in scratch.iter_mut().zip(&v[start .. start+self.width]) { *o = f16::from_bits(x).to_f32(); }
                 scratch
             }
+            Rows::Tiered(_) => unreachable!("tiered pages use block attention"),
+            Rows::Wht { codes, scales, rope, bits } => {
+                use crate::kv_turbo as tq;
+                let n = self.rank/128; let rb = *bits*16;
+                for (j,dst) in scratch[..self.rank].chunks_exact_mut(128).enumerate() {
+                    let b=i*n+j; let c=&codes[b*rb..(b+1)*rb]; let s=scales[b];
+                    dst.copy_from_slice(&tq::unpack_cpu_block(c,s,*bits));
+                }
+                let d=self.width-self.rank;
+                for (o,&r) in scratch[self.rank..].iter_mut().zip(&rope[i*d..(i+1)*d]) { *o=f16::from_bits(r).to_f32(); }
+                scratch
+            },
             Rows::Q8 { values, scales } => {
                 let n = self.width.div_ceil(Q8_BLOCK);
                 for ((dst,src),&s) in scratch.chunks_mut(Q8_BLOCK).zip(values[start .. start+self.width].chunks(Q8_BLOCK)).zip(&scales[i*n..(i+1)*n]) {
@@ -132,6 +181,16 @@ impl MlaCache {
     /// head scale, not 1/sqrt(latent width). Return the head-major weighted latent.
     pub fn attend(&self, q: &[f32], heads: usize, scale: f32) -> anyhow::Result<Vec<f32>> {
         self.validate_attention(q, heads, scale)?;
+        if let Rows::Tiered(pages) = &self.rows {
+            if let Some(out)=pages.residual(q,self.rank,scale)? { return Ok(out); }
+            return self.attend_tiered(pages,q,heads,scale);
+        }
+        let rotated = if matches!(self.rows, Rows::Wht {..}) {
+            let mut rotated=q.to_vec();
+            for h in rotated.chunks_exact_mut(self.width) { crate::kv_turbo::rotate_cpu(&mut h[..self.rank],false); }
+            Some(rotated)
+        } else { None };
+        let q=rotated.as_deref().unwrap_or(q);
         let fast = avx2_available();
         let mut out = vec![0f32; heads*self.rank];
         // Dequantize each compressed row once per four query heads, rather
@@ -142,6 +201,43 @@ impl MlaCache {
             out.par_chunks_mut(self.rank*group).zip(q.par_chunks(self.width*group)).try_for_each(run)?;
         } else {
             out.chunks_mut(self.rank*group).zip(q.chunks(self.width*group)).try_for_each(run)?;
+        }
+        if rotated.is_some() { for h in out.chunks_exact_mut(self.rank) { crate::kv_turbo::rotate_cpu(h,true); } }
+        Ok(out)
+    }
+
+    fn attend_tiered(&self, pages: &crate::horizon_kv::Pages, q:&[f32], heads:usize, scale:f32) -> anyhow::Result<Vec<f32>> {
+        use crate::horizon_kv::PAGE_TOKENS as TILE;
+        let fast=avx2_available();
+        let mut out=vec![0f32;heads*self.rank];
+        let mut scratch=vec![0f32;self.width];
+        let mut max=vec![f32::NEG_INFINITY;heads];
+        let mut sum=vec![0f32;heads];
+        let mut scores=vec![[0f32;TILE];heads];
+        pages.for_pages(|page| {
+            let n=page.len()/self.width;
+            for (i,row) in page.chunks_exact(self.width).enumerate() {
+                for (d,&v) in scratch.iter_mut().zip(row) { *d=f16::from_bits(v).to_f32(); }
+                for (h,q) in q.chunks_exact(self.width).enumerate() {
+                    let s=dot(q,&scratch,fast)*scale;
+                    ensure!(s.is_finite(),"nonfinite HKV attention score"); scores[h][i]=s;
+                }
+            }
+            for (h,dst) in out.chunks_exact_mut(self.rank).enumerate() {
+                let next=scores[h][..n].iter().fold(max[h],|m,&s|m.max(s));
+                let old=(max[h]-next).exp(); for d in dst {*d*=old;} sum[h]*=old; max[h]=next;
+            }
+            for (i,row) in page.chunks_exact(self.width).enumerate() {
+                for (d,&v) in scratch[..self.rank].iter_mut().zip(row) {*d=f16::from_bits(v).to_f32();}
+                for (h,dst) in out.chunks_exact_mut(self.rank).enumerate() {
+                    let p=(scores[h][i]-max[h]).exp(); sum[h]+=p; add(dst,&scratch[..self.rank],p,fast);
+                }
+            }
+            Ok(())
+        })?;
+        for (h,dst) in out.chunks_exact_mut(self.rank).enumerate() {
+            ensure!(sum[h]>0. && sum[h].is_finite(),"invalid HKV softmax normalization");
+            for x in dst { *x/=sum[h]; ensure!(x.is_finite(),"invalid HKV attention output"); }
         }
         Ok(out)
     }
@@ -407,4 +503,46 @@ mod tests {
         c.reset(); append(999,&mut c); check(&c,&mut gpu);
     }
 
+}
+
+#[cfg(test)]
+mod hkv_tests {
+    use super::*;
+    #[test]
+    fn tiered_exact_matches_contiguous_across_cold_prefetch_and_rewrite() {
+        let config=crate::horizon_kv::Config {directory:std::env::temp_dir(),hot_tokens:32,disk_bytes:16<<20,prefetch:true,epsilon:None};
+        let mut a=MlaCache::new(400,32,16,MlaPrecision::F16).unwrap();
+        let mut b=MlaCache::new_tiered(400,32,16,&config).unwrap();
+        let row=|i:usize| (0..48).map(|j|((i*17+j*13) as f32*0.03).sin()).collect::<Vec<_>>();
+        let q=(0..48*8).map(|j|(j as f32*0.13).cos()).collect::<Vec<_>>();
+        for i in 0..320 {
+            let r=row(i); a.append(&r[..32],&r[32..]).unwrap(); b.append(&r[..32],&r[32..]).unwrap();
+        }
+        assert_eq!(a.attend(&q,8,0.2).unwrap(),b.attend(&q,8,0.2).unwrap());
+        a.truncate(17).unwrap(); b.truncate(17).unwrap();
+        for i in 500..610 {
+            let r=row(i); a.append(&r[..32],&r[32..]).unwrap(); b.append(&r[..32],&r[32..]).unwrap();
+        }
+        assert_eq!(a.attend(&q,8,0.2).unwrap(),b.attend(&q,8,0.2).unwrap());
+    }
+
+    #[test]
+    fn wht_mla_rotates_only_latent_and_reduces_payload() {
+        assert_eq!(MlaCache::bytes_for(1,512,64,MlaPrecision::Wht4),Some(400));
+        assert_eq!(MlaCache::bytes_for(1,512,64,MlaPrecision::Wht3),Some(336));
+        let mut a=MlaCache::new(96,128,64,MlaPrecision::F16).unwrap();
+        let mut b=MlaCache::new(96,128,64,MlaPrecision::Wht4).unwrap();
+        let mut c=MlaCache::new(96,128,64,MlaPrecision::Wht3).unwrap();
+        for i in 0..96 { let r=(0..192).map(|j|((i*17+j*13) as f32*0.03).sin()).collect::<Vec<_>>();
+            for cache in [&mut a,&mut b,&mut c] { cache.append(&r[..128],&r[128..]).unwrap(); }
+        }
+        let q=(0..192*4).map(|j|(j as f32*0.13).cos()).collect::<Vec<_>>();
+        let exact=a.attend(&q,4,0.08).unwrap();
+        for cache in [&b,&c] {
+            let got=cache.attend(&q,4,0.08).unwrap();
+            let rmse=(got.iter().zip(&exact).map(|(x,y)|(x-y).powi(2)).sum::<f32>()/exact.len() as f32).sqrt();
+            assert!(rmse<0.12,"WHT synthetic RMSE {rmse}");
+        }
+        assert!(MlaCache::new(1,127,64,MlaPrecision::Wht4).is_err());
+    }
 }

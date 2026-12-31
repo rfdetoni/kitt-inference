@@ -528,11 +528,13 @@ dependencies = [
  "minijinja",
  "minijinja-contrib",
  "rayon",
+ "ring",
  "serde",
  "serde_json",
  "socket2",
  "tokenizers",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]

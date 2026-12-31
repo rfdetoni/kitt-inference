@@ -145,6 +145,42 @@ pub fn dequantize3(qs: &[u8; D / 4], signs: &[u8; D / 8], norm: f32) -> [f32; D]
     out
 }
 
+/// Native CPU cache WHT block packing; same centroid/code convention
+/// as the existing CUDA TurboQuant implementation. No rotation at read time.
+pub(crate) fn pack_cpu_block(block: &[f32], bits: usize, codes: &mut Vec<u8>, scales: &mut Vec<f32>) {
+    let mut row = [0f32; 128];
+    row.copy_from_slice(block);
+    let l2 = row.iter().map(|&x| x*x).sum::<f32>().sqrt();
+    if l2 == 0. { codes.resize(codes.len()+bits*16,0); scales.push(0.); return; }
+    rotate_forward(&mut row);
+    if bits == 4 {
+        let (c,s) = quantize4(&row,l2);
+        codes.extend(c); scales.push(s);
+    } else {
+        let (c,sign,s) = quantize3(&row,l2);
+        codes.extend(c); codes.extend(sign); scales.push(s);
+    }
+}
+
+pub(crate) fn unpack_cpu_block(codes: &[u8], scale: f32, bits: usize) -> [f32;128] {
+    if bits == 4 {
+        let mut packed=[0;64]; packed.copy_from_slice(codes);
+        dequantize4(&packed,scale)
+    } else {
+        let mut packed=[0;32]; let mut sign=[0;16];
+        packed.copy_from_slice(&codes[..32]); sign.copy_from_slice(&codes[32..]);
+        dequantize3(&packed,&sign,scale)
+    }
+}
+
+pub(crate) fn rotate_cpu(x: &mut [f32], inverse: bool) {
+    for block in x.chunks_exact_mut(128) {
+        let mut row=[0f32;128]; row.copy_from_slice(block);
+        if inverse { rotate_inverse(&mut row); } else { rotate_forward(&mut row); }
+        block.copy_from_slice(&row);
+    }
+}
+
 /// Deterministic Gaussian PRNG and QJL projection matrix, matching the reference (LCG + Box-Muller, seed 1042).
 struct Prng(u64);
 impl Prng {

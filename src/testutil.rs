@@ -10,17 +10,22 @@ pub(crate) fn make_qwen3(path: &Path, seed_off: usize) {
 }
 
 pub(crate) fn make_qwen3_layers(path: &Path, seed_off: usize, layers: u32) {
+    make_qwen3_width(path,seed_off,layers,64);
+}
+
+pub(crate) fn make_qwen3_width(path: &Path, seed_off: usize, layers: u32, width:u32) {
+    let w=width as u64;
     let mut kvs = Vec::new();
     let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
     let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
     let s = |b: &mut Vec<u8>, k: &str, v: &str| { let mut p = Vec::new(); w_s(&mut p, v); w_kv(b, k, 8, &p); };
     s(&mut kvs, "general.architecture", "qwen3");
     w_kv(&mut kvs, "qwen3.block_count", 4, &layers.to_le_bytes());
-    w_kv(&mut kvs, "qwen3.embedding_length", 4, &64u32.to_le_bytes());
-    w_kv(&mut kvs, "qwen3.feed_forward_length", 4, &64u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen3.embedding_length", 4, &width.to_le_bytes());
+    w_kv(&mut kvs, "qwen3.feed_forward_length", 4, &width.to_le_bytes());
     w_kv(&mut kvs, "qwen3.attention.head_count", 4, &1u32.to_le_bytes());
     w_kv(&mut kvs, "qwen3.attention.head_count_kv", 4, &1u32.to_le_bytes());
-    w_kv(&mut kvs, "qwen3.attention.key_length", 4, &64u32.to_le_bytes());
+    w_kv(&mut kvs, "qwen3.attention.key_length", 4, &width.to_le_bytes());
     w_kv(&mut kvs, "qwen3.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes());
 
     let mut hdr = Vec::new();
@@ -40,21 +45,21 @@ pub(crate) fn make_qwen3_layers(path: &Path, seed_off: usize, layers: u32) {
         seed += 1;
         while body.len() % 32 != 0 { body.push(0); }
     };
-    add_t("token_embd.weight", &[64, 8], 0.02);
-    add_t("output_norm.weight", &[64], 0.0);
-    add_t("output.weight", &[64, 8], 0.02);
+    add_t("token_embd.weight", &[w, 8], 0.02);
+    add_t("output_norm.weight", &[w], 0.0);
+    add_t("output.weight", &[w, 8], 0.02);
     for i in 0..layers {
-        add_t(&format!("blk.{i}.attn_norm.weight"), &[64], 0.0);
-        add_t(&format!("blk.{i}.ffn_norm.weight"), &[64], 0.0);
-        add_t(&format!("blk.{i}.attn_q_norm.weight"), &[64], 0.0);
-        add_t(&format!("blk.{i}.attn_k_norm.weight"), &[64], 0.0);
-        add_t(&format!("blk.{i}.attn_q.weight"), &[64, 64], 0.01);
-        add_t(&format!("blk.{i}.attn_k.weight"), &[64, 64], 0.01);
-        add_t(&format!("blk.{i}.attn_v.weight"), &[64, 64], 0.01);
-        add_t(&format!("blk.{i}.attn_output.weight"), &[64, 64], 0.01);
-        add_t(&format!("blk.{i}.ffn_gate.weight"), &[64, 64], 0.01);
-        add_t(&format!("blk.{i}.ffn_up.weight"), &[64, 64], 0.01);
-        add_t(&format!("blk.{i}.ffn_down.weight"), &[64, 64], 0.01);
+        add_t(&format!("blk.{i}.attn_norm.weight"), &[w], 0.0);
+        add_t(&format!("blk.{i}.ffn_norm.weight"), &[w], 0.0);
+        add_t(&format!("blk.{i}.attn_q_norm.weight"), &[w], 0.0);
+        add_t(&format!("blk.{i}.attn_k_norm.weight"), &[w], 0.0);
+        add_t(&format!("blk.{i}.attn_q.weight"), &[w, w], 0.01);
+        add_t(&format!("blk.{i}.attn_k.weight"), &[w, w], 0.01);
+        add_t(&format!("blk.{i}.attn_v.weight"), &[w, w], 0.01);
+        add_t(&format!("blk.{i}.attn_output.weight"), &[w, w], 0.01);
+        add_t(&format!("blk.{i}.ffn_gate.weight"), &[w, w], 0.01);
+        add_t(&format!("blk.{i}.ffn_up.weight"), &[w, w], 0.01);
+        add_t(&format!("blk.{i}.ffn_down.weight"), &[w, w], 0.01);
     }
     let mut gg = Vec::new();
     gg.extend(b"GGUF");

@@ -87,28 +87,43 @@ const QSA_POOL: usize = 4;
 /// CPU K/V storage. Quantized rows are encoded per head, with a separate
 /// scale so global contexts do not require a full dequantized cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CpuKvType { F32, F16, Q8, Q4 }
+pub enum CpuKvType { F32, F16, Q8, Q4, Wht4, Wht3 }
 impl CpuKvType {
     pub fn parse(s: &str) -> anyhow::Result<Self> {
         match s { "f32" => Ok(Self::F32), "f16" => Ok(Self::F16), "q8" => Ok(Self::Q8),
-            "q4" => Ok(Self::Q4), _ => anyhow::bail!("CPU KV type {s} is not supported (f16, q8, q4)") }
+            "q4" => Ok(Self::Q4), "wht4" => Ok(Self::Wht4), "wht3" => Ok(Self::Wht3), _ => anyhow::bail!("CPU KV type {s} is not supported (f32, f16, q8, q4, wht4, wht3)") }
+    }
+    pub fn is_wht(self) -> bool { matches!(self,Self::Wht4|Self::Wht3) }
+    /// First 64-token sink page and two recent pages stay exact F16.
+    pub const WHT_HOT_TOKENS: usize = 192;
+    pub fn attention_bytes(self,ctx:usize,layers:usize,heads:usize,hd:usize)->Option<usize> {
+        let row=heads.checked_mul(self.row_bytes(hd))?;
+        if !self.is_wht() { return crate::auto_context::cpu_attention_bytes(ctx,layers,row); }
+        // Round physical pages up; one extra F16 page covers the transient conversion.
+        let hot=ctx.min(Self::WHT_HOT_TOKENS).checked_add(64)?;
+        let cold=ctx.div_ceil(64).saturating_sub(3).checked_mul(64)?;
+        let exact=crate::auto_context::cpu_attention_bytes(hot,layers,heads.checked_mul(Self::F16.row_bytes(hd))?)?;
+        if cold==0 { Some(exact) } else { exact.checked_add(crate::auto_context::cpu_attention_bytes(cold,layers,row)?) }
     }
     pub fn row_bytes(self, hd: usize) -> usize {
-        match self { Self::F32 => 4 * hd, Self::F16 => 2 * hd, Self::Q8 => hd + 4, Self::Q4 => hd.div_ceil(2) + 4 }
+        match self { Self::F32 => 4 * hd, Self::F16 => 2 * hd, Self::Q8 => hd + 4, Self::Q4 => hd.div_ceil(2) + 4, Self::Wht4 => hd.div_ceil(128)*68, Self::Wht3 => hd.div_ceil(128)*52 }
     }
 }
 pub enum CpuKv {
     Float(Vec<f32>),
     Half(Vec<half::f16>),
     Quant { bytes: Vec<u8>, scales: Vec<f32>, hd: usize, bits: u8 },
+    Wht { codes: Vec<u8>, scales: Vec<f32>, bits: usize },
     /// Bounded independent 64-token pages; only allocated on demand.
     Paged { pages: Vec<CpuKv>, page_values: usize, ty: CpuKvType, hd: usize },
 }
 impl CpuKv {
     fn new(ty: CpuKvType, hd: usize) -> Self {
+        assert!(!matches!(ty,CpuKvType::Wht4|CpuKvType::Wht3) || (hd>0 && hd%128==0), "WHT cache requires 128-aligned heads");
         match ty { CpuKvType::F32 => Self::Float(vec![]), CpuKvType::F16 => Self::Half(vec![]),
             CpuKvType::Q8 | CpuKvType::Q4 => Self::Quant { bytes: vec![], scales: vec![], hd,
-                bits: if ty == CpuKvType::Q8 { 8 } else { 4 } } }
+                bits: if ty == CpuKvType::Q8 { 8 } else { 4 } },
+            CpuKvType::Wht4 | CpuKvType::Wht3 => Self::Wht {codes:vec![],scales:vec![],bits:if ty==CpuKvType::Wht4 {4}else{3}} }
     }
     fn paged(ty: CpuKvType, hd: usize, width: usize) -> Self {
         Self::Paged { pages: vec![], page_values: width * 64, ty, hd }
@@ -116,12 +131,14 @@ impl CpuKv {
     pub fn len(&self) -> usize {
         match self { Self::Float(v) => v.len(), Self::Half(v) => v.len(),
             Self::Quant { scales, hd, .. } => scales.len() * hd,
+            Self::Wht { scales,.. } => scales.len()*128,
             Self::Paged { pages, page_values, .. } => pages.last().map_or(0, |p| (pages.len()-1)*page_values + p.len()) }
     }
     pub fn is_empty(&self) -> bool { self.len() == 0 }
     pub fn storage_bytes(&self) -> usize {
         match self { Self::Float(v) => 4 * v.len(), Self::Half(v) => 2 * v.len(),
             Self::Quant { bytes, scales, .. } => bytes.len() + 4 * scales.len(),
+            Self::Wht {codes,scales,..} => codes.len()+4*scales.len(),
             Self::Paged { pages, .. } => pages.iter().map(Self::storage_bytes).sum() }
     }
     /// Release complete pages beyond the retained prefix. The last retained
@@ -138,7 +155,25 @@ impl CpuKv {
             Self::Paged { pages, page_values, ty, hd } => {
                 let (page, offset) = (at / *page_values, at % *page_values);
                 debug_assert!(offset + row.len() <= *page_values);
-                if page == pages.len() { pages.push(Self::new(*ty, *hd)); }
+                if page == pages.len() {
+                    if ty.is_wht() {
+                        // Sink + two newest pages are exact; compress only a
+                        // complete page that has aged out of the hot window.
+                        if page>=3 {
+                            let cold=page-2;
+                            if let Self::Half(values)=&pages[cold] {
+                                let mut encoded=Self::new(*ty,*hd);
+                                let mut block=[0f32;128];
+                                for values in values.chunks_exact(128) {
+                                    for (d,v) in block.iter_mut().zip(values) { *d=v.to_f32(); }
+                                    encoded.write(encoded.len(),&block);
+                                }
+                                pages[cold]=encoded;
+                            }
+                        }
+                        pages.push(Self::new(CpuKvType::F16,*hd));
+                    } else { pages.push(Self::new(*ty, *hd)); }
+                }
                 pages[page].write(offset, row);
             }
             Self::Float(v) => { if at == v.len() { v.extend_from_slice(row); } else { v[at..at+row.len()].copy_from_slice(row); } }
@@ -146,6 +181,20 @@ impl CpuKv {
                 if at == v.len() { v.resize(at + row.len(), half::f16::ZERO); }
                 for (y,x) in v[at..at+row.len()].iter_mut().zip(row) { *y = half::f16::from_f32(*x); }
             }
+            Self::Wht {codes,scales,bits} => {
+                debug_assert!(at%128==0 && row.len()%128==0);
+                let rb=*bits*16;
+                // Encode once on append, or rewrite only the requested block on prefix replay.
+                if at/128 == scales.len() {
+                    for block in row.chunks_exact(128) { crate::kv_turbo::pack_cpu_block(block,*bits,codes,scales); }
+                } else {
+                    let mut c=Vec::with_capacity(rb); let mut sc=Vec::with_capacity(1);
+                    for (i,block) in row.chunks_exact(128).enumerate() {
+                        c.clear(); sc.clear(); crate::kv_turbo::pack_cpu_block(block,*bits,&mut c,&mut sc);
+                        let pos=at/128+i; codes[pos*rb..(pos+1)*rb].copy_from_slice(&c); scales[pos]=sc[0];
+                    }
+                }
+            },
             Self::Quant { bytes, scales, hd, bits } => {
                 let (hd, bits) = (*hd, *bits);
                 let rb = if bits == 8 { hd } else { hd.div_ceil(2) };
@@ -167,6 +216,12 @@ impl CpuKv {
             }
         }
     }
+    fn is_wht(&self) -> bool { match self { Self::Wht {..} => true, Self::Paged {ty,pages,..} => ty.is_wht() && pages.len()>3, _=>false } }
+    fn rotated_at(&self,at:usize) -> bool { match self {
+        Self::Wht {..} => true,
+        Self::Paged{pages,page_values,..} => matches!(pages[at / *page_values],Self::Wht{..}),
+        _ => false,
+    } }
     /// Each value dimension is independent. Dense F32 pages expose slices to
     /// allow the compiler to vectorize the multiply/add without changing the
     /// per-dimension summation order (unlike a reassociated SIMD dot product).
@@ -191,6 +246,14 @@ impl CpuKv {
                 pages[at / *page_values].for_head(at % *page_values, hd, f),
             Self::Float(v) => for (i,&x) in v[at..at+hd].iter().enumerate() { f(i,x); },
             Self::Half(v) => for (i,x) in v[at..at+hd].iter().enumerate() { f(i,x.to_f32()); },
+            Self::Wht {codes,scales,bits} => {
+                let rb=*bits*16;
+                for j in 0..hd/128 {
+                    let b=at/128+j;
+                    let row=crate::kv_turbo::unpack_cpu_block(&codes[b*rb..(b+1)*rb],scales[b],*bits);
+                    for (i,&x) in row.iter().enumerate() { f(j*128+i,x); }
+                }
+            },
             Self::Quant { bytes, scales, hd: d, bits } => {
                 debug_assert_eq!(hd,*d);
                 let r = at/hd;
@@ -295,17 +358,19 @@ impl State {
     pub fn new(c: &ModelConfig) -> State { Self::with_kv(c, CpuKvType::F32, CpuKvType::F32) }
     pub fn with_kv(c: &ModelConfig, kt: CpuKvType, vt: CpuKvType) -> State {
         let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
+        let paged=kt.is_wht() || vt.is_wht();
+        let cache=|ty:CpuKvType| if paged { CpuKv::paged(ty,c.head_dim,c.n_head_kv*c.head_dim) } else { CpuKv::new(ty,c.head_dim) };
         let layers = c.layers.iter()
             .map(|k| match k {
                 LayerKind::Delta => LayerState::Recurrent {
                     conv: vec![0.0; (c.ssm_conv - 1) * channels],
                     s: vec![0.0; c.ssm_dt_rank * c.ssm_dv() * c.ssm_d_state],
                 },
-                LayerKind::Attn => LayerState::Attn { k: CpuKv::new(kt, c.head_dim), v: CpuKv::new(vt, c.head_dim), ik: Vec::new() },
+                LayerKind::Attn => LayerState::Attn { k: cache(kt), v: cache(vt), ik: Vec::new() },
             })
             .collect();
         let ple = if c.n_embd_ple > 0 { PLE_HIST * c.hc_n * c.n_embd } else { 0 };
-        State { layers, pos: 0, kv_types: (kt, vt), context_limit: None, cache_owner: 0, cached_prompt: vec![], paged: false, rope_pos: [0; 4], ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
+        State { layers, pos: 0, kv_types: (kt, vt), context_limit: None, cache_owner: 0, cached_prompt: vec![], paged, rope_pos: [0; 4], ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
     }
 }
 
@@ -492,7 +557,10 @@ impl<'a> Model<'a> {
             "CPU prefill exceeds context limit");
         anyhow::ensure!(!cancelled(), "cancelled");
         let supported = self.supports_cpu_prefix();
-        let reuse = if supported { st.cached_prefix(tokens) } else { 0 };
+        // Once any page has aged into WHT, a rewind cannot restore its
+        // original hot values. Re-prefill rather than silently reuse that state.
+        let lossy_age=(st.kv_types.0.is_wht() || st.kv_types.1.is_wht()) && st.pos>CpuKvType::WHT_HOT_TOKENS;
+        let reuse = if supported && !lossy_age { st.cached_prefix(tokens) } else { 0 };
         if reuse == 0 {
             st.reset(&self.cfg);
         } else {
@@ -1851,22 +1919,32 @@ impl<'a> Model<'a> {
         let at = slot(pos) * width;
         kc.write(at, &k);
         vc.write(at, v);
+        let rotate_v=vc.is_wht();
+        let rotated_q=if kc.is_wht() {
+            let mut qr=q.clone(); for h in qr.chunks_exact_mut(hd) { crate::kv_turbo::rotate_cpu(h,false); } Some(qr)
+        } else { None };
         let scale = c.attention_scale();
         let mut out = vec![0f32; nh * hd];
         let mix_head = |i: usize, oh: &mut [f32], sc: &mut [f32]| {
             let g = i / (nh / nkv);
             let qh = &q[i * hd..(i + 1) * hd];
+            let qrh=rotated_q.as_ref().map(|r|&r[i*hd..(i+1)*hd]);
             for (i, s) in sc.iter_mut().enumerate() {
                 let t = slot(cells.at(i));
+                let at=(t*nkv+g)*hd;
+                let query=if qrh.is_some() && kc.rotated_at(at) { qrh.unwrap_or(qh) } else { qh };
                 let mut dot = 0.0;
-                kc.for_head((t * nkv + g) * hd, hd, |i, x| dot += qh[i] * x);
+                kc.for_head(at, hd, |i, x| dot += query[i] * x);
                 *s = dot * scale;
             }
             ops::softmax_sink(sc, sinks.get(i).copied());
+            let mut rotated=if rotate_v {vec![0f32;hd]}else{Vec::new()};
             for (i, p) in sc.iter().enumerate() {
                 let t = slot(cells.at(i));
-                vc.add_head((t * nkv + g) * hd, *p, oh);
+                let at=(t*nkv+g)*hd;
+                if rotate_v && vc.rotated_at(at) {vc.add_head(at,*p,&mut rotated);}else{vc.add_head(at,*p,oh);}
             }
+            if rotate_v { crate::kv_turbo::rotate_cpu(&mut rotated,true); for (o,v) in oh.iter_mut().zip(rotated) {*o+=v;} }
             if c.q_gate {
                 let gate = &qg[i * qs + hd..(i + 1) * qs];
                 for (o, gg) in oh.iter_mut().zip(gate) { *o *= ops::sigmoid(*gg); }
@@ -3271,5 +3349,38 @@ mod cpu_rpc_real_tests {
         let mut rows=m.embed(400);
         a.forward(&m,1,1,&mut rows).unwrap(); b.forward(&m,1,1,&mut rows).unwrap();
         assert_eq!(rows,m.step_h(&mut reference,400).1);
+    }
+}
+
+#[cfg(test)]
+mod hkv_wht_tests {
+    use super::*;
+    #[test]
+    fn dense_wht_prefix_replay_matches_same_precision_cold_model() -> anyhow::Result<()> {
+        let dir=std::env::temp_dir().join(format!("kitt-wht-qwen-{}",std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let file=dir.join("test.gguf");
+        crate::testutil::make_qwen3_width(&file,0,2,128);
+        let g=Gguf::open(&file)?;
+        let m=Model::load(&g)?;
+        for ty in [CpuKvType::Wht4,CpuKvType::Wht3] {
+            let mut st=State::with_kv(&m.cfg,ty,ty);
+            st.enable_paged(&m.cfg);
+            let ids=(0..257).map(|i| i%8).collect::<Vec<_>>();
+            let cold=|ids:&[u32]| m.prefill(&mut State::with_kv(&m.cfg,ty,ty),ids,&mut |_|{});
+            let (logits,n)=m.prefill_reusing(&mut st,&ids,&mut |_|{},||false)?;
+            assert_eq!(n,0); assert_eq!(logits,cold(&ids)); assert!(logits.iter().all(|v|v.is_finite()));
+            let mut next=ids[..200].to_vec();next.extend([7,6,5]);
+            let (logits,n)=m.prefill_reusing(&mut st,&next,&mut |_|{},||false)?;
+            assert_eq!(n,0); assert_eq!(logits,cold(&next));
+            let LayerState::Attn{k,..}=&st.layers[0] else {panic!("expected attention")};
+            assert!(k.storage_bytes() < next.len()*128*2);
+            let LayerState::Attn{k:CpuKv::Paged{pages,..},..}=&st.layers[0] else {panic!("expected paged WHT")};
+            assert!(matches!(pages[0],CpuKv::Half(_)) && matches!(pages[1],CpuKv::Wht{..}) && matches!(pages.last(),Some(CpuKv::Half(_))));
+            let short=&ids[..16];
+            assert_eq!(cold(short),m.prefill(&mut State::with_kv(&m.cfg,CpuKvType::F16,CpuKvType::F16),short,&mut |_|{}));
+        }
+        drop(m);drop(g);std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

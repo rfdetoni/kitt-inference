@@ -10,6 +10,7 @@ impl SerialModel for MlaModel<'_> {
     fn vocab(&self) -> usize { self.cfg.n_vocab }
     fn state(&self, ctx: usize) -> anyhow::Result<Self::State> { self.new_state(ctx) }
     fn reset(st: &mut Self::State) { st.reset(); }
+    fn private_archive(&self) -> bool { self.has_private_archive() }
     fn rewind(st: &mut Self::State, len: usize) -> anyhow::Result<bool> { st.truncate(len)?; Ok(true) }
     fn step(&self, id: u32, st: &mut Self::State) -> anyhow::Result<Vec<f32>> { self.forward(id, st) }
     fn prompt(&self, ids: &[u32], st: &mut Self::State) -> anyhow::Result<Vec<f32>> { self.prefill(ids, st) }
